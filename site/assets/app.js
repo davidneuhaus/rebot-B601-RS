@@ -1,6 +1,5 @@
-// Minimal: Videos nur abspielen, wenn sichtbar; Tastaturnavigation ←/→ auf Eintragsseiten.
+// Minimal: Videos nur abspielen, wenn sichtbar; native Controls für Ton/Vollbild behalten; Tastaturnavigation ←/→ auf Eintragsseiten.
 document.querySelectorAll('figure.video video').forEach(v=>{
-  v.controls=false; v.addEventListener('click',()=>v.paused?v.play():v.pause());
   if('IntersectionObserver' in window){
     new IntersectionObserver(es=>es.forEach(e=>e.isIntersecting?v.play().catch(()=>{}):v.pause()),{threshold:.4}).observe(v);
   }
