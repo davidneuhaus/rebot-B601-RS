@@ -46,7 +46,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-VERSION = "et_quest_teleop v4 (25.12.2026)"
+VERSION = "et_quest_teleop v4.1 (25.12.2026)"
 
 LEFT_PORT = "/dev/cu.usbmodem5B790144191"   # Left arm IDs 1..6, Head pan=7 tilt=8
 RIGHT_PORT = "/dev/cu.usbmodem5C940864321"  # Right arm IDs 1..6, Wheels IDs 9..10
@@ -488,14 +488,15 @@ class Teleop:
                     continue
                 try:
                     v = None
-                    for sid in ((1, 7) if side == "left" else (1, 9)):
+                    for sid in (tuple(range(1, 9)) if side == "left" else (1, 9, 10, 2, 3, 4, 5, 6)):
                         v = bus.read_voltage(sid)
                         if v is not None:
                             break
                     res[side] = v
                 finally:
-                    if not self.live_hw:
-                        bus.close()
+                    with self.lock:
+                        if not self.live_hw:
+                            bus.close()
             with self.lock:
                 if not self.live_hw:
                     self.volts = res
@@ -509,7 +510,7 @@ class Teleop:
         for side in ("left", "right"):
             bus = self.bus(side)
             v = None
-            for sid in ((1, 7) if side == "left" else (1, 9)):
+            for sid in (tuple(range(1, 9)) if side == "left" else (1, 9, 10, 2, 3, 4, 5, 6)):
                 v = bus.read_voltage(sid)
                 if v is not None:
                     break
@@ -600,7 +601,15 @@ class Teleop:
                     bad.append("%s: nur %.1f V" % (name, v))
             if bad:
                 self.safe_stop_hw()
-                self.note("LIVE nicht moeglich: Spannung fehlt (%s). %s" % ("; ".join(bad), POWER_HINT))
+                left_silent = self.volts.get("left") is None
+                right_ok = isinstance(self.volts.get("right"), (int, float)) and self.volts.get("right") >= MIN_VOLTAGE
+                if left_silent and right_ok:
+                    hint = ("Das rechte Board hat %.1f V, die Anker SOLIX ist also an. "
+                            "Bitte das Stromkabel / die 12-V-Versorgung des LINKEN Waveshare-Boards pruefen."
+                            % self.volts.get("right"))
+                else:
+                    hint = POWER_HINT
+                self.note("LIVE nicht moeglich: Spannung fehlt (%s). %s" % ("; ".join(bad), hint))
                 return False
             # Read current positions; nothing is energised until GRIP / trigger / stick is used.
             for a in self.arms.values():
@@ -1622,6 +1631,7 @@ PAGE = r"""<!DOCTYPE html>
   .test { color:#ffd166; } .live { color:#5dff9b; } .bad { color:#ff6b6b; } .ok { color:#5dff9b; }
   pre { font-size:18px; white-space:pre-wrap; margin:4px 0; }
   #note { font-size:20px; color:#bcd; }
+  #liveError { display:none; margin:14px 0; padding:18px 22px; border-radius:16px; background:#7a1020; color:#fff; font-size:28px; font-weight:800; line-height:1.35; }
   canvas#xr { display:none; }
   #camPreview { width:100%; max-width:640px; border-radius:12px; background:#000; min-height:180px; display:block; }
   #camState { font-size:18px; color:#bcd; margin-top:6px; }
@@ -1635,6 +1645,7 @@ PAGE = r"""<!DOCTYPE html>
     <div class="card">Modus: <span id="mode" class="big test">TESTMODUS</span></div>
     <div class="card">E.T. Spannung: <span id="volt" class="big">…</span></div>
   </div>
+  <div id="liveError"></div>
   <div id="note">…</div>
   <div class="row">
     <button id="btnVR">VR / Passthrough starten</button>
@@ -1706,6 +1717,12 @@ PAGE = r"""<!DOCTYPE html>
     var msg = status.message || '';
     if (!okp) msg += ' — ' + (status.power_hint || '');
     $('note').textContent = msg + (status.sim ? ' [SIMULATION]' : '');
+    var err = $('liveError');
+    if (err) {
+      var failed = !live && /LIVE nicht moeglich/.test(status.message || '');
+      err.style.display = failed ? 'block' : 'none';
+      err.textContent = failed ? (status.message || '') : '';
+    }
     var L = local.left, R = local.right;
     $('cl').textContent = L ? fmtCtrl(L, status.left) : fmtCtrl(status.left, status.left);
     $('cr').textContent = R ? fmtCtrl(R, status.right) : fmtCtrl(status.right, status.right);
@@ -1834,16 +1851,21 @@ PAGE = r"""<!DOCTYPE html>
     function vs(s){ if (!p[s]) return 'USB?'; return (v[s]==null) ? '--V' : v[s].toFixed(1)+'V'; }
     hctx.fillStyle = 'rgba(8, 12, 22, 0.78)';
     hctx.fillRect(0, camH + 4, W, H - camH - 4);
-    hctx.fillStyle = live ? '#5dff9b' : '#ffd166';
-    hctx.font = 'bold 24px sans-serif';
-    hctx.fillText(live ? '● LIVE' : '○ TEST', 14, camH + 34);
-    hctx.fillStyle = '#dbe7ff';
+    var failed = !live && status && /LIVE nicht moeglich/.test(status.message || '');
+    hctx.fillStyle = failed ? '#ff6b6b' : (live ? '#5dff9b' : '#ffd166');
     hctx.font = 'bold 22px sans-serif';
-    hctx.fillText('L ' + vs('left') + '  |  R ' + vs('right'), 145, camH + 34);
-    var gTxt = 'Greifer L ' + gripPct(local.left) + '  R ' + gripPct(local.right);
-    hctx.fillStyle = '#9ec5ff';
-    hctx.font = '20px sans-serif';
-    hctx.fillText(gTxt, 445, camH + 33);
+    var pill;
+    if (failed) {
+      var why = (status.message || '').replace(/^LIVE nicht moeglich:\s*/, '');
+      pill = '○ TEST · ' + why;
+    } else {
+      pill = (live ? '● LIVE' : '○ TEST') + '   L ' + vs('left') + '  |  R ' + vs('right') +
+             '   Greifer L ' + gripPct(local.left) + '  R ' + gripPct(local.right);
+    }
+    // Fit the reason into the pill so the headset shows why LIVE stayed off.
+    var size = 22;
+    while (size > 13 && hctx.measureText(pill).width > W - 24) { size -= 1; hctx.font = 'bold ' + size + 'px sans-serif'; }
+    hctx.fillText(pill, 12, camH + 34);
   }
 
   function initGL(canvas){
@@ -1851,7 +1873,7 @@ PAGE = r"""<!DOCTYPE html>
     if (!gl) return;
     var vs = 'attribute vec2 p; varying vec2 uv; void main(){ uv = vec2(p.x*0.5+0.5, 0.5-p.y*0.5); gl_Position = vec4(p*0.6, 0.0, 1.0); }';
     // Compact upper-right 3-cam strip in comfortable Quest FOV (center Passthrough completely free!)
-    vs = 'attribute vec2 p; varying vec2 uv; void main(){ uv = vec2(p.x*0.5+0.5, 0.5-p.y*0.5); gl_Position = vec4(p.x*0.34 + 0.30, p.y*0.085 + 0.315, 0.0, 1.0); }';
+    vs = 'attribute vec2 p; varying vec2 uv; void main(){ uv = vec2(p.x*0.5+0.5, 0.5-p.y*0.5); gl_Position = vec4(p.x*0.34, p.y*0.085 + 0.165, 0.0, 1.0); }';
     var fs = 'precision mediump float; varying vec2 uv; uniform sampler2D t; void main(){ gl_FragColor = texture2D(t, uv); }';
     function sh(type, src){ var s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; }
     prog = gl.createProgram(); gl.attachShader(prog, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, fs)); gl.linkProgram(prog);
