@@ -46,7 +46,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-VERSION = "et_quest_teleop v2 (25.12.2026)"
+VERSION = "et_quest_teleop v4 (25.12.2026)"
 
 LEFT_PORT = "/dev/cu.usbmodem5B790144191"   # Left arm IDs 1..6, Head pan=7 tilt=8
 RIGHT_PORT = "/dev/cu.usbmodem5C940864321"  # Right arm IDs 1..6, Wheels IDs 9..10
@@ -73,14 +73,38 @@ HEAD_GOAL_SPEED = 500
 GRIP_SOFT = 380
 GRIP_FULL = 1000
 
-# Teleop tuning
-TICKS_PER_M = 2200.0           # hand displacement -> joint ticks
-MAX_DELTA = 1100              # max ticks any joint may deviate from its anchor while gripped
-MAX_STEP_PER_TICK = 22        # rate limit per control tick (~50 Hz) => ~1100 ticks/s max
+# Teleop tuning & SO-101 6-DOF analytical IK (verified Vector-Wangel/XLeRobot geometry)
+SO101_L1 = 0.1159             # upper arm length [m]
+SO101_L2 = 0.1350             # lower arm / forearm length [m]
+SO101_THETA1_OFFSET = math.atan2(0.028, 0.11257)
+SO101_THETA2_OFFSET = math.atan2(0.0052, 0.1349) + SO101_THETA1_OFFSET
+TICKS_PER_RAD = 4096.0 / (2.0 * math.pi)
+SO101_HOME_POS2 = 1526        # verified folded home shoulder tick
+SO101_HOME_POS3 = 3051        # verified folded home elbow tick
+SO101_THETA1_HOME = math.radians(115.0)
+SO101_THETA2_HOME = math.radians(125.0)
+SO101_D_MAX = 0.96 * (SO101_L1 + SO101_L2)
+SO101_D_MIN = max(abs(SO101_L1 - SO101_L2) + 0.015, 0.035)
+SO101_R_MIN = 0.015
+
+# Per-side servo sign table (verified live by David in v2):
+#   LEFT  in v2: ID1 (+dx) CORRECT, ID2 (-dy -> up) CORRECT
+#   RIGHT in v2: ID1 (-dx) INVERTED -> flip to +1.0; ID2 (-dy) INVERTED -> flip to +1.0
+ARM_SIGNS = {
+    "left":  {"yaw": 1.0, "j2": -1.0, "j3": 1.0, "j4_comp": -1.0, "j4_pitch": 1.0, "j5_roll": 1.0},
+    "right": {"yaw": 1.0, "j2":  1.0, "j3": 1.0, "j4_comp":  1.0, "j4_pitch": 1.0, "j5_roll": 1.0},
+}
+
+IK_GAIN = 0.85                # meters of end-effector motion per meter of hand motion
+YAW_TICKS_PER_M = 2000.0      # hand X displacement -> base yaw (ID 1) ticks
+TICKS_PER_M = 2200.0          # legacy reference
+MAX_DELTA = 1200              # max ticks any joint may deviate from its anchor while gripped
+MAX_STEP_PER_TICK = 24        # rate limit per control tick (~50 Hz) => ~1200 ticks/s max
 WRIST_GAIN = 650.0            # ticks per radian of wrist rotation
 GRIP_THRESHOLD = 0.6
-TRIGGER_THRESHOLD = 0.15
-GRIPPER_CLOSE_TRAVEL = 600    # trigger 1.0 closes gripper by this many ticks from anchor
+TRIGGER_THRESHOLD = 0.12
+GRIPPER_CLOSE_TRAVEL = 600    # trigger 1.0 closes gripper by this many ticks from open pos
+GRIPPER_MAX_STEP = 18         # smooth & responsive gripper open/close rate per tick
 HEAD_TRACK_GAIN = 650.0       # ticks per radian of user head yaw/pitch
 HEAD_PAN_MIN, HEAD_PAN_MAX = 1200, 2900
 HEAD_TILT_MIN, HEAD_TILT_MAX = 1550, 2500
@@ -320,6 +344,66 @@ def twist_angle(q, axis):
     return ang
 
 
+# ----------------------------------------------------------------------------- SO-101 2-link analytical IK
+class SO101Kinematics:
+    """Pure-math 2-link planar IK/FK for the SO-101 arm (elbow-up, verified XLeRobot lengths).
+
+    Coordinates in the arm's vertical plane:
+      r >= 0 : horizontal forward reach from shoulder axis [m]
+      z      : vertical height relative to shoulder axis [m]
+    Joint angles:
+      theta1 : upper arm elevation angle from +r horizontal (CCW = upward) [rad]
+      theta2 : exterior elbow bend angle in [0, pi] (0 = straight/extended, pi = folded) [rad]
+    """
+
+    def __init__(self, l1=SO101_L1, l2=SO101_L2):
+        self.l1 = l1
+        self.l2 = l2
+        self.d_max = 0.96 * (l1 + l2)
+        self.d_min = max(abs(l1 - l2) + 0.015, 0.035)
+        self.r_min = SO101_R_MIN
+
+    def clamp_workspace(self, r, z):
+        r = max(self.r_min, float(r))
+        z = float(z)
+        d = math.hypot(r, z)
+        if d > self.d_max:
+            s = self.d_max / d
+            r *= s
+            z *= s
+        elif d < self.d_min:
+            if d < 1e-9:
+                r, z = self.d_min, 0.0
+            else:
+                s = self.d_min / d
+                r *= s
+                z *= s
+                if r < self.r_min:
+                    r = self.r_min
+                    z_lim = math.sqrt(max(0.0, self.d_min * self.d_min - r * r))
+                    z = math.copysign(z_lim, z) if z != 0.0 else z_lim
+        return r, z
+
+    def forward_kinematics(self, theta1, theta2):
+        r = self.l1 * math.cos(theta1) + self.l2 * math.cos(theta1 - theta2)
+        z = self.l1 * math.sin(theta1) + self.l2 * math.sin(theta1 - theta2)
+        return r, z
+
+    def inverse_kinematics(self, r, z):
+        r, z = self.clamp_workspace(r, z)
+        d2 = r * r + z * z
+        cos_t2 = (d2 - self.l1 * self.l1 - self.l2 * self.l2) / (2.0 * self.l1 * self.l2)
+        cos_t2 = max(-1.0, min(1.0, cos_t2))
+        theta2 = math.acos(cos_t2)
+        beta = math.atan2(z, r)
+        gamma = math.atan2(self.l2 * math.sin(theta2), self.l1 + self.l2 * math.cos(theta2))
+        theta1 = beta + gamma
+        return theta1, theta2
+
+
+SO101_IK = SO101Kinematics()
+
+
 # ----------------------------------------------------------------------------- teleop state
 class ArmState:
     def __init__(self, side):
@@ -328,11 +412,15 @@ class ArmState:
         self.anchor_p = None
         self.anchor_q = None
         self.anchor_servo = {}
-        self.cmd = {}            # last commanded position per joint
+        self.anchor_theta = None   # (theta1_0, theta2_0) at Grip engage
+        self.anchor_rz = None      # (r0, z0) end-effector at Grip engage
+        self.cmd = {}              # last commanded position per joint
         self.grip_prev = False
+        self.gripper_open_pos = None
         self.gripper_anchor = None
         self.gripper_soft = False
         self.gripper_enabled = False
+        self.grip_cmd = None
         self.trigger_prev = 0.0
 
 
@@ -458,8 +546,13 @@ class Teleop:
             self.head_trim = [0.0, 0.0]
             for a in self.arms.values():
                 a.engaged = False
+                a.anchor_theta = None
+                a.anchor_rz = None
                 a.gripper_enabled = False
+                a.gripper_open_pos = None
+                a.gripper_anchor = None
                 a.gripper_soft = False
+                a.grip_cmd = None
                 a.grip_prev = False
 
     def stop_to_test(self, reason):
@@ -512,9 +605,14 @@ class Teleop:
             # Read current positions; nothing is energised until GRIP / trigger / stick is used.
             for a in self.arms.values():
                 a.engaged = False
+                a.anchor_theta = None
+                a.anchor_rz = None
                 a.grip_prev = False
                 a.gripper_enabled = False
+                a.gripper_open_pos = None
                 a.gripper_anchor = None
+                a.gripper_soft = False
+                a.grip_cmd = None
             for hid in (7, 8):
                 self.head[hid] = self.left.read_position(hid)
             self.head_user_anchor = None
@@ -621,43 +719,64 @@ class Teleop:
                     a.anchor_p = tuple(float(v) for v in c["p"][:3])
                     a.anchor_q = q_norm(tuple(float(v) for v in c["q"][:4]))
                     a.anchor_servo = servo
+                    sgn = ARM_SIGNS[side]
+                    t1_0 = SO101_THETA1_HOME + sgn["j2"] * (servo[2] - SO101_HOME_POS2) / TICKS_PER_RAD
+                    t2_0 = SO101_THETA2_HOME + sgn["j3"] * (servo[3] - SO101_HOME_POS3) / TICKS_PER_RAD
+                    t2_0 = max(0.08, min(math.pi - 0.08, t2_0))
+                    r0, z0 = SO101_IK.forward_kinematics(t1_0, t2_0)
+                    r0, z0 = SO101_IK.clamp_workspace(r0, z0)
+                    t1_0, t2_0 = SO101_IK.inverse_kinematics(r0, z0)
+                    a.anchor_theta = (t1_0, t2_0)
+                    a.anchor_rz = (r0, z0)
                     a.cmd = dict(servo)
                     a.engaged = True
-                    log("%s arm engaged at %s" % (side, servo))
+                    log("%s arm engaged (IK r0=%.3f z0=%.3f) at %s" % (side, r0, z0, servo))
             elif (not held or not tracked) and a.engaged:
                 a.engaged = False   # hold last position (torque stays on until STOP/watchdog)
                 log("%s arm released (holding)" % side)
             if a.engaged:
                 self._follow(a, c, bus)
-            # gripper via trigger (independent of grip dead-man, only in LIVE)
+            # gripper via trigger (always active in LIVE; default OPEN, squeeze closes, release opens)
             trig = float(c.get("trigger", 0.0)) if c else 0.0
             self._gripper(a, bus, trig)
 
-    def _follow(self, a, c, bus):
-        p = tuple(float(v) for v in c["p"][:3])
-        q = q_norm(tuple(float(v) for v in c["q"][:4]))
+    def _compute_ik_targets(self, a, p, q):
+        """Pure-math 6-DOF SO-101 IK target calculation (side-aware, zero-jump relative anchor)."""
+        sgn = ARM_SIGNS[a.side]
         dx = p[0] - a.anchor_p[0]
         dy = p[1] - a.anchor_p[1]
         dz_ = p[2] - a.anchor_p[2]
-        fwd = -dz_                                   # WebXR: -Z is forward
-        # rotate displacement into the anchor controller frame? keep world frame (user faces robot roughly)
-        # v2: David verified live that left/right AND up/down were mirrored.
-        # Flip horizontal base yaw on both arms, and flip vertical shoulder (ID 2).
-        # Elbow (ID 3) stays mapped to forward/back: David did not report reach inverted.
-        yaw_sign = 1.0 if a.side == "left" else -1.0
-        targets = {
-            1: a.anchor_servo[1] + yaw_sign * dx * TICKS_PER_M,
-            2: a.anchor_servo[2] - dy * TICKS_PER_M,          # hand up (dy>0) now raises the arm
-            3: a.anchor_servo[3] - fwd * TICKS_PER_M,         # - unfolds elbow (forward/back unchanged)
-        }
+        fwd = -dz_                                   # WebXR: -Z is forward away from user
+
+        r0, z0 = a.anchor_rz
+        t1_0, t2_0 = a.anchor_theta
+        r_tgt = r0 + IK_GAIN * fwd
+        z_tgt = z0 + IK_GAIN * dy
+        t1, t2 = SO101_IK.inverse_kinematics(r_tgt, z_tgt)
+        dt1 = t1 - t1_0
+        dt2 = t2 - t2_0
+        # Forearm world pitch change = dt1 - dt2; compensate ID 4 by -(dt1 - dt2) to keep gripper level
+        dphi_forearm = dt1 - dt2
+
         q_rel = q_mul(q_conj(a.anchor_q), q)
         fwd_axis = q_rotate(a.anchor_q, (0.0, 0.0, -1.0))
         right_axis = q_rotate(a.anchor_q, (1.0, 0.0, 0.0))
         q_rel_world = q_mul(q_mul(a.anchor_q, q_rel), q_conj(a.anchor_q))
         roll = twist_angle(q_rel_world, fwd_axis)
         pitch = twist_angle(q_rel_world, right_axis)
-        targets[4] = a.anchor_servo[4] + pitch * WRIST_GAIN
-        targets[5] = a.anchor_servo[5] + roll * WRIST_GAIN
+
+        return {
+            1: a.anchor_servo[1] + sgn["yaw"] * dx * YAW_TICKS_PER_M,
+            2: a.anchor_servo[2] + sgn["j2"] * dt1 * TICKS_PER_RAD,
+            3: a.anchor_servo[3] + sgn["j3"] * dt2 * TICKS_PER_RAD,
+            4: a.anchor_servo[4] + sgn["j4_comp"] * (-dphi_forearm) * TICKS_PER_RAD + sgn["j4_pitch"] * pitch * WRIST_GAIN,
+            5: a.anchor_servo[5] + sgn["j5_roll"] * roll * WRIST_GAIN,
+        }
+
+    def _follow(self, a, c, bus):
+        p = tuple(float(v) for v in c["p"][:3])
+        q = q_norm(tuple(float(v) for v in c["q"][:4]))
+        targets = self._compute_ik_targets(a, p, q)
         for sid, tgt in targets.items():
             base = a.anchor_servo[sid]
             tgt = max(base - MAX_DELTA, min(base + MAX_DELTA, tgt))
@@ -670,31 +789,36 @@ class Teleop:
             a.cmd[sid] = new
 
     def _gripper(self, a, bus, trig):
-        if trig >= TRIGGER_THRESHOLD and not a.gripper_enabled:
+        # Best practice: initialize OPEN as soon as LIVE starts, even when trigger == 0.0.
+        if not a.gripper_enabled:
             cur = bus.read_position(6)
             if cur is None:
                 return
-            a.gripper_anchor = cur
-            bus.write_u16(6, REG_TORQUE_LIMIT, GRIP_SOFT)
-            a.gripper_soft = True
-            bus.prepare_position_servo(6, 300)
-            bus.write_u16(6, REG_TORQUE_LIMIT, GRIP_SOFT)
-            a.gripper_enabled = True
-            a.grip_cmd = cur
-        if not a.gripper_enabled:
-            return
-        t = max(0.0, min(1.0, (trig - TRIGGER_THRESHOLD) / (1.0 - TRIGGER_THRESHOLD))) if trig >= TRIGGER_THRESHOLD else 0.0
-        # close direction: opposite of "open" (+). anchor = position when trigger was first pressed.
-        tgt = clamp_pos(a.gripper_anchor - t * GRIPPER_CLOSE_TRAVEL)
-        prev = getattr(a, "grip_cmd", a.gripper_anchor)
-        step = max(-12, min(12, tgt - prev))
-        new = clamp_pos(prev + step)
-        if abs(new - prev) >= 1:
-            bus.move_to(6, new, 300)
-        a.grip_cmd = new
-        if trig < 0.05 and a.gripper_soft and abs(new - a.gripper_anchor) < 20:
+            a.gripper_open_pos = clamp_pos(cur)
+            a.gripper_anchor = a.gripper_open_pos
+            bus.write_u16(6, REG_TORQUE_LIMIT, GRIP_FULL)
+            bus.prepare_position_servo(6, 400)
             bus.write_u16(6, REG_TORQUE_LIMIT, GRIP_FULL)
             a.gripper_soft = False
+            a.gripper_enabled = True
+            a.grip_cmd = a.gripper_open_pos
+        if trig >= TRIGGER_THRESHOLD:
+            if not a.gripper_soft:
+                bus.write_u16(6, REG_TORQUE_LIMIT, GRIP_SOFT)
+                a.gripper_soft = True
+            t = max(0.0, min(1.0, (trig - TRIGGER_THRESHOLD) / (1.0 - TRIGGER_THRESHOLD)))
+            tgt = clamp_pos(a.gripper_open_pos - t * GRIPPER_CLOSE_TRAVEL)
+        else:
+            if a.gripper_soft:
+                bus.write_u16(6, REG_TORQUE_LIMIT, GRIP_FULL)
+                a.gripper_soft = False
+            tgt = a.gripper_open_pos
+        prev = a.grip_cmd if a.grip_cmd is not None else a.gripper_open_pos
+        step = max(-GRIPPER_MAX_STEP, min(GRIPPER_MAX_STEP, tgt - prev))
+        new = clamp_pos(prev + step)
+        if abs(new - prev) >= 1:
+            bus.move_to(6, new, 400)
+        a.grip_cmd = new
 
     def _drive(self, fwd, turn):
         """fwd > 0 forward, turn > 0 = turn right (clockwise)."""
@@ -841,6 +965,7 @@ class Teleop:
                 "wheels": list(self.wheels), "head": self.head,
                 "left": cs("left"), "right": cs("right"),
                 "age": round(time.time() - self.last_packet, 2) if self.last_packet else None,
+                "cams": read_cam_status_info(),
             }
 
 
@@ -861,17 +986,18 @@ CAM_STATUS = "/tmp/et_quest_cam_status"
 SWIFT_STREAM_SOURCE = r"""
 import AVFoundation
 import CoreImage
+import CoreGraphics
 import ImageIO
 import Foundation
 
 let args = CommandLine.arguments
-guard args.count >= 4 else {
-    fputs("Usage: et_quest_cam_stream <uid> <out_jpg> <demand_file>\n", stderr)
+guard args.count >= 6 else {
+    fputs("Usage: et_quest_cam_stream <out_jpg> <demand_file> <uid_left> <uid_head> <uid_right>\n", stderr)
     exit(2)
 }
-let wantedUid = args[1]
-let outPath = args[2]
-let demandPath = args[3]
+let outPath = args[1]
+let demandPath = args[2]
+let slotUids = [args[3], args[4], args[5]]
 let statusPath = "/tmp/et_quest_cam_status"
 
 func writeStatus(_ s: String) {
@@ -890,88 +1016,176 @@ let discovery = AVCaptureDevice.DiscoverySession(
     mediaType: .video,
     position: .unspecified
 )
-guard let dev = discovery.devices.first(where: { $0.uniqueID == wantedUid }) else {
-    writeStatus("CAMERA_NOT_FOUND:\(wantedUid)")
-    fputs("CAMERA_NOT_FOUND\n", stderr)
-    exit(4)
-}
+var devByUid: [String: AVCaptureDevice] = [:]
+for d in discovery.devices { devByUid[d.uniqueID] = d }
 
 func demandFresh() -> Bool {
     guard let attrs = try? FileManager.default.attributesOfItem(atPath: demandPath),
           let m = attrs[.modificationDate] as? Date else { return false }
-    return Date().timeIntervalSince(m) < 4.0
+    return Date().timeIntervalSince(m) < 4.5
 }
 
-final class Streamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
-    let outPath: String
-    let ctx = CIContext(options: [.useSoftwareRenderer: false])
-    var lastSave = Date.distantPast
-    var saved = 0
-    init(_ outPath: String) { self.outPath = outPath }
+let tileW = 256
+let tileH = 144
+let stripW = tileW * 3
+let stripH = tileH
+
+final class SlotCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+    let slot: Int
+    let uid: String
+    let session = AVCaptureSession()
+    let lock = NSLock()
+    let ciCtx = CIContext(options: [.useSoftwareRenderer: false])
+    var latest: CGImage?
+    var lastFrame = Date.distantPast
+    var ready = false
+
+    init(slot: Int, uid: String, device: AVCaptureDevice) {
+        self.slot = slot
+        self.uid = uid
+        super.init()
+        // Use low/CIF preset so 3 USB 2.0 cameras share hub bandwidth reliably
+        if session.canSetSessionPreset(.low) {
+            session.sessionPreset = .low
+        } else if session.canSetSessionPreset(.cif352x288) {
+            session.sessionPreset = .cif352x288
+        } else if session.canSetSessionPreset(.vga640x480) {
+            session.sessionPreset = .vga640x480
+        }
+        do {
+            let input = try AVCaptureDeviceInput(device: device)
+            if session.canAddInput(input) { session.addInput(input) }
+            let output = AVCaptureVideoDataOutput()
+            output.alwaysDiscardsLateVideoFrames = true
+            output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+            let q = DispatchQueue(label: "et.quest.cam.\(slot)")
+            output.setSampleBufferDelegate(self, queue: q)
+            if session.canAddOutput(output) {
+                session.addOutput(output)
+                ready = true
+            }
+        } catch {
+            ready = false
+        }
+    }
+
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         let now = Date()
-        if now.timeIntervalSince(lastSave) < 0.13 { return }
+        if now.timeIntervalSince(lastFrame) < 0.14 { return }
         guard let imgBuf = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let ci = CIImage(cvPixelBuffer: imgBuf)
-        let scale = min(1.0, 640.0 / max(ci.extent.width, 1.0))
-        let scaled = scale < 1.0 ? ci.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : ci
-        guard let cg = ctx.createCGImage(scaled, from: scaled.extent) else { return }
-        let tmp = outPath + ".tmp"
-        let url = URL(fileURLWithPath: tmp) as CFURL
-        guard let dest = CGImageDestinationCreateWithURL(url, "public.jpeg" as CFString, 1, nil) else { return }
-        let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.62]
-        CGImageDestinationAddImage(dest, cg, opts as CFDictionary)
-        if CGImageDestinationFinalize(dest) {
-            _ = try? FileManager.default.replaceItemAt(URL(fileURLWithPath: outPath), withItemAt: URL(fileURLWithPath: tmp))
-            if !FileManager.default.fileExists(atPath: outPath) {
-                try? FileManager.default.moveItem(atPath: tmp, toPath: outPath)
-            }
-            lastSave = now
-            saved += 1
-            if saved == 1 || saved % 40 == 0 {
-                writeStatus("OK:\(wantedUid):\(saved)")
-            }
+        let ext = ci.extent
+        if ext.width < 1 || ext.height < 1 { return }
+        // Aspect-fill into 256x144
+        let sx = CGFloat(tileW) / ext.width
+        let sy = CGFloat(tileH) / ext.height
+        let s = max(sx, sy)
+        let scaled = ci.transformed(by: CGAffineTransform(scaleX: s, y: s))
+        let cx = scaled.extent.origin.x + (scaled.extent.width - CGFloat(tileW)) * 0.5
+        let cy = scaled.extent.origin.y + (scaled.extent.height - CGFloat(tileH)) * 0.5
+        let crop = CGRect(x: cx, y: cy, width: CGFloat(tileW), height: CGFloat(tileH))
+        guard let cg = ciCtx.createCGImage(scaled, from: crop) else { return }
+        lock.lock()
+        latest = cg
+        lastFrame = now
+        lock.unlock()
+    }
+
+    func getFrame() -> CGImage? {
+        lock.lock()
+        let img = latest
+        lock.unlock()
+        return img
+    }
+}
+
+var slots: [SlotCapture?] = [nil, nil, nil]
+var configured = 0
+// Start head slot (index 1) first so it always gets USB bandwidth priority
+for idx in [1, 0, 2] {
+    let u = slotUids[idx]
+    if u != "-", let dev = devByUid[u] {
+        let sc = SlotCapture(slot: idx, uid: u, device: dev)
+        if sc.ready {
+            slots[idx] = sc
+            configured += 1
         }
     }
 }
 
-let session = AVCaptureSession()
-if session.canSetSessionPreset(.vga640x480) {
-    session.sessionPreset = .vga640x480
-} else if session.canSetSessionPreset(.medium) {
-    session.sessionPreset = .medium
+guard configured > 0 else {
+    writeStatus("CAMERA_NOT_FOUND:\(slotUids.joined(separator: ","))")
+    fputs("CAMERA_NOT_FOUND\n", stderr)
+    exit(4)
 }
-let streamer = Streamer(outPath)
-do {
-    let input = try AVCaptureDeviceInput(device: dev)
-    if session.canAddInput(input) { session.addInput(input) }
-    let output = AVCaptureVideoDataOutput()
-    output.alwaysDiscardsLateVideoFrames = true
-    output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
-    let q = DispatchQueue(label: "et.quest.cam")
-    output.setSampleBufferDelegate(streamer, queue: q)
-    if session.canAddOutput(output) { session.addOutput(output) }
-} catch {
-    writeStatus("CAMERA_ERROR:\(error)")
-    fputs("CAMERA_ERROR:\(error)\n", stderr)
-    exit(6)
+
+func renderStrip() -> Int {
+    let cs = CGColorSpaceCreateDeviceRGB()
+    let info = CGImageAlphaInfo.premultipliedLast.rawValue
+    guard let ctx = CGContext(data: nil, width: stripW, height: stripH, bitsPerComponent: 8, bytesPerRow: 0, space: cs, bitmapInfo: info) else {
+        return 0
+    }
+    ctx.setFillColor(red: 0.04, green: 0.06, blue: 0.10, alpha: 1.0)
+    ctx.fill(CGRect(x: 0, y: 0, width: stripW, height: stripH))
+    var liveCount = 0
+    for i in 0..<3 {
+        if let img = slots[i]?.getFrame() {
+            ctx.draw(img, in: CGRect(x: i * tileW, y: 0, width: tileW, height: tileH))
+            liveCount += 1
+        }
+    }
+    if liveCount == 0 { return 0 }
+    // Subtle divider lines
+    ctx.setFillColor(red: 0.15, green: 0.22, blue: 0.34, alpha: 0.9)
+    ctx.fill(CGRect(x: tileW - 1, y: 0, width: 2, height: stripH))
+    ctx.fill(CGRect(x: tileW * 2 - 1, y: 0, width: 2, height: stripH))
+    guard let outImg = ctx.makeImage() else { return 0 }
+    let tmp = outPath + ".tmp"
+    let url = URL(fileURLWithPath: tmp) as CFURL
+    guard let dest = CGImageDestinationCreateWithURL(url, "public.jpeg" as CFString, 1, nil) else { return 0 }
+    let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.68]
+    CGImageDestinationAddImage(dest, outImg, opts as CFDictionary)
+    if CGImageDestinationFinalize(dest) {
+        _ = try? FileManager.default.replaceItemAt(URL(fileURLWithPath: outPath), withItemAt: URL(fileURLWithPath: tmp))
+        if !FileManager.default.fileExists(atPath: outPath) {
+            try? FileManager.default.moveItem(atPath: tmp, toPath: outPath)
+        }
+        return liveCount
+    }
+    return 0
 }
 
 var running = false
-writeStatus("IDLE:\(wantedUid)")
+var saved = 0
+writeStatus("IDLE:\(configured)/3")
 while true {
     if demandFresh() {
         if !running {
-            session.startRunning()
+            // Start head first, then left/right with tiny stagger for USB 2.0 stability
+            for idx in [1, 0, 2] {
+                if let sc = slots[idx] {
+                    sc.session.startRunning()
+                    Thread.sleep(forTimeInterval: 0.08)
+                }
+            }
             running = true
-            writeStatus("STREAMING:\(wantedUid)")
+            writeStatus("STREAMING:\(configured)/3")
         }
-        Thread.sleep(forTimeInterval: 0.15)
+        let n = renderStrip()
+        if n > 0 {
+            saved += 1
+            if saved == 1 || saved % 25 == 0 {
+                writeStatus("OK:\(n)/3:\(saved)")
+            }
+        }
+        Thread.sleep(forTimeInterval: 0.18)
     } else {
         if running {
-            session.stopRunning()
+            for idx in [0, 2, 1] {
+                slots[idx]?.session.stopRunning()
+            }
             running = false
-            writeStatus("IDLE:\(wantedUid)")
+            writeStatus("IDLE:\(configured)/3")
         }
         Thread.sleep(forTimeInterval: 0.35)
     }
@@ -982,6 +1196,7 @@ WS_CLIENTS = 0
 WS_CLIENTS_LOCK = threading.Lock()
 CAM_PROC = None
 CAM_UID_ACTIVE = None
+CAM_SLOTS_ACTIVE = ("-", "-", "-")
 LAST_CAM_REQUEST = 0.0
 
 
@@ -996,29 +1211,52 @@ def _touch(path):
 def camera_wanted():
     with WS_CLIENTS_LOCK:
         n = WS_CLIENTS
-    return n > 0 or (time.time() - LAST_CAM_REQUEST) < 4.0
+    return n > 0 or (time.time() - LAST_CAM_REQUEST) < 4.5
 
 
-def list_camera_uids():
-    # Discovery only; does not open a capture session.
-    helper = "/tmp/et_quest_camlist.swift"
+def read_cam_status_info():
     try:
-        r = subprocess.run(["/usr/bin/swift", helper], capture_output=True, text=True, timeout=40)
-        return r.stdout
-    except Exception:
-        return ""
-
-
-def choose_head_uid():
-    listing = ""
-    try:
-        listing = open("/tmp/et_quest_cam_uids.txt").read()
+        raw = open(CAM_STATUS).read().strip()
     except OSError:
-        listing = ""
-    for uid in HEAD_CAM_UIDS:
-        if uid in listing:
-            return uid
-    return HEAD_CAM_UIDS[0]
+        raw = ""
+    return {"status": raw, "slots": list(CAM_SLOTS_ACTIVE)}
+
+
+def choose_camera_slots():
+    """Return (uid_left, uid_head, uid_right); '-' if a slot is absent.
+    Always prioritizes the verified room head camera in the center slot."""
+    rows = []
+    try:
+        for line in open("/tmp/et_quest_cam_uids.txt"):
+            line = line.strip()
+            if not line:
+                continue
+            parts = line.split("\t", 1)
+            uid = parts[0].strip()
+            name = parts[1].strip() if len(parts) > 1 else ""
+            rows.append((uid, name))
+    except OSError:
+        pass
+    uids = [u for u, _ in rows]
+    head_uid = "-"
+    for cand in HEAD_CAM_UIDS:
+        if cand in uids:
+            head_uid = cand
+            break
+    # Collect other external USB2.0_CAM1 cameras (never built-in FaceTime camera)
+    others = []
+    for u, name in rows:
+        if u == head_uid:
+            continue
+        if "USB" in name.upper() or u.startswith("0x"):
+            if "FaceTime" not in name and "Desk View" not in name:
+                others.append(u)
+    others.sort()
+    if head_uid == "-" and others:
+        head_uid = others.pop(0)
+    left_uid = others[0] if len(others) >= 1 else "-"
+    right_uid = others[1] if len(others) >= 2 else "-"
+    return (left_uid, head_uid, right_uid)
 
 
 def ensure_cam_binary():
@@ -1034,7 +1272,7 @@ def ensure_cam_binary():
         r = subprocess.run(["/usr/bin/swiftc", "-O", CAM_STREAM_SRC, "-o", CAM_STREAM_BIN],
                            capture_output=True, text=True, timeout=90)
         if r.returncode == 0 and os.path.isfile(CAM_STREAM_BIN):
-            log("Kamera-Streamer kompiliert: %s" % CAM_STREAM_BIN)
+            log("3-Kamera-Streamer kompiliert: %s" % CAM_STREAM_BIN)
             return True
         log("swiftc Kamera-Streamer fehlgeschlagen: %s" % (r.stderr or r.stdout)[-300:])
     except Exception as e:
@@ -1047,7 +1285,7 @@ def refresh_camera_list():
     code = (
         "import AVFoundation\n"
         "let d = AVCaptureDevice.DiscoverySession(deviceTypes: [.external, .builtInWideAngleCamera], mediaType: .video, position: .unspecified)\n"
-        "for dev in d.devices { print(dev.uniqueID) }\n"
+        "for dev in d.devices { print(\"\\(dev.uniqueID)\\t\\(dev.localizedName)\") }\n"
     )
     try:
         with open(src, "w") as f:
@@ -1060,13 +1298,17 @@ def refresh_camera_list():
 
 
 def camera_loop():
-    global CAM_PROC, CAM_UID_ACTIVE
+    global CAM_PROC, CAM_UID_ACTIVE, CAM_SLOTS_ACTIVE
     if SIM:
         return
     refresh_camera_list()
-    uid = choose_head_uid()
-    CAM_UID_ACTIVE = uid
-    log("Kopfkamera fuer Quest-HUD: %s" % uid)
+    slots = choose_camera_slots()
+    CAM_SLOTS_ACTIVE = slots
+    CAM_UID_ACTIVE = slots[1]
+    log("3-Kamera-Leiste fuer Quest-HUD (L | KOPF | R): %s" % (slots,))
+    if all(s == "-" for s in slots):
+        log("Keine E.T.-Kameras gefunden")
+        return
     if not ensure_cam_binary():
         return
     while not STOP.is_set():
@@ -1077,7 +1319,7 @@ def camera_loop():
                 if CAM_PROC is not None:
                     log("Kamera-Streamer beendet (exit %s), Neustart" % CAM_PROC.returncode)
                 CAM_PROC = subprocess.Popen(
-                    [CAM_STREAM_BIN, uid, CAM_LATEST, CAM_DEMAND],
+                    [CAM_STREAM_BIN, CAM_LATEST, CAM_DEMAND, slots[0], slots[1], slots[2]],
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
         except Exception as e:
@@ -1403,7 +1645,7 @@ PAGE = r"""<!DOCTYPE html>
   <div class="row">
     <div class="card"><b>Linker Controller</b><pre id="cl">–</pre></div>
     <div class="card"><b>Rechter Controller</b><pre id="cr">–</pre></div>
-    <div class="card"><b>E.T. Kopfkamera</b><img id="camPreview" alt="Kopfkamera"><div id="camState">Kamera wird geladen …</div><div id="gripPct" class="big">Greifer L: – | R: –</div></div>
+    <div class="card"><b>E.T. 3-Kamera-Leiste (L | Kopf | R)</b><img id="camPreview" alt="3-Kamera-Leiste"><div id="camState">Kameras werden geladen …</div><div id="gripPct" class="big">Greifer L: – | R: –</div></div>
   </div>
   <div class="card" id="help">
     <b>Bedienung:</b> Start immer im <b>TESTMODUS</b> (nichts bewegt sich). LIVE per Button oder <b>A/X 1 s halten</b>.
@@ -1418,7 +1660,7 @@ PAGE = r"""<!DOCTYPE html>
   var ws = null, wsOk = false, status = null;
   var pendingCmd = null, sessionEnd = false;
   var session = null, refSpace = null, gl = null;
-  var hudCanvas = document.createElement('canvas'); hudCanvas.width = 1024; hudCanvas.height = 512;
+  var hudCanvas = document.createElement('canvas'); hudCanvas.width = 768; hudCanvas.height = 192;
   var hctx = hudCanvas.getContext('2d');
   var hudTex = null, prog = null, quad = null, texLoc = null;
   var local = {left:null, right:null};
@@ -1558,52 +1800,58 @@ PAGE = r"""<!DOCTYPE html>
   setInterval(function(){ if (!session) { local.left = null; local.right = null; sendState(); } }, 100);
 
   function drawHud(){
-    hctx.clearRect(0,0,1024,512);
-    hctx.fillStyle = 'rgba(10, 14, 24, 0.82)'; hctx.fillRect(0,0,1024,512);
-    hctx.fillStyle = '#fff'; hctx.font = 'bold 46px sans-serif';
-    hctx.fillText('E.T. — Meta Quest 3S', 24, 52);
-    var live = status && status.mode === 'live';
-    hctx.fillStyle = live ? '#5dff9b' : '#ffd166'; hctx.font = 'bold 48px sans-serif';
-    hctx.fillText(live ? 'LIVE-STEUERUNG' : 'TESTMODUS', 24, 112);
-    hctx.fillStyle = '#fff'; hctx.font = '32px sans-serif';
-    hctx.fillText(wsOk ? 'WSS Verbunden' : 'WSS getrennt', 24, 156);
-    var v = status ? status.volts || {} : {}, p = status ? status.ports || {} : {};
-    function vs(s){ if (!p[s]) return 'USB fehlt'; return (v[s]==null) ? 'keine Antwort' : v[s].toFixed(1)+'V'; }
-    hctx.fillText('Spannung L: ' + vs('left') + ' | R: ' + vs('right'), 24, 198);
-    hctx.font = 'bold 36px sans-serif'; hctx.fillStyle = '#ffe08a';
-    hctx.fillText('Trigger = Greifer', 24, 250);
-    hctx.fillStyle = '#fff'; hctx.font = 'bold 34px sans-serif';
-    hctx.fillText('Greifer L: ' + gripPct(local.left) + ' | R: ' + gripPct(local.right), 24, 296);
-    hctx.font = '28px sans-serif';
-    function line(c, name){ if (!c) return name + ': nicht erkannt';
-      return name + ': Grip ' + c.grip.toFixed(2) + (status && status[name === 'Links' ? 'left' : 'right'] && status[name === 'Links' ? 'left' : 'right'].engaged ? '  ARM FOLGT' : ''); }
-    hctx.fillText(line(local.left, 'Links'), 24, 340);
-    hctx.fillText(line(local.right, 'Rechts'), 24, 376);
-    hctx.font = '24px sans-serif'; hctx.fillStyle = '#bcd';
-    var msg = status ? (status.message || '') : '';
-    hctx.fillText(msg.substring(0, 42), 24, 420);
-    hctx.fillText('GRIP=Arm | Trigger=Greifer | Kopf folgt Kopf | B/Y=NOT-AUS', 24, 458);
-    hctx.fillText('A/X 1s halten = LIVE', 24, 492);
-
-    var cx = 560, cy = 70, cw = 440, ch = 330;
-    hctx.fillStyle = '#05070c'; hctx.fillRect(cx, cy, cw, ch);
+    var W = 768, H = 192, camH = 144;
+    hctx.clearRect(0, 0, W, H);
+    // Compact 3-camera strip (L | KOPF | R)
+    hctx.fillStyle = 'rgba(8, 12, 22, 0.84)';
+    hctx.fillRect(0, 0, W, camH);
     if (camOk && camImg && camImg.width) {
-      try { hctx.drawImage(camImg, cx, cy, cw, ch); } catch(e) {}
-      hctx.fillStyle = 'rgba(0,0,0,0.45)'; hctx.fillRect(cx, cy, cw, 36);
-      hctx.fillStyle = '#fff'; hctx.font = 'bold 26px sans-serif';
-      hctx.fillText('E.T. Kopfkamera', cx + 12, cy + 27);
+      try { hctx.drawImage(camImg, 0, 0, W, camH); } catch(e) {}
     } else {
-      hctx.fillStyle = '#9ab'; hctx.font = '28px sans-serif';
-      hctx.fillText('Kopfkamera nicht verfügbar', cx + 28, cy + 170);
+      hctx.fillStyle = '#8fa3bf';
+      hctx.font = 'bold 22px sans-serif';
+      hctx.fillText('Kameras werden geladen …', 240, 80);
     }
+    // Tiny corner labels for L | KOPF | R
+    var labels = ['L', 'KOPF', 'R'];
+    hctx.font = 'bold 16px sans-serif';
+    for (var i = 0; i < 3; i++) {
+      var lx = i * 256 + 6;
+      var lw = labels[i].length * 11 + 14;
+      hctx.fillStyle = 'rgba(0, 0, 0, 0.55)';
+      hctx.fillRect(lx, 6, lw, 22);
+      hctx.fillStyle = '#eef4ff';
+      hctx.fillText(labels[i], lx + 7, 22);
+    }
+    // Thin frame around camera strip
+    hctx.strokeStyle = 'rgba(120, 160, 220, 0.45)';
+    hctx.lineWidth = 2;
+    hctx.strokeRect(1, 1, W - 2, camH - 2);
+
+    // Tiny minimal 1-line status pill directly underneath
+    var live = status && status.mode === 'live';
+    var v = status ? status.volts || {} : {}, p = status ? status.ports || {} : {};
+    function vs(s){ if (!p[s]) return 'USB?'; return (v[s]==null) ? '--V' : v[s].toFixed(1)+'V'; }
+    hctx.fillStyle = 'rgba(8, 12, 22, 0.78)';
+    hctx.fillRect(0, camH + 4, W, H - camH - 4);
+    hctx.fillStyle = live ? '#5dff9b' : '#ffd166';
+    hctx.font = 'bold 24px sans-serif';
+    hctx.fillText(live ? '● LIVE' : '○ TEST', 14, camH + 34);
+    hctx.fillStyle = '#dbe7ff';
+    hctx.font = 'bold 22px sans-serif';
+    hctx.fillText('L ' + vs('left') + '  |  R ' + vs('right'), 145, camH + 34);
+    var gTxt = 'Greifer L ' + gripPct(local.left) + '  R ' + gripPct(local.right);
+    hctx.fillStyle = '#9ec5ff';
+    hctx.font = '20px sans-serif';
+    hctx.fillText(gTxt, 445, camH + 33);
   }
 
   function initGL(canvas){
     gl = canvas.getContext('webgl', {alpha:true, antialias:true, premultipliedAlpha:false});
     if (!gl) return;
     var vs = 'attribute vec2 p; varying vec2 uv; void main(){ uv = vec2(p.x*0.5+0.5, 0.5-p.y*0.5); gl_Position = vec4(p*0.6, 0.0, 1.0); }';
-    // place HUD in upper part
-    vs = 'attribute vec2 p; varying vec2 uv; void main(){ uv = vec2(p.x*0.5+0.5, 0.5-p.y*0.5); gl_Position = vec4(p.x*0.66, p.y*0.36 - 0.14, 0.0, 1.0); }';
+    // Compact upper-right 3-cam strip in comfortable Quest FOV (center Passthrough completely free!)
+    vs = 'attribute vec2 p; varying vec2 uv; void main(){ uv = vec2(p.x*0.5+0.5, 0.5-p.y*0.5); gl_Position = vec4(p.x*0.34 + 0.30, p.y*0.085 + 0.315, 0.0, 1.0); }';
     var fs = 'precision mediump float; varying vec2 uv; uniform sampler2D t; void main(){ gl_FragColor = texture2D(t, uv); }';
     function sh(type, src){ var s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; }
     prog = gl.createProgram(); gl.attachShader(prog, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, fs)); gl.linkProgram(prog);
