@@ -46,7 +46,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-VERSION = "et_quest_teleop v4.1 (25.12.2026)"
+VERSION = "et_quest_teleop v4.2 (25.12.2026)"
 
 LEFT_PORT = "/dev/cu.usbmodem5B790144191"   # Left arm IDs 1..6, Head pan=7 tilt=8
 RIGHT_PORT = "/dev/cu.usbmodem5C940864321"  # Right arm IDs 1..6, Wheels IDs 9..10
@@ -94,6 +94,9 @@ ARM_SIGNS = {
     "left":  {"yaw": 1.0, "j2": -1.0, "j3": 1.0, "j4_comp": -1.0, "j4_pitch": 1.0, "j5_roll": 1.0},
     "right": {"yaw": 1.0, "j2":  1.0, "j3": 1.0, "j4_comp":  1.0, "j4_pitch": 1.0, "j5_roll": 1.0},
 }
+# v4.2: David verified live that LEFT forward/back reach is correct, RIGHT reach was inverted.
+# Flip ONLY the right arm's radial forward/back component (up/down and left/right untouched).
+ARM_REACH_SIGN = {"left": 1.0, "right": -1.0}
 
 IK_GAIN = 0.85                # meters of end-effector motion per meter of hand motion
 YAW_TICKS_PER_M = 2000.0      # hand X displacement -> base yaw (ID 1) ticks
@@ -103,11 +106,20 @@ MAX_STEP_PER_TICK = 24        # rate limit per control tick (~50 Hz) => ~1200 ti
 WRIST_GAIN = 650.0            # ticks per radian of wrist rotation
 GRIP_THRESHOLD = 0.6
 TRIGGER_THRESHOLD = 0.12
-GRIPPER_CLOSE_TRAVEL = 600    # trigger 1.0 closes gripper by this many ticks from open pos
+GRIPPER_CLOSE_TRAVEL = 600    # legacy (v4/v4.1)
+# v4.2: on SO-101 higher ID6 ticks = OPEN (et_breakfast_show GRIP_OPEN_DELTA = +500), HOME 2053 = CLOSED.
+GRIP_OPEN_POS = 2720          # trigger 0 -> wide open
+GRIP_CLOSED_POS = 2000        # trigger 1 -> closed
+GRIPPER_TRIGGER_ON = 0.08
+GRIPPER_SPEED = 500
+GRIPPER_ACC = 20
 GRIPPER_MAX_STEP = 18         # smooth & responsive gripper open/close rate per tick
 HEAD_TRACK_GAIN = 650.0       # ticks per radian of user head yaw/pitch
 HEAD_PAN_MIN, HEAD_PAN_MAX = 1200, 2900
-HEAD_TILT_MIN, HEAD_TILT_MAX = 1550, 2500
+HEAD_TILT_MIN, HEAD_TILT_MAX = 1550, 2250   # v4.2: no upper stop, no 90 deg drop onto the phone
+# v4.2: verified room-facing neutral pose (24.12.: ID8 ~1850 looks straight ahead; ~2050+ tilts down).
+# Torque-off in TESTMODUS lets gravity droop the head to ~2400-2500, so never anchor to that reading.
+HEAD_NEUTRAL = {7: 2048, 8: 1850}
 HEAD_ACC = 20
 HEAD_MAX_STEP = 16            # rate limit per control tick for the head
 STICK_DEADZONE = 0.15
@@ -756,6 +768,7 @@ class Teleop:
         dy = p[1] - a.anchor_p[1]
         dz_ = p[2] - a.anchor_p[2]
         fwd = -dz_                                   # WebXR: -Z is forward away from user
+        fwd *= ARM_REACH_SIGN[a.side]                # v4.2: right arm reach flipped, left unchanged
 
         r0, z0 = a.anchor_rz
         t1_0, t2_0 = a.anchor_theta
@@ -798,35 +811,38 @@ class Teleop:
             a.cmd[sid] = new
 
     def _gripper(self, a, bus, trig):
-        # Best practice: initialize OPEN as soon as LIVE starts, even when trigger == 0.0.
+        # v4.2: default OPEN. On the first LIVE control tick enable torque on ID 6 and
+        # smoothly open the gripper to GRIP_OPEN_POS, starting from its real current position.
         if not a.gripper_enabled:
             cur = bus.read_position(6)
             if cur is None:
                 return
-            a.gripper_open_pos = clamp_pos(cur)
-            a.gripper_anchor = a.gripper_open_pos
             bus.write_u16(6, REG_TORQUE_LIMIT, GRIP_FULL)
-            bus.prepare_position_servo(6, 400)
+            bus.prepare_position_servo(6, GRIPPER_SPEED)
+            bus.write_bytes(6, REG_ACCELERATION, bytes([GRIPPER_ACC]))
             bus.write_u16(6, REG_TORQUE_LIMIT, GRIP_FULL)
             a.gripper_soft = False
             a.gripper_enabled = True
-            a.grip_cmd = a.gripper_open_pos
-        if trig >= TRIGGER_THRESHOLD:
+            a.gripper_open_pos = GRIP_OPEN_POS
+            a.gripper_anchor = GRIP_CLOSED_POS
+            a.grip_cmd = clamp_pos(cur)
+        trig = max(0.0, min(1.0, trig))
+        if trig > GRIPPER_TRIGGER_ON:
             if not a.gripper_soft:
                 bus.write_u16(6, REG_TORQUE_LIMIT, GRIP_SOFT)
                 a.gripper_soft = True
-            t = max(0.0, min(1.0, (trig - TRIGGER_THRESHOLD) / (1.0 - TRIGGER_THRESHOLD)))
-            tgt = clamp_pos(a.gripper_open_pos - t * GRIPPER_CLOSE_TRAVEL)
+            tgt = GRIP_OPEN_POS - trig * (GRIP_OPEN_POS - GRIP_CLOSED_POS)
         else:
             if a.gripper_soft:
                 bus.write_u16(6, REG_TORQUE_LIMIT, GRIP_FULL)
                 a.gripper_soft = False
-            tgt = a.gripper_open_pos
-        prev = a.grip_cmd if a.grip_cmd is not None else a.gripper_open_pos
+            tgt = GRIP_OPEN_POS
+        tgt = clamp_pos(tgt)
+        prev = a.grip_cmd if a.grip_cmd is not None else tgt
         step = max(-GRIPPER_MAX_STEP, min(GRIPPER_MAX_STEP, tgt - prev))
         new = clamp_pos(prev + step)
         if abs(new - prev) >= 1:
-            bus.move_to(6, new, 400)
+            bus.move_to(6, new, GRIPPER_SPEED)
         a.grip_cmd = new
 
     def _drive(self, fwd, turn):
@@ -896,8 +912,15 @@ class Teleop:
     def _slew_head(self, hid, target, lo, hi):
         target = max(lo, min(hi, target))
         prev = self.head[hid] if self.head[hid] is not None else target
-        step = max(-HEAD_MAX_STEP, min(HEAD_MAX_STEP, target - prev))
-        new = max(lo, min(hi, prev + step))
+        # If the servo starts outside the safe range (e.g. drooped tilt ~2450 > 2250),
+        # walk it back in gently instead of clamping it in a single jump.
+        if prev > hi:
+            new = max(hi, prev - HEAD_MAX_STEP)
+        elif prev < lo:
+            new = min(lo, prev + HEAD_MAX_STEP)
+        else:
+            step = max(-HEAD_MAX_STEP, min(HEAD_MAX_STEP, target - prev))
+            new = max(lo, min(hi, prev + step))
         if abs(new - prev) >= 1:
             self.left.move_to(hid, new, HEAD_GOAL_SPEED)
         self.head[hid] = new
@@ -915,10 +938,8 @@ class Teleop:
                 self.head[7] = self.left.read_position(7)
             if self.head[8] is None:
                 self.head[8] = self.left.read_position(8)
-            self.head_robot_anchor = (
-                self.head[7] if self.head[7] is not None else 2048,
-                self.head[8] if self.head[8] is not None else 2048,
-            )
+            # v4.2: straight-ahead gaze == verified neutral pose, not the drooped torque-off reading.
+            self.head_robot_anchor = (HEAD_NEUTRAL[7], HEAD_NEUTRAL[8])
             self.head_trim = [0.0, 0.0]
 
         tracking = hq is not None and self.head_user_anchor is not None and self.head_robot_anchor is not None
@@ -1521,7 +1542,7 @@ def http_response(sock, code, ctype, body):
     if isinstance(body, str):
         body = body.encode("utf-8")
     reason = {200: "OK", 404: "Not Found", 405: "Method Not Allowed"}.get(code, "OK")
-    hdr = ("HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nCache-Control: no-store\r\n"
+    hdr = ("HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nCache-Control: no-store, no-cache, must-revalidate\r\nPragma: no-cache\r\n"
            "Connection: close\r\n\r\n" % (code, reason, ctype, len(body)))
     sock.sendall(hdr.encode("ascii") + body)
 
@@ -1640,6 +1661,7 @@ PAGE = r"""<!DOCTYPE html>
 <body>
 <div id="hud">
   <h1>E.T. — Meta Quest 3S Steuerung</h1>
+  <div id="ver" style="font-size:18px;color:#9fb3d1">et_quest_teleop v4.2 (25.12.2026)</div>
   <div class="row">
     <div class="card">Verbindung: <span id="conn" class="big bad">nicht verbunden</span></div>
     <div class="card">Modus: <span id="mode" class="big test">TESTMODUS</span></div>
@@ -1873,7 +1895,8 @@ PAGE = r"""<!DOCTYPE html>
     if (!gl) return;
     var vs = 'attribute vec2 p; varying vec2 uv; void main(){ uv = vec2(p.x*0.5+0.5, 0.5-p.y*0.5); gl_Position = vec4(p*0.6, 0.0, 1.0); }';
     // Compact upper-right 3-cam strip in comfortable Quest FOV (center Passthrough completely free!)
-    vs = 'attribute vec2 p; varying vec2 uv; void main(){ uv = vec2(p.x*0.5+0.5, 0.5-p.y*0.5); gl_Position = vec4(p.x*0.34, p.y*0.085 + 0.165, 0.0, 1.0); }';
+    // v4.2: horizontally centered (x -0.34..+0.34), y center -0.04 (y -0.125..+0.045)
+    vs = 'attribute vec2 p; varying vec2 uv; void main(){ uv = vec2(p.x*0.5+0.5, 0.5-p.y*0.5); gl_Position = vec4(p.x*0.34, p.y*0.085 - 0.04, 0.0, 1.0); }';
     var fs = 'precision mediump float; varying vec2 uv; uniform sampler2D t; void main(){ gl_FragColor = texture2D(t, uv); }';
     function sh(type, src){ var s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; }
     prog = gl.createProgram(); gl.attachShader(prog, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, fs)); gl.linkProgram(prog);
