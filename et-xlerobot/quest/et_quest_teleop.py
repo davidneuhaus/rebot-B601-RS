@@ -46,7 +46,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-VERSION = "et_quest_teleop v4.3 (25.12.2026)"
+VERSION = "et_quest_teleop v4.4 (25.12.2026)"
 
 LEFT_PORT = "/dev/cu.usbmodem5B790144191"   # Left arm IDs 1..6, Head pan=7 tilt=8
 RIGHT_PORT = "/dev/cu.usbmodem5C940864321"  # Right arm IDs 1..6, Wheels IDs 9..10
@@ -80,10 +80,20 @@ SO101_L2 = 0.1350             # lower arm / forearm length [m]
 SO101_THETA1_OFFSET = math.atan2(0.028, 0.11257)
 SO101_THETA2_OFFSET = math.atan2(0.0052, 0.1349) + SO101_THETA1_OFFSET
 TICKS_PER_RAD = 4096.0 / (2.0 * math.pi)
-SO101_HOME_POS2 = 1526        # verified folded home shoulder tick
-SO101_HOME_POS3 = 3051        # verified folded home elbow tick
-SO101_THETA1_HOME = math.radians(115.0)
-SO101_THETA2_HOME = math.radians(125.0)
+SO101_HOME_POS2 = 840         # v4.4: David's verified symmetric folded start pose (25.12.2026)
+SO101_HOME_POS3 = 3052
+SO101_THETA1_HOME = math.radians(135.0)
+SO101_THETA2_HOME = math.radians(140.0)
+
+# v4.4 calibrated poses
+ARM_START_POSE = {1: 2049, 2: 840, 3: 3052, 4: 2175, 5: 1022, 6: 2051}    # symmetric folded start
+ARM_READY_POSE = {1: 2048, 2: 1450, 3: 2450, 4: 2048, 5: 2048, 6: 2720}   # forward-ready, grippers open
+PRESET_SPEED = 350
+PRESET_ACC = 15
+PRESET_MAX_STEP = 10          # ticks per 50 Hz control tick (~500 ticks/s)
+TELEMETRY_PATH = "/tmp/et_quest_telemetry.jsonl"
+TELEMETRY_INTERVAL = 0.10
+TELEMETRY_MAX_BYTES = 5 * 1024 * 1024
 SO101_D_MAX = 0.96 * (SO101_L1 + SO101_L2)
 SO101_D_MIN = max(abs(SO101_L1 - SO101_L2) + 0.015, 0.035)
 SO101_R_MIN = 0.015
@@ -460,6 +470,14 @@ class ArmState:
         self.gripper_enabled = False
         self.grip_cmd = None
         self.trigger_prev = 0.0
+        # v4.4 cylindrical IK frame
+        self.anchor_fwd_xz = (0.0, 0.0, -1.0)
+        self.anchor_right_xz = (1.0, 0.0, 0.0)
+        self.anchor_yaw = 0.0
+        self.anchor_xy = (0.0, 0.0)
+        self.last_ik = None
+        self.preset_prepared = False
+        self.preset_grip_hold = False   # keep pose gripper position until the trigger is used
         # v4.3 current feedback / contact state
         self.grip_ma = 0.0
         self.grip_contact = False
@@ -496,6 +514,9 @@ class Teleop:
         self.estop_latched = False
         self.last_tick = time.time()
         self.probe_lock = threading.Lock()
+        self.preset = None            # "ready" | "park" while a pose move is slewing
+        self.preset_head = False
+        self.last_telemetry = 0.0
 
     # ---- helpers
     def bus(self, side):
@@ -587,6 +608,8 @@ class Teleop:
             self.live_hw = False
             self.wheels = (0, 0)
             self.wheels_active = False
+            self.preset = None
+            self.preset_head = False
             self.head_enabled = False
             self.head_user_anchor = None
             self.head_robot_anchor = None
@@ -620,6 +643,16 @@ class Teleop:
 
     # ---- live activation
     def go_live(self):
+        # v4.4: hold probe_lock while opening ports so the 3 s voltage probe cannot collide
+        # on TIOCEXCL right after NOT-AUS. Taken BEFORE self.lock (probe takes probe_lock -> self.lock).
+        got = self.probe_lock.acquire(timeout=1.5)
+        try:
+            return self._go_live_locked()
+        finally:
+            if got:
+                self.probe_lock.release()
+
+    def _go_live_locked(self):
         with self.lock:
             if self.mode == "live":
                 return True
@@ -675,6 +708,8 @@ class Teleop:
             self.head_trim = [0.0, 0.0]
             self.head_enabled = False
             self.mode = "live"
+            self.preset = None
+            self.preset_head = False
             self.last_packet = time.time()
             self.note("LIVE-STEUERUNG aktiv. Arme folgen nur, solange GRIP gehalten wird.")
             return True
@@ -698,10 +733,117 @@ class Teleop:
             if cmd == "live":
                 self.go_live()
                 return
+            if cmd in ("ready", "park"):
+                self.start_preset(cmd)
+                return
             if msg.get("session_end"):
                 if self.mode == "live" or self.live_hw:
                     self.stop_to_test("VR-Session beendet")
                 return
+
+    def start_preset(self, name):
+        """Queue a gentle per-tick pose move (called with self.lock held). LIVE only."""
+        if self.mode != "live" or not self.live_hw:
+            self.note("Posen gehen nur im LIVE-Modus.")
+            return False
+        for a in self.arms.values():
+            a.engaged = False
+            a.preset_prepared = False
+        self.preset = name
+        self.preset_head = (name == "ready")
+        self.note("Arbeits-Pose wird angefahren ..." if name == "ready" else "Startpose wird angefahren ...")
+        return True
+
+    def _slew_presets(self):
+        pose = ARM_READY_POSE if self.preset == "ready" else ARM_START_POSE
+        done = True
+        for side in ("left", "right"):
+            a = self.arms[side]
+            bus = self.bus(side)
+            if not a.preset_prepared:
+                cur = {}
+                for sid in range(1, 7):
+                    p = bus.read_position(sid)
+                    if p is None:
+                        return   # try again next tick
+                    cur[sid] = p
+                for sid in range(1, 7):
+                    bus.prepare_position_servo(sid, PRESET_SPEED)
+                    bus.write_bytes(sid, REG_ACCELERATION, bytes([PRESET_ACC]))
+                bus.write_u16(6, REG_TORQUE_LIMIT, GRIP_FULL)
+                a.cmd = dict(cur)
+                a.grip_cmd = cur[6]
+                a.gripper_enabled = True
+                a.gripper_soft = False
+                a.grip_limit_written = GRIP_FULL
+                a.preset_prepared = True
+            for sid in range(1, 7):
+                tgt = clamp_pos(pose[sid])
+                prev = a.cmd.get(sid, tgt)
+                if abs(tgt - prev) < 1:
+                    continue
+                step = max(-PRESET_MAX_STEP, min(PRESET_MAX_STEP, tgt - prev))
+                new = clamp_pos(prev + step)
+                bus.move_to(sid, new, PRESET_SPEED)
+                a.cmd[sid] = new
+                if sid == 6:
+                    a.grip_cmd = new
+                if abs(tgt - new) >= 1:
+                    done = False
+        if self.preset_head:
+            self._enable_head()
+            for hid in (7, 8):
+                if self.head[hid] is None:
+                    self.head[hid] = HEAD_NEUTRAL[hid]
+            before = dict(self.head)
+            self._slew_head(7, HEAD_NEUTRAL[7], HEAD_PAN_MIN, HEAD_PAN_MAX)
+            self._slew_head(8, HEAD_NEUTRAL[8], HEAD_TILT_MIN, HEAD_TILT_MAX)
+            if abs(self.head[7] - HEAD_NEUTRAL[7]) >= 1 or abs(self.head[8] - HEAD_NEUTRAL[8]) >= 1:
+                done = False
+            # keep head anchor consistent so tracking resumes from neutral
+            self.head_robot_anchor = None
+            self.head_user_anchor = None
+        if done:
+            name = self.preset
+            self.preset = None
+            self.preset_head = False
+            for a in self.arms.values():
+                a.preset_prepared = False
+                a.engaged = False
+                a.preset_grip_hold = True
+            self.note("Arbeits-Pose erreicht." if name == "ready" else "Startpose erreicht.")
+
+    def _telemetry(self, now, msg):
+        if now - self.last_telemetry < TELEMETRY_INTERVAL:
+            return
+        self.last_telemetry = now
+        try:
+            row = {"t": round(now, 3), "preset": self.preset}
+            for side in ("left", "right"):
+                a = self.arms[side]
+                c = self._ctrl(msg, side) or {}
+                ik = a.last_ik
+                row[side] = {
+                    "engaged": bool(a.engaged),
+                    "p": [round(float(v), 4) for v in (c.get("p") or [])[:3]],
+                    "q": [round(float(v), 4) for v in (c.get("q") or [])[:4]],
+                    "grip": round(float(c.get("grip", 0.0) or 0.0), 3),
+                    "trigger": round(float(c.get("trigger", 0.0) or 0.0), 3),
+                    "ik": None if not ik else {"r": round(ik[0], 4), "z": round(ik[1], 4), "yaw": round(ik[2], 4)},
+                    "cmd": {str(k): a.cmd.get(k) for k in range(1, 6)},
+                    "grip_cmd": a.grip_cmd,
+                    "grip_ma": round(float(a.grip_ma or 0.0), 1),
+                    "grip_contact": bool(a.grip_contact),
+                }
+            try:
+                if os.path.getsize(TELEMETRY_PATH) > TELEMETRY_MAX_BYTES:
+                    os.replace(TELEMETRY_PATH, TELEMETRY_PATH + ".old")
+            except OSError:
+                pass
+            with open(TELEMETRY_PATH, "a") as f:
+                f.write(json.dumps(row, separators=(",", ":")) + "\n")
+        except Exception:
+            pass
 
     def disconnect(self, conn):
         with self.lock:
@@ -741,9 +883,27 @@ class Teleop:
             if age > WHEEL_WATCHDOG_S:
                 self._drive(0.0, 0.0)
                 return
+            if self.preset:
+                # GRIP on either controller cancels the pose move and hands control back.
+                cancel = False
+                for side in ("left", "right"):
+                    c = self._ctrl(msg, side)
+                    if c and (float(c.get("grip", 0.0) or 0.0) >= GRIP_THRESHOLD or bool(c.get("grip_btn"))):
+                        cancel = True
+                if cancel:
+                    self.preset = None
+                    self.preset_head = False
+                    for a in self.arms.values():
+                        a.preset_prepared = False
+                else:
+                    self._slew_presets()
+                    self._wheels(msg)
+                    self._telemetry(now, msg)
+                    return
             self._arms_and_grippers(msg, dt)
             self._wheels(msg)
             self._head(msg, dt)
+            self._telemetry(now, msg)
 
     @staticmethod
     def _ctrl(msg, side):
@@ -783,6 +943,10 @@ class Teleop:
                     t1_0, t2_0 = SO101_IK.inverse_kinematics(r0, z0)
                     a.anchor_theta = (t1_0, t2_0)
                     a.anchor_rz = (r0, z0)
+                    a.anchor_fwd_xz, a.anchor_right_xz = self._user_heading(msg)
+                    a.anchor_yaw = sgn["yaw"] * (servo[1] - 2048) / TICKS_PER_RAD
+                    a.anchor_xy = (r0 * math.cos(a.anchor_yaw), r0 * math.sin(a.anchor_yaw))
+                    a.last_ik = (r0, z0, a.anchor_yaw)
                     a.cmd = dict(servo)
                     a.engaged = True
                     log("%s arm engaged (IK r0=%.3f z0=%.3f) at %s" % (side, r0, z0, servo))
@@ -795,19 +959,40 @@ class Teleop:
             trig = float(c.get("trigger", 0.0)) if c else 0.0
             self._gripper(a, bus, trig)
 
+    @staticmethod
+    def _user_heading(msg):
+        """Horizontal user heading at engage: (fwd_xz, right_xz). Fallback: world -Z / +X."""
+        fwd = (0.0, 0.0, -1.0)
+        try:
+            h = msg.get("head") if isinstance(msg, dict) else None
+            q = h.get("q") if isinstance(h, dict) else None
+            if isinstance(q, (list, tuple)) and len(q) >= 4:
+                f = q_rotate(q_norm(tuple(float(v) for v in q[:4])), (0.0, 0.0, -1.0))
+                n = math.hypot(f[0], f[2])
+                if n > 1e-3:
+                    fwd = (f[0] / n, 0.0, f[2] / n)
+        except (TypeError, ValueError):
+            pass
+        return fwd, (-fwd[2], 0.0, fwd[0])
+
     def _compute_ik_targets(self, a, p, q):
-        """Pure-math 6-DOF SO-101 IK target calculation (side-aware, zero-jump relative anchor)."""
+        """v4.4 cylindrical 3D IK in the user's horizontal view frame (zero-jump relative anchor)."""
         sgn = ARM_SIGNS[a.side]
-        dx = p[0] - a.anchor_p[0]
-        dy = p[1] - a.anchor_p[1]
-        dz_ = p[2] - a.anchor_p[2]
-        fwd = -dz_                                   # WebXR: -Z is forward away from user
-        fwd *= ARM_REACH_SIGN[a.side]                # v4.2: right arm reach flipped, left unchanged
+        dp = (p[0] - a.anchor_p[0], p[1] - a.anchor_p[1], p[2] - a.anchor_p[2])
+        fx, _, fz = a.anchor_fwd_xz
+        rx, _, rz = a.anchor_right_xz
+        fwd = (dp[0] * fx + dp[2] * fz) * ARM_REACH_SIGN[a.side]
+        right = dp[0] * rx + dp[2] * rz
+        up = dp[1]
 
         r0, z0 = a.anchor_rz
         t1_0, t2_0 = a.anchor_theta
-        r_tgt = r0 + IK_GAIN * fwd
-        z_tgt = z0 + IK_GAIN * dy
+        x_tgt = max(SO101_R_MIN, a.anchor_xy[0] + IK_GAIN * fwd)
+        y_tgt = a.anchor_xy[1] + IK_GAIN * right
+        yaw_tgt = max(-1.35, min(1.35, math.atan2(y_tgt, x_tgt)))
+        r_tgt = math.hypot(x_tgt, y_tgt)
+        z_tgt = z0 + IK_GAIN * up
+        a.last_ik = (r_tgt, z_tgt, yaw_tgt)
         t1, t2 = SO101_IK.inverse_kinematics(r_tgt, z_tgt)
         dt1 = t1 - t1_0
         dt2 = t2 - t2_0
@@ -822,7 +1007,7 @@ class Teleop:
         pitch = twist_angle(q_rel_world, right_axis)
 
         return {
-            1: a.anchor_servo[1] + sgn["yaw"] * dx * YAW_TICKS_PER_M,
+            1: 2048 + sgn["yaw"] * yaw_tgt * TICKS_PER_RAD,
             2: a.anchor_servo[2] + sgn["j2"] * dt1 * TICKS_PER_RAD,
             3: a.anchor_servo[3] + sgn["j3"] * dt2 * TICKS_PER_RAD,
             4: a.anchor_servo[4] + sgn["j4_comp"] * (-dphi_forearm) * TICKS_PER_RAD + sgn["j4_pitch"] * pitch * WRIST_GAIN,
@@ -876,6 +1061,15 @@ class Teleop:
             self._grip_reset_sense(a)
         trig = max(0.0, min(1.0, trig))
         a.grip_trig = trig
+        if a.preset_grip_hold:
+            if trig > GRIPPER_TRIGGER_ON:
+                a.preset_grip_hold = False
+            else:
+                # Pose (e.g. Startpose, gripper closed) stays until the user squeezes the trigger.
+                self._grip_reset_sense(a)
+                a.grip_contact = False
+                a.grip_contact_pos = None
+                return
         if trig > GRIPPER_TRIGGER_ON:
             # --- sense current + position at ~12.5 Hz (only while squeezing)
             a.grip_sense_tick += 1
@@ -906,11 +1100,14 @@ class Teleop:
             if trig <= GRIP_HOLD_MAX_TRIG and a.grip_contact and a.grip_contact_pos is not None:
                 tgt = max(tgt, a.grip_contact_pos - GRIP_HOLD_PAST_TICKS)
         else:
-            if a.gripper_soft or a.grip_limit_written != GRIP_FULL:
+            # v4.4: on transition from active grip to released ALWAYS restore full torque limit.
+            if a.gripper_soft or a.grip_limit_written != GRIP_FULL or a.grip_contact:
                 bus.write_u16(6, REG_TORQUE_LIMIT, GRIP_FULL)
                 a.grip_limit_written = GRIP_FULL
                 a.gripper_soft = False
             self._grip_reset_sense(a)
+            a.grip_contact = False
+            a.grip_contact_pos = None
             a.grip_sense_tick = 0
             tgt = GRIP_OPEN_POS
         tgt = clamp_pos(tgt)
@@ -1751,7 +1948,7 @@ PAGE = r"""<!DOCTYPE html>
 <body>
 <div id="hud">
   <h1>E.T. — Meta Quest 3S Steuerung</h1>
-  <div id="ver" style="font-size:18px;color:#9fb3d1">et_quest_teleop v4.3 (25.12.2026)</div>
+  <div id="ver" style="font-size:18px;color:#9fb3d1">et_quest_teleop v4.4 (25.12.2026)</div>
   <div class="row">
     <div class="card">Verbindung: <span id="conn" class="big bad">nicht verbunden</span></div>
     <div class="card">Modus: <span id="mode" class="big test">TESTMODUS</span></div>
@@ -1764,6 +1961,8 @@ PAGE = r"""<!DOCTYPE html>
     <button id="btnLive">LIVE-STEUERUNG aktivieren</button>
     <button id="btnTest">Zurück in TESTMODUS</button>
     <button id="btnStop">NOT-AUS / STOP</button>
+    <button id="btnReady" disabled style="background:#2a7f8f">Arbeits-Pose</button>
+    <button id="btnPark" disabled style="background:#7a5fb0">Startpose</button>
   </div>
   <div class="row">
     <div class="card"><b>Linker Controller</b><pre id="cl">–</pre></div>
@@ -1818,6 +2017,8 @@ PAGE = r"""<!DOCTYPE html>
     var live = status.mode === 'live';
     $('mode').textContent = live ? 'LIVE-STEUERUNG' : 'TESTMODUS';
     $('mode').className = 'big ' + (live ? 'live' : 'test');
+    if ($('btnReady')) $('btnReady').disabled = !live;
+    if ($('btnPark')) $('btnPark').disabled = !live;
     var v = status.volts || {}, p = status.ports || {};
     function vs(side){
       if (!p[side]) return 'USB fehlt';
@@ -1847,6 +2048,8 @@ PAGE = r"""<!DOCTYPE html>
   $('btnLive').onclick = function(){ sendCmd('live'); };
   $('btnTest').onclick = function(){ sendCmd('test'); };
   $('btnStop').onclick = function(){ sendCmd('estop'); };
+  $('btnReady').onclick = function(){ sendCmd('ready'); };
+  $('btnPark').onclick = function(){ sendCmd('park'); };
 
   function stickOf(gp){
     if (!gp || !gp.axes) return [0,0];
