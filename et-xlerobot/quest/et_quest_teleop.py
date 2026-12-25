@@ -46,7 +46,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-VERSION = "et_quest_teleop v4.2 (25.12.2026)"
+VERSION = "et_quest_teleop v4.3 (25.12.2026)"
 
 LEFT_PORT = "/dev/cu.usbmodem5B790144191"   # Left arm IDs 1..6, Head pan=7 tilt=8
 RIGHT_PORT = "/dev/cu.usbmodem5C940864321"  # Right arm IDs 1..6, Wheels IDs 9..10
@@ -66,6 +66,7 @@ REG_TORQUE_LIMIT = 48
 REG_GOAL_SPEED = 46
 REG_PRESENT_POSITION = 56
 REG_PRESENT_VOLTAGE = 62
+REG_PRESENT_CURRENT = 69      # 2 bytes LE, magnitude = raw & 0x7FFF, 1 unit = 6.5 mA
 
 GENTLE_ACC = 15
 ARM_GOAL_SPEED = 500          # gentle servo goal speed for teleop
@@ -92,11 +93,12 @@ SO101_R_MIN = 0.015
 #   RIGHT in v2: ID1 (-dx) INVERTED -> flip to +1.0; ID2 (-dy) INVERTED -> flip to +1.0
 ARM_SIGNS = {
     "left":  {"yaw": 1.0, "j2": -1.0, "j3": 1.0, "j4_comp": -1.0, "j4_pitch": 1.0, "j5_roll": 1.0},
-    "right": {"yaw": 1.0, "j2":  1.0, "j3": 1.0, "j4_comp":  1.0, "j4_pitch": 1.0, "j5_roll": 1.0},
+    # v4.3: both SO-101 arms are physically identical (et_bridge.py: joints 2, 3, 5 same sign) -> identical signs.
+    "right": {"yaw": 1.0, "j2": -1.0, "j3": 1.0, "j4_comp": -1.0, "j4_pitch": 1.0, "j5_roll": 1.0},
 }
 # v4.2: David verified live that LEFT forward/back reach is correct, RIGHT reach was inverted.
 # Flip ONLY the right arm's radial forward/back component (up/down and left/right untouched).
-ARM_REACH_SIGN = {"left": 1.0, "right": -1.0}
+ARM_REACH_SIGN = {"left": 1.0, "right": 1.0}   # v4.3: identical on both arms
 
 IK_GAIN = 0.85                # meters of end-effector motion per meter of hand motion
 YAW_TICKS_PER_M = 2000.0      # hand X displacement -> base yaw (ID 1) ticks
@@ -113,6 +115,18 @@ GRIP_CLOSED_POS = 2000        # trigger 1 -> closed
 GRIPPER_TRIGGER_ON = 0.08
 GRIPPER_SPEED = 500
 GRIPPER_ACC = 20
+# v4.3: analog trigger force ramp + motor-current hold-at-contact
+GRIP_SOFT_MIN = 320           # torque limit at trigger just above GRIPPER_TRIGGER_ON
+GRIP_SOFT_MAX = 380           # torque limit at trigger 0.70
+GRIP_FIRM_TRIG = 0.70
+GRIP_FIRM_MAX = 680           # torque limit at trigger 1.00
+GRIP_LIMIT_WRITE_DELTA = 20   # only rewrite REG_TORQUE_LIMIT when it changed by >= 20
+GRIP_CONTACT_MA = 140.0       # enter contact (~22 raw units)
+GRIP_RELEASE_MA = 90.0        # exit contact (hysteresis)
+GRIP_HOLD_MAX_TRIG = 0.72     # hold-at-contact only in soft mode; above this firmer grip allowed
+GRIP_HOLD_PAST_TICKS = 55     # max closing overshoot past the contact position
+GRIP_SENSE_EVERY = 4          # read current+position every 4th control tick (~12.5 Hz)
+CURRENT_UNIT_MA = 6.5
 GRIPPER_MAX_STEP = 18         # smooth & responsive gripper open/close rate per tick
 HEAD_TRACK_GAIN = 650.0       # ticks per radian of user head yaw/pitch
 HEAD_PAN_MIN, HEAD_PAN_MAX = 1200, 2900
@@ -299,6 +313,18 @@ class FeetechBus:
                 return v & 0x0FFF
         return None
 
+    def read_current_ma(self, sid):
+        if SIM:
+            d = self.sim_regs.get((sid, REG_PRESENT_CURRENT))
+            if not d or len(d) != 2:
+                return 0.0
+            return (struct.unpack("<H", d)[0] & 0x7FFF) * CURRENT_UNIT_MA
+        for _ in range(2):
+            d = self.read_bytes(sid, REG_PRESENT_CURRENT, 2)
+            if d and len(d) == 2:
+                return (struct.unpack("<H", d)[0] & 0x7FFF) * CURRENT_UNIT_MA
+        return None
+
     def set_torque(self, sid, on):
         self.write_bytes(sid, REG_TORQUE_ENABLE, bytes([1 if on else 0]))
 
@@ -434,6 +460,14 @@ class ArmState:
         self.gripper_enabled = False
         self.grip_cmd = None
         self.trigger_prev = 0.0
+        # v4.3 current feedback / contact state
+        self.grip_ma = 0.0
+        self.grip_contact = False
+        self.grip_present_pos = None
+        self.grip_contact_pos = None   # position latched when contact starts
+        self.grip_sense_tick = 0
+        self.grip_limit_written = None
+        self.grip_trig = 0.0
 
 
 class Teleop:
@@ -810,6 +844,18 @@ class Teleop:
                 bus.move_to(sid, new, ARM_GOAL_SPEED)
             a.cmd[sid] = new
 
+    @staticmethod
+    def _grip_torque_for(trig):
+        if trig <= GRIP_FIRM_TRIG:
+            return GRIP_SOFT_MIN + ((trig - GRIPPER_TRIGGER_ON) / (GRIP_FIRM_TRIG - GRIPPER_TRIGGER_ON)) * (GRIP_SOFT_MAX - GRIP_SOFT_MIN)
+        return GRIP_SOFT_MAX + ((min(1.0, trig) - GRIP_FIRM_TRIG) / (1.0 - GRIP_FIRM_TRIG)) * (GRIP_FIRM_MAX - GRIP_SOFT_MAX)
+
+    def _grip_reset_sense(self, a):
+        a.grip_ma = 0.0
+        a.grip_contact = False
+        a.grip_present_pos = None
+        a.grip_contact_pos = None
+
     def _gripper(self, a, bus, trig):
         # v4.2: default OPEN. On the first LIVE control tick enable torque on ID 6 and
         # smoothly open the gripper to GRIP_OPEN_POS, starting from its real current position.
@@ -826,21 +872,54 @@ class Teleop:
             a.gripper_open_pos = GRIP_OPEN_POS
             a.gripper_anchor = GRIP_CLOSED_POS
             a.grip_cmd = clamp_pos(cur)
+            a.grip_limit_written = GRIP_FULL
+            self._grip_reset_sense(a)
         trig = max(0.0, min(1.0, trig))
+        a.grip_trig = trig
         if trig > GRIPPER_TRIGGER_ON:
-            if not a.gripper_soft:
-                bus.write_u16(6, REG_TORQUE_LIMIT, GRIP_SOFT)
-                a.gripper_soft = True
+            # --- sense current + position at ~12.5 Hz (only while squeezing)
+            a.grip_sense_tick += 1
+            if a.grip_sense_tick % GRIP_SENSE_EVERY == 1 % GRIP_SENSE_EVERY or a.grip_present_pos is None:
+                ma = bus.read_current_ma(6)
+                pos = bus.read_position(6)
+                if ma is not None:
+                    a.grip_ma = ma if a.grip_ma == 0.0 and not a.grip_contact else 0.5 * a.grip_ma + 0.5 * ma
+                if pos is not None:
+                    a.grip_present_pos = pos
+                if a.grip_contact:
+                    if a.grip_ma < GRIP_RELEASE_MA:
+                        a.grip_contact = False
+                        a.grip_contact_pos = None
+                elif a.grip_ma >= GRIP_CONTACT_MA:
+                    a.grip_contact = True
+                    # Latch where contact began; the live position keeps creeping, so hold relative to this.
+                    a.grip_contact_pos = a.grip_present_pos if a.grip_present_pos is not None else a.grip_cmd
+            # --- analog torque ramp
+            want = int(round(self._grip_torque_for(trig)))
+            if (not a.gripper_soft or a.grip_limit_written is None
+                    or abs(want - a.grip_limit_written) >= GRIP_LIMIT_WRITE_DELTA):
+                bus.write_u16(6, REG_TORQUE_LIMIT, want)
+                a.grip_limit_written = want
+            a.gripper_soft = True
             tgt = GRIP_OPEN_POS - trig * (GRIP_OPEN_POS - GRIP_CLOSED_POS)
+            # --- hold-at-contact in soft mode: don't crush soft objects
+            if trig <= GRIP_HOLD_MAX_TRIG and a.grip_contact and a.grip_contact_pos is not None:
+                tgt = max(tgt, a.grip_contact_pos - GRIP_HOLD_PAST_TICKS)
         else:
-            if a.gripper_soft:
+            if a.gripper_soft or a.grip_limit_written != GRIP_FULL:
                 bus.write_u16(6, REG_TORQUE_LIMIT, GRIP_FULL)
+                a.grip_limit_written = GRIP_FULL
                 a.gripper_soft = False
+            self._grip_reset_sense(a)
+            a.grip_sense_tick = 0
             tgt = GRIP_OPEN_POS
         tgt = clamp_pos(tgt)
         prev = a.grip_cmd if a.grip_cmd is not None else tgt
         step = max(-GRIPPER_MAX_STEP, min(GRIPPER_MAX_STEP, tgt - prev))
         new = clamp_pos(prev + step)
+        # While holding at contact, don't keep pushing the command further closed than the clamp.
+        if trig > GRIPPER_TRIGGER_ON and trig <= GRIP_HOLD_MAX_TRIG and a.grip_contact and a.grip_contact_pos is not None and new < tgt:
+            new = clamp_pos(tgt)
         if abs(new - prev) >= 1:
             bus.move_to(6, new, GRIPPER_SPEED)
         a.grip_cmd = new
@@ -994,6 +1073,9 @@ class Teleop:
                 "volts": self.volts, "ports": present, "power_hint": POWER_HINT,
                 "wheels": list(self.wheels), "head": self.head,
                 "left": cs("left"), "right": cs("right"),
+                "grip_ma": {sd: round(float(self.arms[sd].grip_ma or 0.0), 1) for sd in ("left", "right")},
+                "grip_contact": {sd: bool(self.arms[sd].grip_contact) for sd in ("left", "right")},
+                "grip_cmd": {sd: self.arms[sd].grip_cmd for sd in ("left", "right")},
                 "age": round(time.time() - self.last_packet, 2) if self.last_packet else None,
                 "cams": read_cam_status_info(),
             }
@@ -1521,7 +1603,15 @@ def handle_ws(sock, conn_id):
                 if isinstance(msg, dict):
                     TELEOP_LOCAL.handle_input(conn_id, msg)
             now = time.time()
-            if now - last_status > 0.2:
+            # ~15 Hz status while LIVE and a trigger is pressed (snappy haptics), else ~5 Hz
+            interval = 0.2
+            try:
+                st = TELEOP_LOCAL
+                if st.mode == "live" and any(st.arms[sd].grip_trig > GRIPPER_TRIGGER_ON for sd in ("left", "right")):
+                    interval = 1.0 / 15.0
+            except Exception:
+                interval = 0.2
+            if now - last_status > interval:
                 last_status = now
                 with send_lock:
                     ws_send(sock, json.dumps({"type": "status", "status": TELEOP_LOCAL.status()}))
@@ -1661,7 +1751,7 @@ PAGE = r"""<!DOCTYPE html>
 <body>
 <div id="hud">
   <h1>E.T. — Meta Quest 3S Steuerung</h1>
-  <div id="ver" style="font-size:18px;color:#9fb3d1">et_quest_teleop v4.2 (25.12.2026)</div>
+  <div id="ver" style="font-size:18px;color:#9fb3d1">et_quest_teleop v4.3 (25.12.2026)</div>
   <div class="row">
     <div class="card">Verbindung: <span id="conn" class="big bad">nicht verbunden</span></div>
     <div class="card">Modus: <span id="mode" class="big test">TESTMODUS</span></div>
@@ -1805,6 +1895,29 @@ PAGE = r"""<!DOCTYPE html>
     } else { holdStart.live = 0; prevBtn.liveSent = false; }
   }
 
+  var hapticLast = {left: 0, right: 0};
+  function pulseHaptics(){
+    try {
+      if (!session || !status || status.mode !== 'live') return;
+      var ma = status.grip_ma || {}, ct = status.grip_contact || {};
+      var srcs = session.inputSources, now = performance.now();
+      for (var i = 0; i < srcs.length; i++){
+        var src = srcs[i], side = src.handedness;
+        if (side !== 'left' && side !== 'right') continue;
+        var m = Number(ma[side] || 0);
+        if (!(m >= 100 || ct[side] === true)) continue;
+        if (now - hapticLast[side] < 60) continue;
+        hapticLast[side] = now;
+        try {
+          var h = src.gamepad && src.gamepad.hapticActuators && src.gamepad.hapticActuators[0];
+          if (h && typeof h.pulse === 'function') {
+            var inten = 0.08 + Math.max(0, Math.min(1, (m - 100) / 800)) * 0.52;
+            h.pulse(inten, 60);
+          }
+        } catch (_) {}
+      }
+    } catch (_) {}
+  }
   function gripPct(c){
     if (!c) return '–';
     return Math.round(Math.max(0, Math.min(1, c.trigger || 0)) * 100) + '%';
@@ -1895,8 +2008,8 @@ PAGE = r"""<!DOCTYPE html>
     if (!gl) return;
     var vs = 'attribute vec2 p; varying vec2 uv; void main(){ uv = vec2(p.x*0.5+0.5, 0.5-p.y*0.5); gl_Position = vec4(p*0.6, 0.0, 1.0); }';
     // Compact upper-right 3-cam strip in comfortable Quest FOV (center Passthrough completely free!)
-    // v4.2: horizontally centered (x -0.34..+0.34), y center -0.04 (y -0.125..+0.045)
-    vs = 'attribute vec2 p; varying vec2 uv; void main(){ uv = vec2(p.x*0.5+0.5, 0.5-p.y*0.5); gl_Position = vec4(p.x*0.34, p.y*0.085 - 0.04, 0.0, 1.0); }';
+    // v4.2: horizontally centered (x -0.34..+0.34), v4.3: y center -0.42 (y -0.505..-0.335)
+    vs = 'attribute vec2 p; varying vec2 uv; void main(){ uv = vec2(p.x*0.5+0.5, 0.5-p.y*0.5); gl_Position = vec4(p.x*0.34, p.y*0.085 - 0.42, 0.0, 1.0); }';
     var fs = 'precision mediump float; varying vec2 uv; uniform sampler2D t; void main(){ gl_FragColor = texture2D(t, uv); }';
     function sh(type, src){ var s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; }
     prog = gl.createProgram(); gl.attachShader(prog, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, fs)); gl.linkProgram(prog);
@@ -1933,6 +2046,7 @@ PAGE = r"""<!DOCTYPE html>
     }
     checkButtons(inp);
     sendState();
+    pulseHaptics();
     var layer = session.renderState.baseLayer;
     if (gl && layer) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
