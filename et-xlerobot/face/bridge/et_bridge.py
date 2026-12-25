@@ -1,0 +1,1057 @@
+#!/usr/bin/env python3
+"""
+E.T. (XLeRobot 0.4.0) Local WebSocket Bridge for the Galaxy A15 AMOLED Face App.
+
+Listens on ws://0.0.0.0:8765 and executes robot gestures sent by the browser app:
+  {"type": "action", "action": "wave" | "wave_left" | "wave_both" | "raise_right_arm" | "raise_left_arm"
+                                   | "nod" | "shake_head" | "look_around" | "happy_dance" | "park"}
+
+Gesture policy (since 24.12.2026):
+  * Every gesture except "park" first reads the ACTUAL current position of each servo it will
+    touch (start_pos) and moves relative to it; at the end it returns exactly to start_pos and
+    waits (polling) until the servos are back before torque is switched off.
+  * Single-arm isolation: wave / raise_right_arm only touch the right board, wave_left /
+    raise_left_arm only the left board. Head gestures only touch head IDs 7 & 8.
+  * Left and right arm joints 2, 3, 5 move with the SAME sign (verified in et_breakfast_show.py:
+    j2=+ lifts, j3=- unfolds, both arms).
+
+Uses zero-install Python stdlib termios/fcntl for Feetech STS3215 servos at 1,000,000 baud
+on macOS (IOSSIOSPEED 0x80045402 with 4-byte arg, fallback 0x80085402 with 8-byte arg)
+and a minimal RFC-6455 WebSocket server (no pip packages needed!).
+
+Before every physical gesture the supply voltage (reg 62) is checked on each board the
+gesture uses. Missing ports / no response / < 9.0 V -> no servo is moved, error ack is sent.
+
+Usage:
+  python3 et_bridge.py                  # Real hardware mode
+  python3 et_bridge.py --sim            # Simulation mode (no hardware required)
+  python3 et_bridge.py --check-voltage  # Read-only: print ports + voltage, never moves a servo
+  python3 et_bridge.py --host 0.0.0.0 --port 8765
+"""
+
+import argparse
+import asyncio
+import base64
+import fcntl
+import hashlib
+import json
+import os
+import select
+import struct
+import subprocess
+import tempfile
+import termios
+import time
+
+# Verified XLeRobot 0.4.0 ports & constants
+LEFT_PORT = "/dev/cu.usbmodem5B790144191"   # Left arm IDs 1..6, Head pan=7 tilt=8
+RIGHT_PORT = "/dev/cu.usbmodem5C940864321"  # Right arm IDs 1..6, Wheels IDs 9..10
+
+# macOS ioctl for custom baud rate. 0x80045402 (_IOW('T',2,4-byte)) worked on SH-0000-0223;
+# 0x80085402 is the 8-byte speed_t variant.
+IOSSIOSPEED_CANDIDATES = ((0x80045402, "I"), (0x80085402, "Q"))
+BAUD_RATE = 1_000_000
+
+POS_MIN = 200
+POS_MAX = 3900
+
+MIN_VOLTAGE = 9.0  # Volts; below -> refuse to move
+
+# Verified safe folded rest poses
+ARM_REST = {1: 2048, 2: 1526, 3: 3051, 4: 2209, 5: 2001, 6: 2053}
+HEAD_REST = {7: 2048, 8: 2048}
+
+# STS3215 registers
+REG_TORQUE_ENABLE = 40
+REG_ACCELERATION = 41
+REG_GOAL_POSITION = 42
+REG_GOAL_SPEED = 46
+REG_PRESENT_POSITION = 56
+REG_PRESENT_VOLTAGE = 62
+
+GENTLE_ACC = 20  # STS3215 acceleration units (gentle ramp)
+
+POWER_HINT = "Bitte den Power-Knopf der Anker SOLIX C300 ca. 3 Sekunden halten und pruefen, ob E.T. eingeschaltet ist."
+
+# Which boards each gesture uses (single-arm isolation: never open the other arm's board)
+ACTION_BOARDS = {
+    "wave": ("right",),                 # right arm only
+    "wave_left": ("left",),             # left arm only
+    "wave_both": ("left", "right"),
+    "raise_right_arm": ("right",),
+    "raise_left_arm": ("left",),
+    "nod": ("left",),
+    "shake_head": ("left",),
+    "look_around": ("left",),
+    "happy_dance": ("left", "right"),
+    "park": ("left", "right"),
+}
+
+# Which servos each gesture touches: {side: (ids...)} -- start positions are read for exactly these
+ACTION_SERVOS = {
+    "wave": {"right": (2, 3, 4, 5)},
+    "wave_left": {"left": (2, 3, 4, 5)},
+    "wave_both": {"left": (2, 3, 4, 5), "right": (2, 3, 4, 5)},
+    "raise_right_arm": {"right": (2, 3)},
+    "raise_left_arm": {"left": (2, 3)},
+    "nod": {"left": (8,)},
+    "shake_head": {"left": (7,)},
+    "look_around": {"left": (7, 8)},
+    "happy_dance": {"left": (2, 3, 4, 5, 7, 8), "right": (2, 3, 4, 5)},
+    "park": {"left": (1, 2, 3, 4, 5, 6, 7, 8), "right": (1, 2, 3, 4, 5, 6)},
+}
+
+# Arm lift / wave offsets (same sign on both arms, see et_breakfast_show.py)
+LIFT_ID2_DELTA = 750      # bigger shoulder lift: ID2 increases
+LIFT_ID2_MIN = 1700       # ... at least up to this absolute value (folded rest has ID2 ~= 850)
+UNFOLD_ID3_DELTA = -650   # fuller elbow unfold: ID3 decreases
+WAVE_ID5_AMP = 380        # lively forearm/wrist wave amplitude around start
+WAVE_ID4_AMP = 160        # subtle wrist/elbow pitch during waving
+
+# Head tilt (ID 8) -- CONFIRMED ON REAL HARDWARE by David's photos (24.12.2026 11:5x):
+#   LOWER ticks (-) = TILT UP (look forward / up at people), HIGHER ticks (+) = TILT DOWN.
+#   Commanding 2610 (+560) pitched the camera ~90 deg straight down onto the phone/tray.
+# Rest (~2050) looks forward and slightly down.
+HEAD_EYE_UP_DELTA = 200     # eye-level / straight ahead: start - 200
+HEAD_UP_EXTRA = 170        # "Oben": look a bit up at faces/room: eye-level - 170
+HEAD_DOWN_DELTA = 130      # "Unten": slightly down toward table/hands, still seeing the room
+HEAD_DANCE_UP_DELTA = 180  # happy dance: head up
+HEAD_DANCE_DOWN_DELTA = 70 # happy dance: head bob slightly down
+# Head pan (ID 7), verified in et_breakfast_show.py: NEGATIVE = left, POSITIVE = right
+SEE_PAN_DELTA = 520
+CAM_HELPER_VERSION = "v4-hd-1024px-q88"
+
+# Built-in E.T. head USB camera (port 1.1.3 on USB hub; 0x1111... and 0x1112... are the two wrist cameras)
+DEFAULT_CAMERA_UID = "0x111100005a39230"  # HEAD camera (visually verified 24.12.2026: looks into the room; 0x1130... and 0x1112... are wrist cameras looking down)
+CAM_SNAP_BIN = "/tmp/et_cam_snap"
+
+# Tiny 1x1 JPEG for --sim mode
+SIM_DUMMY_JPEG_B64 = (
+    "/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP////////////////////////////////////////////"
+    "//////////////////////////////////////////wgALCAABAAEBAREA/8QAFAABAAAAAAAAAAAA"
+    "AAAAAAAACf/aAAgBAQAAAABT/9k="
+)
+
+SWIFT_CAM_SOURCE = r'''
+import AVFoundation
+import CoreImage
+import ImageIO
+import Foundation
+
+let args = CommandLine.arguments
+guard args.count >= 3 else {
+    fputs("Usage: et_cam_snap <uid_or_auto> <out_jpg_path>\n", stderr)
+    exit(2)
+}
+let wantedUid = args[1]
+let outPath = args[2]
+
+let status = AVCaptureDevice.authorizationStatus(for: .video)
+guard status == .authorized else {
+    fputs("CAMERA_AUTH_DENIED:\(status.rawValue)\n", stderr)
+    exit(3)
+}
+
+let discovery = AVCaptureDevice.DiscoverySession(
+    deviceTypes: [.external, .builtInWideAngleCamera],
+    mediaType: .video,
+    position: .unspecified
+)
+
+var chosen: AVCaptureDevice? = nil
+if wantedUid != "auto" && !wantedUid.isEmpty {
+    chosen = discovery.devices.first(where: { $0.uniqueID == wantedUid })
+}
+if chosen == nil && (wantedUid == "auto" || wantedUid.isEmpty) {
+    // Only in explicit "auto" mode fall back to any USB camera; otherwise fail loudly
+    // instead of silently using a wrist camera.
+    chosen = discovery.devices.first(where: { $0.localizedName.contains("USB2.0_CAM1") || $0.uniqueID.hasPrefix("0x") })
+}
+guard let dev = chosen else {
+    fputs("CAMERA_NOT_FOUND\n", stderr)
+    exit(4)
+}
+
+final class Snapper: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+    let sem = DispatchSemaphore(value: 0)
+    var frames = 0
+    var saved = false
+    let outPath: String
+    init(_ outPath: String) { self.outPath = outPath }
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        frames += 1
+        if frames < 12 || saved { return }
+        guard let imgBuf = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let ci = CIImage(cvPixelBuffer: imgBuf)
+        let scale = min(1.0, 1024.0 / ci.extent.width)
+        let scaled = scale < 1.0 ? ci.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : ci
+        let ctx = CIContext()
+        guard let cg = ctx.createCGImage(scaled, from: scaled.extent) else { return }
+        let url = URL(fileURLWithPath: outPath) as CFURL
+        guard let dest = CGImageDestinationCreateWithURL(url, "public.jpeg" as CFString, 1, nil) else { return }
+        let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.88]
+        CGImageDestinationAddImage(dest, cg, opts as CFDictionary)
+        if CGImageDestinationFinalize(dest) {
+            saved = true
+            sem.signal()
+        }
+    }
+}
+
+let session = AVCaptureSession()
+if session.canSetSessionPreset(.hd1280x720) {
+    session.sessionPreset = .hd1280x720
+} else if session.canSetSessionPreset(.high) {
+    session.sessionPreset = .high
+} else {
+    session.sessionPreset = .vga640x480
+}
+do {
+    let input = try AVCaptureDeviceInput(device: dev)
+    if session.canAddInput(input) { session.addInput(input) }
+    let output = AVCaptureVideoDataOutput()
+    let snapper = Snapper(outPath)
+    let q = DispatchQueue(label: "et.cam.snap")
+    output.setSampleBufferDelegate(snapper, queue: q)
+    if session.canAddOutput(output) { session.addOutput(output) }
+    session.startRunning()
+    let waitRes = snapper.sem.wait(timeout: .now() + 4.5)
+    session.stopRunning()
+    if waitRes == .success {
+        print("OK:\(dev.uniqueID)")
+        exit(0)
+    } else {
+        fputs("CAMERA_TIMEOUT\n", stderr)
+        exit(5)
+    }
+} catch {
+    fputs("CAMERA_ERROR:\(error)\n", stderr)
+    exit(6)
+}
+'''
+
+RETURN_SPEED = 320
+RETURN_TOLERANCE = 35     # ticks
+RETURN_TIMEOUT = 3.0      # seconds
+RETURN_POLL = 0.1
+RETURN_SETTLE = 0.2
+
+
+def clamp_pos(val: int) -> int:
+    return max(POS_MIN, min(POS_MAX, int(val)))
+
+
+class PortError(Exception):
+    pass
+
+
+class PowerError(Exception):
+    pass
+
+
+class FeetechBus:
+    """Zero-install macOS termios/fcntl serial driver for Feetech STS3215 servos."""
+
+    def __init__(self, port: str, name: str, sim: bool = False):
+        self.port = port
+        self.name = name
+        self.sim = sim
+        self.fd = None
+        self.baud_ioctl = None
+
+    @property
+    def is_open(self) -> bool:
+        return self.sim or self.fd is not None
+
+    def open(self):
+        if self.sim or self.fd is not None:
+            return
+        if not os.path.exists(self.port):
+            raise PortError(f"{self.name}: Port {self.port} nicht gefunden (USB-Kabel / Board pruefen).")
+        try:
+            fd = os.open(self.port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        except OSError as e:
+            raise PortError(f"{self.name}: Port {self.port} konnte nicht geoeffnet werden: {e}")
+        try:
+            attrs = termios.tcgetattr(fd)
+            attrs[0] = 0  # iflag
+            attrs[1] = 0  # oflag
+            attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL  # cflag
+            attrs[3] = 0  # lflag
+            attrs[6][termios.VMIN] = 0
+            attrs[6][termios.VTIME] = 1
+            termios.tcsetattr(fd, termios.TCSANOW, attrs)
+            errors = []
+            for req, fmt in IOSSIOSPEED_CANDIDATES:
+                try:
+                    fcntl.ioctl(fd, req, struct.pack(fmt, BAUD_RATE))
+                    self.baud_ioctl = hex(req)
+                    break
+                except (OSError, ValueError) as e:
+                    errors.append(f"{hex(req)}/{fmt}: {e}")
+            else:
+                raise PortError(f"{self.name}: 1.000.000 Baud konnte nicht gesetzt werden ({'; '.join(errors)})")
+            termios.tcflush(fd, termios.TCIOFLUSH)
+        except Exception:
+            os.close(fd)
+            raise
+        self.fd = fd
+
+    def close(self):
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+
+    def _packet(self, servo_id: int, instruction: int, params: bytes) -> bytes:
+        length = len(params) + 2
+        body = bytes([servo_id, length, instruction]) + params
+        checksum = (~sum(body)) & 0xFF
+        return b"\xFF\xFF" + body + bytes([checksum])
+
+    def write_bytes(self, servo_id: int, reg: int, data: bytes):
+        if self.sim or self.fd is None:
+            return
+        pkt = self._packet(servo_id, 0x03, bytes([reg]) + data)
+        try:
+            os.write(self.fd, pkt)
+        except OSError:
+            return
+        time.sleep(0.003)
+
+    def read_bytes(self, servo_id: int, reg: int, n: int, timeout: float = 0.08):
+        """READ (0x02) n bytes from reg. Returns bytes or None if no valid reply."""
+        if self.sim or self.fd is None:
+            return None
+        try:
+            termios.tcflush(self.fd, termios.TCIFLUSH)
+            os.write(self.fd, self._packet(servo_id, 0x02, bytes([reg, n])))
+        except OSError:
+            return None
+        buf = b""
+        deadline = time.time() + timeout
+        want = 6 + n  # FF FF ID LEN ERR data[n] CHK
+        while time.time() < deadline:
+            r, _, _ = select.select([self.fd], [], [], max(0.0, deadline - time.time()))
+            if r:
+                try:
+                    chunk = os.read(self.fd, 64)
+                except (BlockingIOError, OSError):
+                    chunk = b""
+                buf += chunk
+            # Scan for a status packet (skip a possible echoed request packet)
+            i = 0
+            while True:
+                i = buf.find(b"\xFF\xFF", i)
+                if i < 0 or len(buf) - i < 4:
+                    break
+                pid, ln = buf[i + 2], buf[i + 3]
+                total = ln + 4
+                if pid == servo_id and ln == n + 2:
+                    if len(buf) - i < total:
+                        break  # wait for rest
+                    pkt = buf[i:i + total]
+                    if ((~sum(pkt[2:-1])) & 0xFF) == pkt[-1]:
+                        return pkt[5:5 + n]
+                i += 2
+            if len(buf) >= want + 8 and time.time() > deadline:
+                break
+        return None
+
+    def read_voltage(self, servo_id: int):
+        for _ in range(2):
+            data = self.read_bytes(servo_id, REG_PRESENT_VOLTAGE, 1)
+            if data:
+                return data[0] / 10.0
+        return None
+
+    def set_torque(self, servo_id: int, enable: bool):
+        self.write_bytes(servo_id, REG_TORQUE_ENABLE, bytes([1 if enable else 0]))
+
+    def move_to(self, servo_id: int, position: int, speed: int = 400):
+        pos = clamp_pos(position)
+        spd = max(50, min(1500, int(speed)))
+        payload = struct.pack("<HHH", pos, 0, spd)
+        self.write_bytes(servo_id, REG_GOAL_POSITION, payload)
+
+    def read_position(self, servo_id: int):
+        for _ in range(2):
+            data = self.read_bytes(servo_id, REG_PRESENT_POSITION, 2)
+            if data and len(data) == 2:
+                return struct.unpack("<H", data)[0] & 0x0FFF
+        return None
+
+    def prepare_position_servo(self, servo_id: int):
+        """Set goal = current position (no jump), gentle acceleration, then torque on."""
+        cur = self.read_position(servo_id)
+        if cur is not None:
+            self.write_bytes(servo_id, REG_GOAL_POSITION, struct.pack("<HHH", cur, 0, 300))
+        self.write_bytes(servo_id, REG_ACCELERATION, bytes([GENTLE_ACC]))
+        self.set_torque(servo_id, True)
+
+    def stop_wheel(self, servo_id: int):
+        self.write_bytes(servo_id, REG_GOAL_SPEED, struct.pack("<H", 0))
+        self.set_torque(servo_id, False)
+
+
+class ETRobotController:
+    def __init__(self, sim: bool = False, camera_uid: str = DEFAULT_CAMERA_UID):
+        self.sim = sim
+        self.camera_uid = camera_uid or DEFAULT_CAMERA_UID
+        self.left = FeetechBus(LEFT_PORT, "Linkes Board", sim=sim)
+        self.right = FeetechBus(RIGHT_PORT, "Rechtes Board", sim=sim)
+        self._busy = False
+        self._moved = {"left": set(), "right": set()}
+
+    def _bus(self, side: str) -> FeetechBus:
+        return self.left if side == "left" else self.right
+
+    def _close_all(self):
+        self.left.close()
+        self.right.close()
+
+    def check_power(self, sides) -> dict:
+        """Read-only voltage check on each board in sides. Raises PowerError if unsafe."""
+        volts = {}
+        problems = []
+        for side in sides:
+            bus = self._bus(side)
+            ids = (1, 7) if side == "left" else (1, 9)
+            v = None
+            for sid in ids:
+                v = bus.read_voltage(sid)
+                if v is not None:
+                    break
+            volts[side] = v
+            if v is None:
+                problems.append(f"{bus.name}: kein Servo antwortet")
+            elif v < MIN_VOLTAGE:
+                problems.append(f"{bus.name}: nur {v:.1f} V")
+        if problems:
+            raise PowerError("Keine ausreichende Servo-Spannung (" + "; ".join(problems) + "). " + POWER_HINT)
+        return volts
+
+    def voltage_report(self) -> dict:
+        """Read-only: open ports, read voltages, close. Never writes to servos."""
+        report = {}
+        try:
+            for side in ("left", "right"):
+                bus = self._bus(side)
+                try:
+                    bus.open()
+                except PortError as e:
+                    report[side] = {"port": bus.port, "error": str(e)}
+                    continue
+                ids = range(1, 9) if side == "left" else (1, 2, 3, 4, 5, 6, 9, 10)
+                readings = {sid: bus.read_voltage(sid) for sid in ids}
+                report[side] = {"port": bus.port, "baud_ioctl": bus.baud_ioctl, "volts": readings}
+        finally:
+            self._close_all()
+        return report
+
+    def _safe_shutdown(self):
+        """Guaranteed wheel stop + torque off on all servos of opened boards."""
+        try:
+            if self.right.fd is not None:
+                for wid in (9, 10):
+                    self.right.stop_wheel(wid)
+                for sid in range(1, 7):
+                    self.right.set_torque(sid, False)
+            if self.left.fd is not None:
+                for sid in range(1, 9):
+                    self.left.set_torque(sid, False)
+        finally:
+            self._close_all()
+
+    def _enable(self, side: str, ids):
+        bus = self._bus(side)
+        for sid in ids:
+            bus.prepare_position_servo(sid)
+            self._moved[side].add(sid)
+
+    def _move(self, side: str, sid: int, pos: int, speed: int):
+        self._moved[side].add(sid)
+        self._bus(side).move_to(sid, pos, speed)
+
+    def _park_pose(self, speed: int = 350):
+        for sid, pos in ARM_REST.items():
+            self._enable("left", [sid])
+            self._enable("right", [sid])
+            self._move("left", sid, pos, speed)
+            self._move("right", sid, pos, speed)
+        for sid, pos in HEAD_REST.items():
+            self._enable("left", [sid])
+            self._move("left", sid, pos, speed)
+
+    # ---- start position handling -------------------------------------------------
+    def _read_start_positions(self, action: str):
+        """Read the actual current position of every servo the gesture will touch.
+        Returns {(side, sid): pos} or raises RuntimeError if a servo does not answer
+        (then nothing is moved, so we never return to a guessed position)."""
+        start = {}
+        missing = []
+        for side, ids in ACTION_SERVOS[action].items():
+            bus = self._bus(side)
+            for sid in ids:
+                pos = bus.read_position(sid)
+                if pos is None:
+                    missing.append(f"{side}:{sid}")
+                else:
+                    start[(side, sid)] = int(pos)
+        if missing:
+            raise RuntimeError("Startposition nicht lesbar von " + ", ".join(missing) + " - nichts bewegt.")
+        return start
+
+    def _return_to_start(self, start: dict) -> bool:
+        """Move every moved servo back to its exact start position and wait until it is there."""
+        if not start:
+            return True
+        for (side, sid), pos in start.items():
+            self._move(side, sid, pos, RETURN_SPEED)
+        deadline = time.time() + RETURN_TIMEOUT
+        while True:
+            pending = []
+            for (side, sid), pos in start.items():
+                cur = self._bus(side).read_position(sid)
+                if cur is None or abs(int(cur) - pos) > RETURN_TOLERANCE:
+                    pending.append((side, sid, cur))
+            if not pending:
+                time.sleep(RETURN_SETTLE)
+                print(f"[ET-Bridge] Returned to start: {start}", flush=True)
+                return True
+            if time.time() >= deadline:
+                print(f"[ET-Bridge] Return-to-start timeout, still off: {pending}", flush=True)
+                time.sleep(RETURN_SETTLE)
+                return False
+            time.sleep(RETURN_POLL)
+
+    # ---- gesture building blocks (all relative to start_pos) ----------------------
+    @staticmethod
+    def _lift_target(start2: int) -> int:
+        return clamp_pos(max(start2 + LIFT_ID2_DELTA, LIFT_ID2_MIN))
+
+    @staticmethod
+    def _head_up_target(start8: int) -> int:
+        # LOWER ticks on ID 8 tilt E.T.'s head UP (verified on hardware via camera images)
+        return clamp_pos(start8 - HEAD_EYE_UP_DELTA)
+
+    def _arm_up(self, side: str, start: dict, speed: int = 480):
+        ids = [2, 3]
+        if (side, 4) in start:
+            ids.append(4)
+        if (side, 5) in start:
+            ids.append(5)
+        self._enable(side, ids)
+        self._move(side, 2, self._lift_target(start[(side, 2)]), speed)
+        self._move(side, 3, start[(side, 3)] + UNFOLD_ID3_DELTA, speed)
+
+    def _wave_wrist(self, sides, start: dict, cycles: int = 4):
+        for _ in range(cycles):
+            for side in sides:
+                s5 = start[(side, 5)]
+                self._move(side, 5, s5 + WAVE_ID5_AMP, 600)
+                if (side, 4) in start:
+                    self._move(side, 4, start[(side, 4)] + WAVE_ID4_AMP, 560)
+            time.sleep(0.28)
+            for side in sides:
+                s5 = start[(side, 5)]
+                self._move(side, 5, s5 - WAVE_ID5_AMP, 600)
+                if (side, 4) in start:
+                    self._move(side, 4, start[(side, 4)] - WAVE_ID4_AMP, 560)
+            time.sleep(0.28)
+        for side in sides:  # centre wrist & pitch again before returning
+            self._move(side, 5, start[(side, 5)], 450)
+            if (side, 4) in start:
+                self._move(side, 4, start[(side, 4)], 450)
+
+    def _run_gesture(self, action: str, start: dict):
+        if action in ("wave", "wave_left", "wave_both"):
+            sides = {"wave": ("right",), "wave_left": ("left",), "wave_both": ("left", "right")}[action]
+            for side in sides:
+                self._arm_up(side, start, 480)
+            time.sleep(0.95)
+            self._wave_wrist(sides, start, 4)
+            time.sleep(0.25)
+
+        elif action in ("raise_right_arm", "raise_left_arm"):
+            side = "right" if action == "raise_right_arm" else "left"
+            self._arm_up(side, start, 340)
+            time.sleep(1.2)
+            time.sleep(1.5)  # hold
+
+        elif action == "nod":
+            s8 = start[("left", 8)]
+            self._enable("left", [8])
+            for _ in range(2):
+                self._move("left", 8, s8 + 140, 450)   # + = down: nod down (gentle)
+                time.sleep(0.30)
+                self._move("left", 8, s8 - 120, 450)   # - = up: back up
+                time.sleep(0.30)
+
+        elif action == "shake_head":
+            s7 = start[("left", 7)]
+            self._enable("left", [7])
+            for _ in range(2):
+                self._move("left", 7, s7 + 260, 450)
+                time.sleep(0.30)
+                self._move("left", 7, s7 - 260, 450)
+                time.sleep(0.30)
+
+        elif action == "look_around":
+            s7, s8 = start[("left", 7)], start[("left", 8)]
+            t8 = self._head_up_target(s8)
+            self._enable("left", [7, 8])
+            self._move("left", 8, t8, 340)
+            self._move("left", 7, s7 + 460, 340)
+            time.sleep(0.85)
+            self._move("left", 7, s7 - 460, 340)
+            time.sleep(1.05)
+            self._move("left", 7, s7, 340)
+            time.sleep(0.55)
+
+        elif action == "happy_dance":
+            l2, l3, l4, l5 = start[("left", 2)], start[("left", 3)], start[("left", 4)], start[("left", 5)]
+            r2, r3, r4, r5 = start[("right", 2)], start[("right", 3)], start[("right", 4)], start[("right", 5)]
+            s7, s8 = start[("left", 7)], start[("left", 8)]
+            t8_hi = clamp_pos(s8 - HEAD_DANCE_UP_DELTA)
+            t8_mid = clamp_pos(s8 + HEAD_DANCE_DOWN_DELTA)
+            self._enable("left", [2, 3, 4, 5, 7, 8])
+            self._enable("right", [2, 3, 4, 5])
+            # 5 lively rhythmic beats (~5.2s)
+            for _ in range(5):
+                # Beat A: Left arm high, right arm mid, head left & up
+                self._move("left", 2, l2 + 650, 560)
+                self._move("left", 3, l3 - 550, 560)
+                self._move("left", 4, l4 + 260, 580)
+                self._move("left", 5, l5 + 320, 620)
+                self._move("right", 2, r2 + 300, 560)
+                self._move("right", 3, r3 - 250, 560)
+                self._move("right", 4, r4 - 220, 580)
+                self._move("right", 5, r5 - 280, 620)
+                self._move("left", 7, s7 + 240, 500)
+                self._move("left", 8, t8_hi, 500)
+                time.sleep(0.52)
+                # Beat B: Right arm high, left arm mid, head right & bob
+                self._move("left", 2, l2 + 300, 560)
+                self._move("left", 3, l3 - 250, 560)
+                self._move("left", 4, l4 - 220, 580)
+                self._move("left", 5, l5 - 280, 620)
+                self._move("right", 2, r2 + 650, 560)
+                self._move("right", 3, r3 - 550, 560)
+                self._move("right", 4, r4 + 260, 580)
+                self._move("right", 5, r5 + 320, 620)
+                self._move("left", 7, s7 - 240, 500)
+                self._move("left", 8, t8_mid, 500)
+                time.sleep(0.52)
+            # Big celebration finale: both arms up + wrist wiggle (~1.3s)
+            self._move("left", 2, l2 + 650, 560)
+            self._move("left", 3, l3 - 550, 560)
+            self._move("right", 2, r2 + 650, 560)
+            self._move("right", 3, r3 - 550, 560)
+            self._move("left", 7, s7, 480)
+            self._move("left", 8, t8_hi, 480)
+            time.sleep(0.45)
+            for _ in range(2):
+                self._move("left", 5, l5 + 300, 620)
+                self._move("right", 5, r5 + 300, 620)
+                time.sleep(0.22)
+                self._move("left", 5, l5 - 300, 620)
+                self._move("right", 5, r5 - 300, 620)
+                time.sleep(0.22)
+
+        elif action == "park":
+            self._park_pose(320)
+            time.sleep(1.1)
+
+    # ---- head USB camera capture (zero-install macOS AVFoundation via Swift) -----
+    def _ensure_cam_helper(self):
+        src_path = "/tmp/et_cam_snap.swift"
+        if os.path.isfile(CAM_SNAP_BIN) and os.access(CAM_SNAP_BIN, os.X_OK):
+            try:
+                with open(src_path, "r", encoding="utf-8") as f:
+                    if f.read() == SWIFT_CAM_SOURCE:
+                        return CAM_SNAP_BIN
+            except OSError:
+                pass
+            # binary exists but was built from an older helper source -> rebuild
+        try:
+            with open(src_path, "w", encoding="utf-8") as f:
+                f.write(SWIFT_CAM_SOURCE)
+            res = subprocess.run(
+                ["/usr/bin/swiftc", "-O", src_path, "-o", CAM_SNAP_BIN],
+                capture_output=True, text=True, timeout=30,
+            )
+            if res.returncode == 0 and os.path.isfile(CAM_SNAP_BIN):
+                print(f"[ET-Bridge] Compiled Swift camera helper at {CAM_SNAP_BIN}", flush=True)
+                return CAM_SNAP_BIN
+        except Exception as e:
+            print(f"[ET-Bridge] swiftc unavailable ({e}), will use swift interpreter", flush=True)
+        return None
+
+    def _capture_jpeg_base64(self) -> str:
+        if self.sim:
+            return SIM_DUMMY_JPEG_B64
+        fd, out_path = tempfile.mkstemp(prefix="et_see_", suffix=".jpg")
+        os.close(fd)
+        try:
+            helper = self._ensure_cam_helper()
+            if helper:
+                res = subprocess.run(
+                    [helper, self.camera_uid, out_path],
+                    capture_output=True, text=True, timeout=10,
+                )
+            else:
+                src_path = "/tmp/et_cam_snap.swift"
+                with open(src_path, "w", encoding="utf-8") as f:
+                    f.write(SWIFT_CAM_SOURCE)
+                res = subprocess.run(
+                    ["/usr/bin/swift", src_path, self.camera_uid, out_path],
+                    capture_output=True, text=True, timeout=15,
+                )
+            if res.returncode != 0:
+                err = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+                if "CAMERA_AUTH_DENIED" in err:
+                    raise RuntimeError("macOS Kamera-Berechtigung fehlt fuer diesen Prozess.")
+                if "CAMERA_NOT_FOUND" in err:
+                    raise RuntimeError("E.T.-Kopf-Kamera (USB2.0_CAM1) nicht gefunden.")
+                raise RuntimeError(f"Kamera-Aufnahme fehlgeschlagen: {err[:160]}")
+            with open(out_path, "rb") as f:
+                raw = f.read()
+            if len(raw) < 100:
+                raise RuntimeError("Kamerabild war leer.")
+            return base64.b64encode(raw).decode("ascii")
+        finally:
+            try:
+                os.unlink(out_path)
+            except OSError:
+                pass
+
+    def execute_see(self, mode: str = "around") -> dict:
+        """Lift E.T.'s head clearly up, take photos from several perspectives with the head
+        USB camera, and cleanly return the head to its start pose before torque-off.
+        mode "around" (default): Links, Mitte, Rechts, Oben, Unten (5 photos).
+        mode "front": Mitte + Oben (2 photos). Never raises."""
+        if self._busy:
+            return {"status": "busy", "message": "E.T. bewegt sich gerade noch."}
+        self._busy = True
+        self._moved = {"left": set(), "right": set()}
+        t0 = time.time()
+        print(f"[ET-Bridge] Executing see mode={mode!r} (sim={self.sim}, cam={self.camera_uid})", flush=True)
+        opened = False
+        try:
+            if self.sim:
+                time.sleep(0.25)
+                labels = ["Links", "Mitte", "Rechts", "Oben", "Unten"] if mode == "around" else ["Mitte", "Oben"]
+                imgs = [{"label": lb, "data_url": "data:image/jpeg;base64," + SIM_DUMMY_JPEG_B64} for lb in labels]
+                return {"status": "ok", "images": imgs, "image": imgs[0]["data_url"],
+                        "image_base64": SIM_DUMMY_JPEG_B64, "mime": "image/jpeg", "sim": True}
+
+            try:
+                self._bus("left").open()
+                opened = True
+            except PortError as e:
+                return {"status": "error_port", "message": str(e)}
+
+            # Wheels must never drive
+            if self.right.fd is not None:
+                self.right.stop_wheel(9)
+                self.right.stop_wheel(10)
+
+            try:
+                volts = self.check_power(("left",))
+            except PowerError as e:
+                return {"status": "error_power", "message": str(e)}
+
+            try:
+                start = self._read_start_positions("look_around")
+            except RuntimeError as e:
+                return {"status": "error_position", "message": str(e)}
+
+            images = []
+            errors = []
+            s7, s8 = start[("left", 7)], start[("left", 8)]
+            t8 = self._head_up_target(s8)            # eye-level (lower ticks = up)
+            t8_up = clamp_pos(t8 - HEAD_UP_EXTRA)    # a bit higher
+            t8_down = clamp_pos(s8 + HEAD_DOWN_DELTA)  # slightly down, still room
+            print(f"[ET-Bridge] see start: pan7={s7} tilt8={s8} -> eye {t8}, up {t8_up}, down {t8_down}", flush=True)
+            try:
+                self._enable("left", [7, 8])
+                self._move("left", 8, t8, 320)
+                if mode == "around":
+                    views = [
+                        ("Links", s7 - SEE_PAN_DELTA, t8),
+                        ("Mitte", s7, t8),
+                        ("Rechts", s7 + SEE_PAN_DELTA, t8),
+                        ("Oben", s7, t8_up),
+                        ("Unten", s7, t8_down),
+                    ]
+                else:
+                    views = [("Mitte", s7, t8), ("Oben", s7, t8_up)]
+                for label, p7, p8 in views:
+                    self._move("left", 7, clamp_pos(p7), 320)
+                    self._move("left", 8, clamp_pos(p8), 320)
+                    time.sleep(0.8 if label == views[0][0] else 0.5)  # arrive + settle (no blur)
+                    try:
+                        b64 = self._capture_jpeg_base64()
+                        images.append({"label": label, "data_url": "data:image/jpeg;base64," + b64})
+                        print(f"[ET-Bridge] see photo '{label}' ok ({len(b64)} b64 chars, t={time.time() - t0:.1f}s)", flush=True)
+                    except Exception as e:
+                        errors.append(f"{label}: {e}")
+                        print(f"[ET-Bridge] see photo '{label}' failed: {e}", flush=True)
+            finally:
+                try:
+                    self._return_to_start(start)
+                except Exception as e:
+                    print(f"[ET-Bridge] Return-to-start error after see: {e!r}", flush=True)
+
+            if not images:
+                return {"status": "error", "message": "; ".join(errors) or "Kein Foto aufgenommen."}
+            center = next((im for im in images if im["label"] == "Mitte"), images[0])
+            res = {
+                "status": "ok",
+                "images": images,
+                "image": center["data_url"],
+                "image_base64": center["data_url"].split(",", 1)[1],
+                "mime": "image/jpeg",
+                "volts": volts,
+                "tilt_start": s8,
+                "tilt_up": t8,
+            }
+            if errors:
+                res["partial_errors"] = errors
+            print(f"[ET-Bridge] see done: {len(images)} photos in {time.time() - t0:.1f}s", flush=True)
+            return res
+        except Exception as e:
+            print(f"[ET-Bridge] Error during see: {e!r}", flush=True)
+            return {"status": "error", "message": str(e)}
+        finally:
+            try:
+                if not self.sim and opened:
+                    self._safe_shutdown()
+                elif not self.sim:
+                    self._close_all()
+            finally:
+                self._busy = False
+
+
+    def execute_action(self, action: str) -> dict:
+        """Returns {"status": ..., "message": ...}. Never raises."""
+        if action not in ACTION_BOARDS:
+            return {"status": f"unknown_action:{action}", "message": f"Unbekannte Geste: {action}"}
+        if self._busy:
+            return {"status": "busy", "message": "E.T. fuehrt gerade noch eine Geste aus."}
+        self._busy = True
+        self._moved = {"left": set(), "right": set()}
+        print(f"[ET-Bridge] Executing action={action!r} (sim={self.sim})", flush=True)
+        opened = False
+        try:
+            if self.sim:
+                time.sleep(0.35)
+                return {"status": "ok_sim", "message": f"Simulation: {action}"}
+
+            sides = ACTION_BOARDS[action]
+            try:
+                for side in sides:
+                    self._bus(side).open()
+                opened = True
+            except PortError as e:
+                return {"status": "error_port", "message": str(e)}
+
+            # Wheels must never drive during gestures
+            if self.right.fd is not None:
+                self.right.stop_wheel(9)
+                self.right.stop_wheel(10)
+
+            try:
+                volts = self.check_power(sides)
+            except PowerError as e:
+                print(f"[ET-Bridge] Power check failed: {e}", flush=True)
+                return {"status": "error_power", "message": str(e)}
+            print(f"[ET-Bridge] Voltage OK: {volts}", flush=True)
+
+            start = None
+            if action != "park":
+                try:
+                    start = self._read_start_positions(action)
+                except RuntimeError as e:
+                    print(f"[ET-Bridge] {e}", flush=True)
+                    return {"status": "error_position", "message": str(e)}
+                print(f"[ET-Bridge] Start positions: {start}", flush=True)
+
+            returned = None
+            try:
+                self._run_gesture(action, start or {})
+            finally:
+                # Always go back to the exact start pose BEFORE finally: switches torque off
+                if start:
+                    try:
+                        returned = self._return_to_start(start)
+                    except Exception as e:
+                        returned = False
+                        print(f"[ET-Bridge] Return-to-start error: {e!r}", flush=True)
+            res = {"status": "ok", "message": f"{action} ausgefuehrt", "volts": volts}
+            if returned is not None:
+                res["returned_to_start"] = returned
+            return res
+        except Exception as e:  # never crash the server
+            print(f"[ET-Bridge] Error during {action}: {e!r}", flush=True)
+            return {"status": "error", "message": f"Fehler bei {action}: {e}"}
+        finally:
+            try:
+                if not self.sim and opened:
+                    self._safe_shutdown()
+                elif not self.sim:
+                    self._close_all()
+            finally:
+                self._busy = False
+
+
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+async def ws_send_text(writer: asyncio.StreamWriter, text: str):
+    payload = text.encode("utf-8")
+    n = len(payload)
+    if n < 126:
+        header = bytes([0x81, n])
+    elif n < 65536:
+        header = struct.pack("!BBH", 0x81, 126, n)
+    else:
+        header = struct.pack("!BBQ", 0x81, 127, n)
+    writer.write(header + payload)
+    await writer.drain()
+
+
+async def ws_recv_frame(reader: asyncio.StreamReader):
+    hdr = await reader.readexactly(2)
+    opcode = hdr[0] & 0x0F
+    masked = (hdr[1] & 0x80) != 0
+    length = hdr[1] & 0x7F
+    if length == 126:
+        length = struct.unpack("!H", await reader.readexactly(2))[0]
+    elif length == 127:
+        length = struct.unpack("!Q", await reader.readexactly(8))[0]
+    mask = await reader.readexactly(4) if masked else b""
+    data = bytearray(await reader.readexactly(length))
+    if masked:
+        for i in range(length):
+            data[i] ^= mask[i % 4]
+    return opcode, bytes(data)
+
+
+async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, controller: ETRobotController):
+    peer = writer.get_extra_info("peername")
+    try:
+        req = await reader.readuntil(b"\r\n\r\n")
+        headers = {}
+        for line in req.decode("utf-8", errors="ignore").split("\r\n")[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+
+        ws_key = headers.get("sec-websocket-key")
+        if not ws_key:
+            writer.write(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+            await writer.drain()
+            return
+
+        accept = base64.b64encode(hashlib.sha1((ws_key + WS_GUID).encode()).digest()).decode()
+        resp = (
+            "HTTP/1.1 101 Switching Protocols\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+        )
+        writer.write(resp.encode())
+        await writer.drain()
+        print(f"[ET-Bridge] Client connected: {peer}", flush=True)
+        await ws_send_text(writer, json.dumps({"type": "hello", "sim": controller.sim, "actions": sorted(ACTION_BOARDS)}))
+
+        while True:
+            opcode, payload = await ws_recv_frame(reader)
+            if opcode == 0x8:
+                break
+            if opcode == 0x9:
+                writer.write(bytes([0x8A, len(payload)]) + payload)
+                await writer.drain()
+                continue
+            if opcode == 0x1:
+                try:
+                    msg = json.loads(payload.decode("utf-8"))
+                except Exception:
+                    continue
+                if msg.get("type") == "action" and msg.get("action"):
+                    action = str(msg["action"])
+                    try:
+                        result = await asyncio.to_thread(controller.execute_action, action)
+                    except Exception as e:
+                        result = {"status": "error", "message": str(e)}
+                    ack = {"type": "ack", "action": action}
+                    ack.update(result)
+                    print(f"[ET-Bridge] ack: {ack}", flush=True)
+                    await ws_send_text(writer, json.dumps(ack, ensure_ascii=False))
+                elif msg.get("type") == "see":
+                    req_id = str(msg.get("request_id") or "")
+                    mode = "front" if msg.get("mode") == "front" else "around"
+                    try:
+                        result = await asyncio.to_thread(controller.execute_see, mode)
+                    except Exception as e:
+                        result = {"status": "error", "message": str(e)}
+                    frame = {"type": "vision_frame", "request_id": req_id}
+                    n_imgs = len(result.get("images") or [])
+                    frame.update(result)
+                    b64_len = len(frame.get("image_base64", ""))
+                    print(f"[ET-Bridge] vision_frame req={req_id} status={frame.get('status')} images={n_imgs} b64_chars={b64_len}", flush=True)
+                    await ws_send_text(writer, json.dumps(frame, ensure_ascii=False))
+    except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError):
+        pass
+    except Exception as e:
+        print(f"[ET-Bridge] Client error {peer}: {e!r}", flush=True)
+    finally:
+        print(f"[ET-Bridge] Client disconnected: {peer}", flush=True)
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+
+
+async def main():
+    parser = argparse.ArgumentParser(description="E.T. (XLeRobot) WebSocket Bridge")
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--sim", action="store_true", help="Run in simulation mode without serial hardware")
+    parser.add_argument("--check-voltage", action="store_true", help="Read-only: print ports and servo voltages, never moves a servo")
+    parser.add_argument("--camera-uid", default=DEFAULT_CAMERA_UID, help="AVFoundation uniqueID of E.T.'s head USB camera (or 'auto')")
+    args = parser.parse_args()
+
+    if args.check_voltage:
+        print(json.dumps(ETRobotController(sim=False).voltage_report(), indent=2, ensure_ascii=False))
+        return
+
+    controller = ETRobotController(sim=args.sim, camera_uid=args.camera_uid)
+    if not args.sim:
+        t_cam = time.time()
+        helper = controller._ensure_cam_helper()
+        if helper:
+            print(f"[ET-Bridge] Camera helper ready: {helper} ({CAM_HELPER_VERSION}, {time.time() - t_cam:.1f}s)", flush=True)
+        else:
+            print("[ET-Bridge] Camera helper NOT precompiled - will fall back to swift interpreter", flush=True)
+    server = await asyncio.start_server(
+        lambda r, w: handle_client(r, w, controller),
+        args.host,
+        args.port,
+    )
+    mode = "SIMULATION" if args.sim else "HARDWARE"
+    print(f"[ET-Bridge] Listening on ws://{args.host}:{args.port} ({mode})", flush=True)
+    async with server:
+        await server.serve_forever()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("\n[ET-Bridge] Stopped.", flush=True)

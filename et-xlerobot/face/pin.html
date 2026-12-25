@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#000000" />
+  <meta name="robots" content="noindex, nofollow" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>E.T. Gesicht</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <style>
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body { margin: 0; width: 100%; height: 100%; background: #000; color: #eafaff;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overflow: hidden; }
+    main { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center;
+      justify-content: center; gap: 22px; padding: 24px; }
+    .eyes { display: flex; gap: 34px; margin-bottom: 6px; }
+    .eye { width: 54px; height: 66px; border-radius: 24px; background: #32e8ff;
+      box-shadow: 0 0 28px rgba(50, 232, 255, 0.65); opacity: 0.9; }
+    h1 { margin: 0; font-size: 20px; font-weight: 600; color: #bfefff; letter-spacing: 0.02em; }
+    form { display: flex; flex-direction: column; align-items: center; gap: 16px; }
+    input { width: 240px; height: 64px; border-radius: 18px; border: 1.5px solid rgba(50, 232, 255, 0.55);
+      background: rgba(6, 22, 30, 0.85); color: #e6fbff; font-size: 34px; text-align: center;
+      letter-spacing: 0.45em; outline: none; }
+    input:focus { border-color: #32e8ff; box-shadow: 0 0 22px rgba(50, 232, 255, 0.35); }
+    button { min-width: 240px; min-height: 56px; border-radius: 999px; border: 1.5px solid rgba(50, 232, 255, 0.7);
+      background: rgba(6, 22, 30, 0.85); color: #e6fbff; font-size: 18px; font-weight: 600; cursor: pointer; }
+    button:active { transform: scale(0.97); }
+    .err { min-height: 20px; color: #ff9b9b; font-size: 15px; }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="eyes" aria-hidden="true"><div class="eye"></div><div class="eye"></div></div>
+    <h1>E.T. · Bitte PIN eingeben</h1>
+    <form method="POST" action="/auth" autocomplete="off">
+      <input id="pin" name="pin" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="6"
+        autocomplete="off" aria-label="6-stelliger PIN" autofocus />
+      <button type="submit">Entsperren</button>
+      <div class="err" role="alert">__ERROR__</div>
+    </form>
+  </main>
+  <script>
+    (function () {
+      var pin = document.getElementById("pin");
+      pin.addEventListener("input", function () {
+        pin.value = pin.value.replace(/\D/g, "").slice(0, 6);
+        if (pin.value.length === 6) setTimeout(function () { pin.form.submit(); }, 120);
+      });
+    })();
+  </script>
+</body>
+</html>

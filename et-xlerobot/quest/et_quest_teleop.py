@@ -1,0 +1,1761 @@
+#!/usr/bin/env python3
+"""
+E.T. (WowRobo XLeRobot 0.4.0) - Meta Quest 3S WebXR Teleoperation Server.
+
+Zero-install: pure Python 3 stdlib (no pip). HTTPS page + WSS (/ws) share ONE TLS port
+(default 8443), so the Meta Quest Browser only has to accept ONE self-signed certificate.
+The self-signed certificate is created with the built-in /usr/bin/openssl (SAN: LAN IP + localhost).
+
+Safety:
+  * Starts in TESTMODUS (dry run): controller data is streamed and displayed, NO servo is touched.
+  * Serial ports are only opened for a short read-only voltage probe (released immediately) or
+    while LIVE is active -> no conflict with et_bridge.py while idle.
+  * LIVE only on explicit request (button / hold A or X 1 s) and only if both boards report >= 9.0 V.
+  * Dead-man switch: an arm follows its controller only while that controller's GRIP (squeeze) is held.
+    Relative tracking anchored at the moment GRIP is pressed -> no jump.
+  * Trigger = gripper (soft torque limit reg 48 = 380 while gripping, 1000 when released).
+  * Left stick = drive/turn, right stick = head pan/tilt.
+  * NOT-AUS (button, B or Y): wheels 0, torque off on all servos, back to TESTMODUS.
+  * Watchdog: no packet for 0.5 s, WebSocket disconnect or VR session end -> wheels 0, torque off.
+  * Positions clamped to [200, 3900], per-tick rate limit, gentle speed/acceleration.
+
+Usage:
+  python3 et_quest_teleop.py                 # hardware, port 8443
+  python3 et_quest_teleop.py --sim           # simulated servos (testing without robot)
+  python3 et_quest_teleop.py --port 8443
+"""
+
+import argparse
+import base64
+import errno
+import fcntl
+import glob
+import hashlib
+import json
+import math
+import os
+import select
+import signal
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import termios
+import threading
+import time
+from urllib.parse import urlsplit
+
+VERSION = "et_quest_teleop v2 (25.12.2026)"
+
+LEFT_PORT = "/dev/cu.usbmodem5B790144191"   # Left arm IDs 1..6, Head pan=7 tilt=8
+RIGHT_PORT = "/dev/cu.usbmodem5C940864321"  # Right arm IDs 1..6, Wheels IDs 9..10
+
+IOSSIOSPEED_CANDIDATES = ((0x80045402, "I"), (0x80085402, "Q"))
+BAUD_RATE = 1_000_000
+
+POS_MIN, POS_MAX = 200, 3900
+MIN_VOLTAGE = 9.0
+POWER_HINT = "Bitte den Power-Knopf der Anker SOLIX C300 ca. 3 Sekunden halten und die USB-Kabel pruefen."
+
+REG_MODE = 33
+REG_TORQUE_ENABLE = 40
+REG_ACCELERATION = 41
+REG_GOAL_POSITION = 42
+REG_TORQUE_LIMIT = 48
+REG_GOAL_SPEED = 46
+REG_PRESENT_POSITION = 56
+REG_PRESENT_VOLTAGE = 62
+
+GENTLE_ACC = 15
+ARM_GOAL_SPEED = 500          # gentle servo goal speed for teleop
+HEAD_GOAL_SPEED = 500
+GRIP_SOFT = 380
+GRIP_FULL = 1000
+
+# Teleop tuning
+TICKS_PER_M = 2200.0           # hand displacement -> joint ticks
+MAX_DELTA = 1100              # max ticks any joint may deviate from its anchor while gripped
+MAX_STEP_PER_TICK = 22        # rate limit per control tick (~50 Hz) => ~1100 ticks/s max
+WRIST_GAIN = 650.0            # ticks per radian of wrist rotation
+GRIP_THRESHOLD = 0.6
+TRIGGER_THRESHOLD = 0.15
+GRIPPER_CLOSE_TRAVEL = 600    # trigger 1.0 closes gripper by this many ticks from anchor
+HEAD_TRACK_GAIN = 650.0       # ticks per radian of user head yaw/pitch
+HEAD_PAN_MIN, HEAD_PAN_MAX = 1200, 2900
+HEAD_TILT_MIN, HEAD_TILT_MAX = 1550, 2500
+HEAD_ACC = 20
+HEAD_MAX_STEP = 16            # rate limit per control tick for the head
+STICK_DEADZONE = 0.15
+WHEEL_MAX = 750
+HEAD_RATE = 450.0             # ticks/s at full stick deflection
+
+WATCHDOG_S = 0.5
+WHEEL_WATCHDOG_S = 0.4
+CONTROL_HZ = 50.0
+
+CERT_PATH = "/tmp/et_quest_cert.pem"
+KEY_PATH = "/tmp/et_quest_key.pem"
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+SIM = False
+
+
+def log(msg):
+    print("[ET-Quest %s] %s" % (time.strftime("%H:%M:%S"), msg), flush=True)
+
+
+def clamp_pos(v):
+    return max(POS_MIN, min(POS_MAX, int(round(v))))
+
+
+def sign_magnitude(v):
+    v = max(-3000, min(3000, int(round(v))))
+    return (abs(v) | 0x8000) if v < 0 else v
+
+
+def dz(v, dead=STICK_DEADZONE):
+    if v is None:
+        return 0.0
+    v = max(-1.0, min(1.0, float(v)))
+    if abs(v) < dead:
+        return 0.0
+    return math.copysign((abs(v) - dead) / (1.0 - dead), v)
+
+
+# ----------------------------------------------------------------------------- serial bus
+class PortError(Exception):
+    pass
+
+
+class FeetechBus:
+    """Zero-install macOS termios/fcntl serial driver for Feetech STS3215 (same protocol as et_bridge.py)."""
+
+    def __init__(self, port, name):
+        self.port = port
+        self.name = name
+        self.fd = None
+        self.sim_regs = {}
+
+    @property
+    def is_open(self):
+        return self.fd is not None or (SIM and getattr(self, "_sim_open", False))
+
+    def open(self):
+        if self.is_open:
+            return
+        if SIM:
+            self._sim_open = True
+            return
+        if not os.path.exists(self.port):
+            raise PortError("%s: Port %s nicht gefunden (USB-Kabel / Board pruefen)." % (self.name, self.port))
+        try:
+            fd = os.open(self.port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        except OSError as e:
+            raise PortError("%s: Port %s konnte nicht geoeffnet werden: %s" % (self.name, self.port, e))
+        try:
+            try:
+                fcntl.ioctl(fd, termios.TIOCEXCL)
+            except (OSError, AttributeError):
+                pass
+            attrs = termios.tcgetattr(fd)
+            attrs[0] = 0
+            attrs[1] = 0
+            attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
+            attrs[3] = 0
+            attrs[6][termios.VMIN] = 0
+            attrs[6][termios.VTIME] = 1
+            termios.tcsetattr(fd, termios.TCSANOW, attrs)
+            errors = []
+            for req, fmt in IOSSIOSPEED_CANDIDATES:
+                try:
+                    fcntl.ioctl(fd, req, struct.pack(fmt, BAUD_RATE))
+                    break
+                except (OSError, ValueError) as e:
+                    errors.append("%s/%s: %s" % (hex(req), fmt, e))
+            else:
+                raise PortError("%s: 1.000.000 Baud konnte nicht gesetzt werden (%s)" % (self.name, "; ".join(errors)))
+            termios.tcflush(fd, termios.TCIOFLUSH)
+        except Exception:
+            os.close(fd)
+            raise
+        self.fd = fd
+
+    def close(self):
+        if SIM:
+            self._sim_open = False
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+
+    def _packet(self, sid, ins, params):
+        body = bytes([sid, len(params) + 2, ins]) + params
+        return b"\xFF\xFF" + body + bytes([(~sum(body)) & 0xFF])
+
+    def write_bytes(self, sid, reg, data):
+        if SIM:
+            self.sim_regs[(sid, reg)] = bytes(data)
+            if reg == REG_GOAL_POSITION and len(data) >= 2:
+                self.sim_regs[(sid, REG_PRESENT_POSITION)] = data[:2]
+            return
+        if self.fd is None:
+            return
+        try:
+            os.write(self.fd, self._packet(sid, 0x03, bytes([reg]) + bytes(data)))
+        except OSError:
+            return
+        time.sleep(0.002)
+
+    def read_bytes(self, sid, reg, n, timeout=0.06):
+        if SIM:
+            if reg == REG_PRESENT_VOLTAGE:
+                return bytes([120])
+            if reg == REG_PRESENT_POSITION:
+                return self.sim_regs.get((sid, REG_PRESENT_POSITION), struct.pack("<H", 2048))
+            return None
+        if self.fd is None:
+            return None
+        try:
+            termios.tcflush(self.fd, termios.TCIFLUSH)
+            os.write(self.fd, self._packet(sid, 0x02, bytes([reg, n])))
+        except OSError:
+            return None
+        buf = b""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            r, _, _ = select.select([self.fd], [], [], max(0.0, deadline - time.time()))
+            if r:
+                try:
+                    buf += os.read(self.fd, 64)
+                except (BlockingIOError, OSError):
+                    pass
+            i = 0
+            while True:
+                i = buf.find(b"\xFF\xFF", i)
+                if i < 0 or len(buf) - i < 4:
+                    break
+                pid, ln = buf[i + 2], buf[i + 3]
+                total = ln + 4
+                if pid == sid and ln == n + 2:
+                    if len(buf) - i < total:
+                        break
+                    pkt = buf[i:i + total]
+                    if ((~sum(pkt[2:-1])) & 0xFF) == pkt[-1]:
+                        return pkt[5:5 + n]
+                i += 2
+        return None
+
+    def read_voltage(self, sid):
+        for _ in range(2):
+            d = self.read_bytes(sid, REG_PRESENT_VOLTAGE, 1)
+            if d:
+                return d[0] / 10.0
+        return None
+
+    def read_position(self, sid):
+        for _ in range(2):
+            d = self.read_bytes(sid, REG_PRESENT_POSITION, 2)
+            if d and len(d) == 2:
+                v = struct.unpack("<H", d)[0]
+                return v & 0x0FFF
+        return None
+
+    def set_torque(self, sid, on):
+        self.write_bytes(sid, REG_TORQUE_ENABLE, bytes([1 if on else 0]))
+
+    def write_u16(self, sid, reg, v):
+        self.write_bytes(sid, reg, struct.pack("<H", v & 0xFFFF))
+
+    def move_to(self, sid, pos, speed):
+        self.write_bytes(sid, REG_GOAL_POSITION, struct.pack("<HHH", clamp_pos(pos), 0, int(speed)))
+
+    def prepare_position_servo(self, sid, speed):
+        """Goal = current position (no jump), position mode, gentle acceleration, torque on."""
+        cur = self.read_position(sid)
+        self.write_bytes(sid, REG_MODE, bytes([0]))
+        if cur is not None:
+            self.write_bytes(sid, REG_GOAL_POSITION, struct.pack("<HHH", clamp_pos(cur), 0, 300))
+        self.write_bytes(sid, REG_ACCELERATION, bytes([GENTLE_ACC]))
+        self.set_torque(sid, True)
+        return cur
+
+
+# ----------------------------------------------------------------------------- quaternion helpers
+def q_conj(q):
+    return (-q[0], -q[1], -q[2], q[3])
+
+
+def q_mul(a, b):
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    return (aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+            aw * bw - ax * bx - ay * by - az * bz)
+
+
+def q_norm(q):
+    n = math.sqrt(sum(c * c for c in q)) or 1.0
+    return tuple(c / n for c in q)
+
+
+def q_rotate(q, v):
+    x, y, z, w = q
+    qv = (v[0], v[1], v[2], 0.0)
+    r = q_mul(q_mul(q, qv), q_conj(q))
+    return (r[0], r[1], r[2])
+
+
+def twist_angle(q, axis):
+    """Signed rotation angle (rad) of quaternion q around unit axis."""
+    p = q[0] * axis[0] + q[1] * axis[1] + q[2] * axis[2]
+    ang = 2.0 * math.atan2(p, q[3])
+    if ang > math.pi:
+        ang -= 2 * math.pi
+    elif ang < -math.pi:
+        ang += 2 * math.pi
+    return ang
+
+
+# ----------------------------------------------------------------------------- teleop state
+class ArmState:
+    def __init__(self, side):
+        self.side = side
+        self.engaged = False
+        self.anchor_p = None
+        self.anchor_q = None
+        self.anchor_servo = {}
+        self.cmd = {}            # last commanded position per joint
+        self.grip_prev = False
+        self.gripper_anchor = None
+        self.gripper_soft = False
+        self.gripper_enabled = False
+        self.trigger_prev = 0.0
+
+
+class Teleop:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.left = FeetechBus(LEFT_PORT, "Linkes Board")
+        self.right = FeetechBus(RIGHT_PORT, "Rechtes Board")
+        self.mode = "test"            # "test" | "live"
+        self.live_hw = False          # serial open + torque possibly enabled
+        self.arms = {"left": ArmState("left"), "right": ArmState("right")}
+        self.head = {7: None, 8: None}
+        self.head_enabled = False
+        self.head_user_anchor = None     # (yaw, pitch) of the user's head when LIVE tracking starts
+        self.head_robot_anchor = None    # (p7, p8) of E.T. at that moment
+        self.head_trim = [0.0, 0.0]      # manual offset from the right stick
+        self.wheels = (0, 0)
+        self.wheels_active = False
+        self.last_packet = 0.0
+        self.last_input = None
+        self.owner = None             # websocket connection that controls
+        self.volts = {"left": None, "right": None}
+        self.ports = {"left": False, "right": False}
+        self.volt_time = 0.0
+        self.message = "TESTMODUS: Es wird kein Servo bewegt."
+        self.events = []
+        self.estop_latched = False
+        self.last_tick = time.time()
+        self.probe_lock = threading.Lock()
+
+    # ---- helpers
+    def bus(self, side):
+        return self.left if side == "left" else self.right
+
+    def note(self, msg):
+        self.message = msg
+        log(msg)
+
+    def ports_present(self):
+        if SIM:
+            return {"left": True, "right": True}
+        return {"left": os.path.exists(LEFT_PORT), "right": os.path.exists(RIGHT_PORT)}
+
+    def probe_voltage(self):
+        """Read-only: open ports briefly, read reg 62, close. Never writes."""
+        if self.live_hw:
+            with self.lock:
+                if self.live_hw:
+                    self._read_volts_live()
+                    return
+        if not self.probe_lock.acquire(False):
+            return
+        try:
+            present = self.ports_present()
+            res = {}
+            for side in ("left", "right"):
+                if not present[side]:
+                    res[side] = None
+                    continue
+                bus = self.bus(side)
+                try:
+                    bus.open()
+                except PortError:
+                    res[side] = None
+                    continue
+                try:
+                    v = None
+                    for sid in ((1, 7) if side == "left" else (1, 9)):
+                        v = bus.read_voltage(sid)
+                        if v is not None:
+                            break
+                    res[side] = v
+                finally:
+                    if not self.live_hw:
+                        bus.close()
+            with self.lock:
+                if not self.live_hw:
+                    self.volts = res
+                    self.ports = present
+                    self.volt_time = time.time()
+        finally:
+            self.probe_lock.release()
+
+    def _read_volts_live(self):
+        res = {}
+        for side in ("left", "right"):
+            bus = self.bus(side)
+            v = None
+            for sid in ((1, 7) if side == "left" else (1, 9)):
+                v = bus.read_voltage(sid)
+                if v is not None:
+                    break
+            res[side] = v
+        self.volts = res
+        self.volt_time = time.time()
+
+    # ---- safe stop
+    def safe_stop_hw(self):
+        """Wheels 0 + torque off on all servos, restore gripper torque limit, close ports."""
+        try:
+            if self.right.is_open:
+                for _ in range(2):
+                    for wid in (9, 10):
+                        self.right.write_u16(wid, REG_GOAL_SPEED, 0)
+                for wid in (9, 10):
+                    self.right.set_torque(wid, False)
+                for sid in range(1, 7):
+                    self.right.set_torque(sid, False)
+                self.right.write_u16(6, REG_TORQUE_LIMIT, GRIP_FULL)
+            if self.left.is_open:
+                for sid in range(1, 9):
+                    self.left.set_torque(sid, False)
+                self.left.write_u16(6, REG_TORQUE_LIMIT, GRIP_FULL)
+        finally:
+            self.left.close()
+            self.right.close()
+            self.live_hw = False
+            self.wheels = (0, 0)
+            self.wheels_active = False
+            self.head_enabled = False
+            self.head_user_anchor = None
+            self.head_robot_anchor = None
+            self.head_trim = [0.0, 0.0]
+            for a in self.arms.values():
+                a.engaged = False
+                a.gripper_enabled = False
+                a.gripper_soft = False
+                a.grip_prev = False
+
+    def stop_to_test(self, reason):
+        with self.lock:
+            was_live = self.mode == "live" or self.live_hw
+            if self.live_hw:
+                self.safe_stop_hw()
+            self.mode = "test"
+            if was_live:
+                self.note("STOPP (%s): Raeder = 0, Drehmoment aus. Zurueck im TESTMODUS." % reason)
+
+    def estop(self, reason="NOT-AUS"):
+        with self.lock:
+            if self.live_hw:
+                self.safe_stop_hw()
+            self.mode = "test"
+            self.note("NOT-AUS (%s): Raeder = 0, Drehmoment auf allen Servos aus." % reason)
+
+    # ---- live activation
+    def go_live(self):
+        with self.lock:
+            if self.mode == "live":
+                return True
+            present = self.ports_present()
+            if not (present["left"] and present["right"]):
+                missing = [n for s, n in (("left", "links"), ("right", "rechts")) if not present[s]]
+                self.note("LIVE nicht moeglich: USB-Board %s nicht gefunden. %s" % ("/".join(missing), POWER_HINT))
+                return False
+            try:
+                self.left.open()
+                self.right.open()
+            except PortError as e:
+                self.left.close()
+                self.right.close()
+                self.note("LIVE nicht moeglich: %s" % e)
+                return False
+            self.live_hw = True
+            self._read_volts_live()
+            bad = []
+            for side, name in (("left", "Links"), ("right", "Rechts")):
+                v = self.volts.get(side)
+                if v is None:
+                    bad.append("%s: kein Servo antwortet" % name)
+                elif v < MIN_VOLTAGE:
+                    bad.append("%s: nur %.1f V" % (name, v))
+            if bad:
+                self.safe_stop_hw()
+                self.note("LIVE nicht moeglich: Spannung fehlt (%s). %s" % ("; ".join(bad), POWER_HINT))
+                return False
+            # Read current positions; nothing is energised until GRIP / trigger / stick is used.
+            for a in self.arms.values():
+                a.engaged = False
+                a.grip_prev = False
+                a.gripper_enabled = False
+                a.gripper_anchor = None
+            for hid in (7, 8):
+                self.head[hid] = self.left.read_position(hid)
+            self.head_user_anchor = None
+            self.head_robot_anchor = None
+            self.head_trim = [0.0, 0.0]
+            self.head_enabled = False
+            self.mode = "live"
+            self.last_packet = time.time()
+            self.note("LIVE-STEUERUNG aktiv. Arme folgen nur, solange GRIP gehalten wird.")
+            return True
+
+    # ---- input processing (called for every WS packet)
+    def handle_input(self, conn, msg):
+        now = time.time()
+        with self.lock:
+            if self.owner is not None and self.owner is not conn:
+                return
+            self.owner = conn
+            self.last_packet = now
+            self.last_input = msg
+            cmd = msg.get("cmd")
+            if cmd == "estop":
+                self.estop("Quest")
+                return
+            if cmd == "test":
+                self.stop_to_test("Quest")
+                return
+            if cmd == "live":
+                self.go_live()
+                return
+            if msg.get("session_end"):
+                if self.mode == "live" or self.live_hw:
+                    self.stop_to_test("VR-Session beendet")
+                return
+
+    def disconnect(self, conn):
+        with self.lock:
+            if self.owner is conn:
+                self.owner = None
+                self.last_input = None
+                if self.mode == "live" or self.live_hw:
+                    self.stop_to_test("Verbindung getrennt")
+
+    # ---- control loop
+    def control_loop(self):
+        period = 1.0 / CONTROL_HZ
+        while not STOP.is_set():
+            t0 = time.time()
+            try:
+                self.tick(t0)
+            except Exception as e:  # never let the loop die without stopping the robot
+                log("control error: %r" % e)
+                try:
+                    self.estop("interner Fehler")
+                except Exception:
+                    pass
+            dt = time.time() - t0
+            STOP.wait(max(0.002, period - dt))
+
+    def tick(self, now):
+        with self.lock:
+            dt = min(0.1, max(0.0, now - self.last_tick))
+            self.last_tick = now
+            if self.mode != "live":
+                return
+            age = now - self.last_packet
+            if age > WATCHDOG_S or self.owner is None:
+                self.stop_to_test("Watchdog: keine Daten seit %.1f s" % age)
+                return
+            msg = self.last_input or {}
+            if age > WHEEL_WATCHDOG_S:
+                self._drive(0.0, 0.0)
+                return
+            self._arms_and_grippers(msg, dt)
+            self._wheels(msg)
+            self._head(msg, dt)
+
+    @staticmethod
+    def _ctrl(msg, side):
+        c = msg.get(side)
+        return c if isinstance(c, dict) else None
+
+    def _arms_and_grippers(self, msg, dt):
+        for side in ("left", "right"):
+            a = self.arms[side]
+            c = self._ctrl(msg, side)
+            bus = self.bus(side)
+            grip = float(c.get("grip", 0.0)) if c else 0.0
+            held = bool(c) and (grip >= GRIP_THRESHOLD or bool(c.get("grip_btn")))
+            tracked = bool(c) and c.get("p") and c.get("q")
+            if held and tracked and not a.engaged:
+                # Anchor: controller pose + current servo positions
+                servo = {}
+                ok = True
+                for sid in (1, 2, 3, 4, 5):
+                    p = bus.read_position(sid)
+                    if p is None:
+                        ok = False
+                        break
+                    servo[sid] = p
+                if ok:
+                    for sid in (1, 2, 3, 4, 5):
+                        bus.prepare_position_servo(sid, ARM_GOAL_SPEED)
+                    a.anchor_p = tuple(float(v) for v in c["p"][:3])
+                    a.anchor_q = q_norm(tuple(float(v) for v in c["q"][:4]))
+                    a.anchor_servo = servo
+                    a.cmd = dict(servo)
+                    a.engaged = True
+                    log("%s arm engaged at %s" % (side, servo))
+            elif (not held or not tracked) and a.engaged:
+                a.engaged = False   # hold last position (torque stays on until STOP/watchdog)
+                log("%s arm released (holding)" % side)
+            if a.engaged:
+                self._follow(a, c, bus)
+            # gripper via trigger (independent of grip dead-man, only in LIVE)
+            trig = float(c.get("trigger", 0.0)) if c else 0.0
+            self._gripper(a, bus, trig)
+
+    def _follow(self, a, c, bus):
+        p = tuple(float(v) for v in c["p"][:3])
+        q = q_norm(tuple(float(v) for v in c["q"][:4]))
+        dx = p[0] - a.anchor_p[0]
+        dy = p[1] - a.anchor_p[1]
+        dz_ = p[2] - a.anchor_p[2]
+        fwd = -dz_                                   # WebXR: -Z is forward
+        # rotate displacement into the anchor controller frame? keep world frame (user faces robot roughly)
+        # v2: David verified live that left/right AND up/down were mirrored.
+        # Flip horizontal base yaw on both arms, and flip vertical shoulder (ID 2).
+        # Elbow (ID 3) stays mapped to forward/back: David did not report reach inverted.
+        yaw_sign = 1.0 if a.side == "left" else -1.0
+        targets = {
+            1: a.anchor_servo[1] + yaw_sign * dx * TICKS_PER_M,
+            2: a.anchor_servo[2] - dy * TICKS_PER_M,          # hand up (dy>0) now raises the arm
+            3: a.anchor_servo[3] - fwd * TICKS_PER_M,         # - unfolds elbow (forward/back unchanged)
+        }
+        q_rel = q_mul(q_conj(a.anchor_q), q)
+        fwd_axis = q_rotate(a.anchor_q, (0.0, 0.0, -1.0))
+        right_axis = q_rotate(a.anchor_q, (1.0, 0.0, 0.0))
+        q_rel_world = q_mul(q_mul(a.anchor_q, q_rel), q_conj(a.anchor_q))
+        roll = twist_angle(q_rel_world, fwd_axis)
+        pitch = twist_angle(q_rel_world, right_axis)
+        targets[4] = a.anchor_servo[4] + pitch * WRIST_GAIN
+        targets[5] = a.anchor_servo[5] + roll * WRIST_GAIN
+        for sid, tgt in targets.items():
+            base = a.anchor_servo[sid]
+            tgt = max(base - MAX_DELTA, min(base + MAX_DELTA, tgt))
+            tgt = clamp_pos(tgt)
+            prev = a.cmd.get(sid, base)
+            step = max(-MAX_STEP_PER_TICK, min(MAX_STEP_PER_TICK, tgt - prev))
+            new = clamp_pos(prev + step)
+            if abs(new - prev) >= 1:
+                bus.move_to(sid, new, ARM_GOAL_SPEED)
+            a.cmd[sid] = new
+
+    def _gripper(self, a, bus, trig):
+        if trig >= TRIGGER_THRESHOLD and not a.gripper_enabled:
+            cur = bus.read_position(6)
+            if cur is None:
+                return
+            a.gripper_anchor = cur
+            bus.write_u16(6, REG_TORQUE_LIMIT, GRIP_SOFT)
+            a.gripper_soft = True
+            bus.prepare_position_servo(6, 300)
+            bus.write_u16(6, REG_TORQUE_LIMIT, GRIP_SOFT)
+            a.gripper_enabled = True
+            a.grip_cmd = cur
+        if not a.gripper_enabled:
+            return
+        t = max(0.0, min(1.0, (trig - TRIGGER_THRESHOLD) / (1.0 - TRIGGER_THRESHOLD))) if trig >= TRIGGER_THRESHOLD else 0.0
+        # close direction: opposite of "open" (+). anchor = position when trigger was first pressed.
+        tgt = clamp_pos(a.gripper_anchor - t * GRIPPER_CLOSE_TRAVEL)
+        prev = getattr(a, "grip_cmd", a.gripper_anchor)
+        step = max(-12, min(12, tgt - prev))
+        new = clamp_pos(prev + step)
+        if abs(new - prev) >= 1:
+            bus.move_to(6, new, 300)
+        a.grip_cmd = new
+        if trig < 0.05 and a.gripper_soft and abs(new - a.gripper_anchor) < 20:
+            bus.write_u16(6, REG_TORQUE_LIMIT, GRIP_FULL)
+            a.gripper_soft = False
+
+    def _drive(self, fwd, turn):
+        """fwd > 0 forward, turn > 0 = turn right (clockwise)."""
+        if not self.right.is_open:
+            return
+        v9 = -fwd * WHEEL_MAX - turn * WHEEL_MAX
+        v10 = fwd * WHEEL_MAX - turn * WHEEL_MAX
+        v9 = int(max(-WHEEL_MAX, min(WHEEL_MAX, v9)))
+        v10 = int(max(-WHEEL_MAX, min(WHEEL_MAX, v10)))
+        if v9 == 0 and v10 == 0:
+            if self.wheels_active:
+                for wid in (9, 10):
+                    self.right.write_u16(wid, REG_GOAL_SPEED, 0)
+                self.wheels_active = False
+            self.wheels = (0, 0)
+            return
+        if not self.wheels_active:
+            for wid in (9, 10):
+                self.right.write_bytes(wid, REG_MODE, bytes([1]))
+                self.right.write_bytes(wid, REG_ACCELERATION, bytes([20]))
+                self.right.set_torque(wid, True)
+            self.wheels_active = True
+        self.right.write_u16(9, REG_GOAL_SPEED, sign_magnitude(v9))
+        self.right.write_u16(10, REG_GOAL_SPEED, sign_magnitude(v10))
+        self.wheels = (v9, v10)
+
+    def _wheels(self, msg):
+        c = self._ctrl(msg, "left")
+        st = c.get("stick") if c else None
+        sx, sy = (st[0], st[1]) if st and len(st) >= 2 else (0.0, 0.0)
+        fwd = -dz(sy)      # stick up = negative axis = forward
+        turn = dz(sx)      # stick right = clockwise
+        self._drive(fwd, turn)
+
+    @staticmethod
+    def _head_yaw_pitch(q):
+        """Yaw (+ = user looks right) and pitch (+ = user looks up), radians."""
+        f = q_rotate(q, (0.0, 0.0, -1.0))
+        yaw = math.atan2(f[0], -f[2])
+        horiz = math.sqrt(f[0] * f[0] + f[2] * f[2])
+        pitch = math.atan2(f[1], horiz)
+        return yaw, pitch
+
+    def _head_pose(self, msg):
+        h = msg.get("head")
+        if not isinstance(h, dict):
+            return None
+        q = h.get("q")
+        if not isinstance(q, (list, tuple)) or len(q) < 4:
+            return None
+        try:
+            return q_norm(tuple(float(v) for v in q[:4]))
+        except (TypeError, ValueError):
+            return None
+
+    def _enable_head(self):
+        if self.head_enabled:
+            return
+        for hid in (7, 8):
+            cur = self.left.prepare_position_servo(hid, HEAD_GOAL_SPEED)
+            self.left.write_bytes(hid, REG_ACCELERATION, bytes([HEAD_ACC]))
+            if cur is not None:
+                self.head[hid] = cur
+        self.head_enabled = True
+
+    def _slew_head(self, hid, target, lo, hi):
+        target = max(lo, min(hi, target))
+        prev = self.head[hid] if self.head[hid] is not None else target
+        step = max(-HEAD_MAX_STEP, min(HEAD_MAX_STEP, target - prev))
+        new = max(lo, min(hi, prev + step))
+        if abs(new - prev) >= 1:
+            self.left.move_to(hid, new, HEAD_GOAL_SPEED)
+        self.head[hid] = new
+
+    def _head(self, msg, dt):
+        c = self._ctrl(msg, "right")
+        st = c.get("stick") if c else None
+        sx, sy = (st[0], st[1]) if st and len(st) >= 2 else (0.0, 0.0)
+        px, py = dz(sx), dz(sy)
+        hq = self._head_pose(msg)
+
+        if hq is not None and self.head_user_anchor is None:
+            self.head_user_anchor = self._head_yaw_pitch(hq)
+            if self.head[7] is None:
+                self.head[7] = self.left.read_position(7)
+            if self.head[8] is None:
+                self.head[8] = self.left.read_position(8)
+            self.head_robot_anchor = (
+                self.head[7] if self.head[7] is not None else 2048,
+                self.head[8] if self.head[8] is not None else 2048,
+            )
+            self.head_trim = [0.0, 0.0]
+
+        tracking = hq is not None and self.head_user_anchor is not None and self.head_robot_anchor is not None
+        if not tracking and px == 0.0 and py == 0.0:
+            return
+        self._enable_head()
+        if self.head[7] is None:
+            self.head[7] = 2048
+        if self.head[8] is None:
+            self.head[8] = 2048
+
+        if tracking:
+            yaw, pitch = self._head_yaw_pitch(hq)
+            dyaw = yaw - self.head_user_anchor[0]
+            while dyaw > math.pi:
+                dyaw -= 2 * math.pi
+            while dyaw < -math.pi:
+                dyaw += 2 * math.pi
+            dpitch = pitch - self.head_user_anchor[1]
+            # right stick remains a manual trim on top of head tracking
+            self.head_trim[0] += px * HEAD_RATE * dt
+            self.head_trim[1] += py * HEAD_RATE * dt
+            # pan: look left (dyaw<0) -> ID7 decreases; look right -> ID7 increases
+            # tilt: look up (dpitch>0) -> ID8 decreases; look down -> ID8 increases
+            t7 = self.head_robot_anchor[0] + dyaw * HEAD_TRACK_GAIN + self.head_trim[0]
+            t8 = self.head_robot_anchor[1] - dpitch * HEAD_TRACK_GAIN + self.head_trim[1]
+            self._slew_head(7, t7, HEAD_PAN_MIN, HEAD_PAN_MAX)
+            self._slew_head(8, t8, HEAD_TILT_MIN, HEAD_TILT_MAX)
+            return
+
+        # no head pose: right stick only, same directions as before
+        if px:
+            self._slew_head(7, self.head[7] + px * HEAD_RATE * dt, HEAD_PAN_MIN, HEAD_PAN_MAX)
+        if py:
+            self._slew_head(8, self.head[8] + py * HEAD_RATE * dt, HEAD_TILT_MIN, HEAD_TILT_MAX)
+
+    def status(self):
+        with self.lock:
+            inp = self.last_input or {}
+            def cs(side):
+                c = inp.get(side) if isinstance(inp.get(side), dict) else None
+                if not c:
+                    return None
+                return {"grip": round(float(c.get("grip", 0)), 2), "trigger": round(float(c.get("trigger", 0)), 2),
+                        "stick": [round(float(v), 2) for v in (c.get("stick") or [0, 0])[:2]],
+                        "p": [round(float(v), 3) for v in (c.get("p") or [])[:3]],
+                        "engaged": self.arms[side].engaged}
+            present = self.ports_present()
+            return {
+                "version": VERSION, "sim": SIM, "mode": self.mode, "message": self.message,
+                "connected": self.owner is not None,
+                "volts": self.volts, "ports": present, "power_hint": POWER_HINT,
+                "wheels": list(self.wheels), "head": self.head,
+                "left": cs("left"), "right": cs("right"),
+                "age": round(time.time() - self.last_packet, 2) if self.last_packet else None,
+            }
+
+
+STOP = threading.Event()
+TELEOP = None
+
+# ----------------------------------------------------------------------------- head camera stream
+# Head camera UID verified 24.12.2026 was 0x111100005a39230. After replugging on 25.12.2026 the
+# same head camera (looks into the room) enumerates as 0x11100005a39230. Prefer the old UID if
+# it is present, otherwise the currently verified head camera. Never fall back to a wrist camera.
+HEAD_CAM_UIDS = ("0x111100005a39230", "0x11100005a39230")
+CAM_STREAM_SRC = "/tmp/et_quest_cam_stream.swift"
+CAM_STREAM_BIN = "/tmp/et_quest_cam_stream"
+CAM_LATEST = "/tmp/et_quest_cam_latest.jpg"
+CAM_DEMAND = "/tmp/et_quest_cam_demand"
+CAM_STATUS = "/tmp/et_quest_cam_status"
+
+SWIFT_STREAM_SOURCE = r"""
+import AVFoundation
+import CoreImage
+import ImageIO
+import Foundation
+
+let args = CommandLine.arguments
+guard args.count >= 4 else {
+    fputs("Usage: et_quest_cam_stream <uid> <out_jpg> <demand_file>\n", stderr)
+    exit(2)
+}
+let wantedUid = args[1]
+let outPath = args[2]
+let demandPath = args[3]
+let statusPath = "/tmp/et_quest_cam_status"
+
+func writeStatus(_ s: String) {
+    try? s.write(toFile: statusPath, atomically: true, encoding: .utf8)
+}
+
+let auth = AVCaptureDevice.authorizationStatus(for: .video)
+guard auth == .authorized else {
+    writeStatus("CAMERA_AUTH_DENIED:\(auth.rawValue)")
+    fputs("CAMERA_AUTH_DENIED:\(auth.rawValue)\n", stderr)
+    exit(3)
+}
+
+let discovery = AVCaptureDevice.DiscoverySession(
+    deviceTypes: [.external, .builtInWideAngleCamera],
+    mediaType: .video,
+    position: .unspecified
+)
+guard let dev = discovery.devices.first(where: { $0.uniqueID == wantedUid }) else {
+    writeStatus("CAMERA_NOT_FOUND:\(wantedUid)")
+    fputs("CAMERA_NOT_FOUND\n", stderr)
+    exit(4)
+}
+
+func demandFresh() -> Bool {
+    guard let attrs = try? FileManager.default.attributesOfItem(atPath: demandPath),
+          let m = attrs[.modificationDate] as? Date else { return false }
+    return Date().timeIntervalSince(m) < 4.0
+}
+
+final class Streamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+    let outPath: String
+    let ctx = CIContext(options: [.useSoftwareRenderer: false])
+    var lastSave = Date.distantPast
+    var saved = 0
+    init(_ outPath: String) { self.outPath = outPath }
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        let now = Date()
+        if now.timeIntervalSince(lastSave) < 0.13 { return }
+        guard let imgBuf = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let ci = CIImage(cvPixelBuffer: imgBuf)
+        let scale = min(1.0, 640.0 / max(ci.extent.width, 1.0))
+        let scaled = scale < 1.0 ? ci.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : ci
+        guard let cg = ctx.createCGImage(scaled, from: scaled.extent) else { return }
+        let tmp = outPath + ".tmp"
+        let url = URL(fileURLWithPath: tmp) as CFURL
+        guard let dest = CGImageDestinationCreateWithURL(url, "public.jpeg" as CFString, 1, nil) else { return }
+        let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.62]
+        CGImageDestinationAddImage(dest, cg, opts as CFDictionary)
+        if CGImageDestinationFinalize(dest) {
+            _ = try? FileManager.default.replaceItemAt(URL(fileURLWithPath: outPath), withItemAt: URL(fileURLWithPath: tmp))
+            if !FileManager.default.fileExists(atPath: outPath) {
+                try? FileManager.default.moveItem(atPath: tmp, toPath: outPath)
+            }
+            lastSave = now
+            saved += 1
+            if saved == 1 || saved % 40 == 0 {
+                writeStatus("OK:\(wantedUid):\(saved)")
+            }
+        }
+    }
+}
+
+let session = AVCaptureSession()
+if session.canSetSessionPreset(.vga640x480) {
+    session.sessionPreset = .vga640x480
+} else if session.canSetSessionPreset(.medium) {
+    session.sessionPreset = .medium
+}
+let streamer = Streamer(outPath)
+do {
+    let input = try AVCaptureDeviceInput(device: dev)
+    if session.canAddInput(input) { session.addInput(input) }
+    let output = AVCaptureVideoDataOutput()
+    output.alwaysDiscardsLateVideoFrames = true
+    output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+    let q = DispatchQueue(label: "et.quest.cam")
+    output.setSampleBufferDelegate(streamer, queue: q)
+    if session.canAddOutput(output) { session.addOutput(output) }
+} catch {
+    writeStatus("CAMERA_ERROR:\(error)")
+    fputs("CAMERA_ERROR:\(error)\n", stderr)
+    exit(6)
+}
+
+var running = false
+writeStatus("IDLE:\(wantedUid)")
+while true {
+    if demandFresh() {
+        if !running {
+            session.startRunning()
+            running = true
+            writeStatus("STREAMING:\(wantedUid)")
+        }
+        Thread.sleep(forTimeInterval: 0.15)
+    } else {
+        if running {
+            session.stopRunning()
+            running = false
+            writeStatus("IDLE:\(wantedUid)")
+        }
+        Thread.sleep(forTimeInterval: 0.35)
+    }
+}
+"""
+
+WS_CLIENTS = 0
+WS_CLIENTS_LOCK = threading.Lock()
+CAM_PROC = None
+CAM_UID_ACTIVE = None
+LAST_CAM_REQUEST = 0.0
+
+
+def _touch(path):
+    try:
+        with open(path, "a"):
+            os.utime(path, None)
+    except OSError:
+        pass
+
+
+def camera_wanted():
+    with WS_CLIENTS_LOCK:
+        n = WS_CLIENTS
+    return n > 0 or (time.time() - LAST_CAM_REQUEST) < 4.0
+
+
+def list_camera_uids():
+    # Discovery only; does not open a capture session.
+    helper = "/tmp/et_quest_camlist.swift"
+    try:
+        r = subprocess.run(["/usr/bin/swift", helper], capture_output=True, text=True, timeout=40)
+        return r.stdout
+    except Exception:
+        return ""
+
+
+def choose_head_uid():
+    listing = ""
+    try:
+        listing = open("/tmp/et_quest_cam_uids.txt").read()
+    except OSError:
+        listing = ""
+    for uid in HEAD_CAM_UIDS:
+        if uid in listing:
+            return uid
+    return HEAD_CAM_UIDS[0]
+
+
+def ensure_cam_binary():
+    try:
+        if os.path.isfile(CAM_STREAM_BIN) and os.access(CAM_STREAM_BIN, os.X_OK):
+            try:
+                if open(CAM_STREAM_SRC).read() == SWIFT_STREAM_SOURCE:
+                    return True
+            except OSError:
+                pass
+        with open(CAM_STREAM_SRC, "w") as f:
+            f.write(SWIFT_STREAM_SOURCE)
+        r = subprocess.run(["/usr/bin/swiftc", "-O", CAM_STREAM_SRC, "-o", CAM_STREAM_BIN],
+                           capture_output=True, text=True, timeout=90)
+        if r.returncode == 0 and os.path.isfile(CAM_STREAM_BIN):
+            log("Kamera-Streamer kompiliert: %s" % CAM_STREAM_BIN)
+            return True
+        log("swiftc Kamera-Streamer fehlgeschlagen: %s" % (r.stderr or r.stdout)[-300:])
+    except Exception as e:
+        log("Kamera-Streamer nicht verfuegbar: %r" % e)
+    return False
+
+
+def refresh_camera_list():
+    src = "/tmp/et_quest_camlist.swift"
+    code = (
+        "import AVFoundation\n"
+        "let d = AVCaptureDevice.DiscoverySession(deviceTypes: [.external, .builtInWideAngleCamera], mediaType: .video, position: .unspecified)\n"
+        "for dev in d.devices { print(dev.uniqueID) }\n"
+    )
+    try:
+        with open(src, "w") as f:
+            f.write(code)
+        r = subprocess.run(["/usr/bin/swift", src], capture_output=True, text=True, timeout=40)
+        with open("/tmp/et_quest_cam_uids.txt", "w") as f:
+            f.write(r.stdout or "")
+    except Exception as e:
+        log("Kameraliste nicht lesbar: %r" % e)
+
+
+def camera_loop():
+    global CAM_PROC, CAM_UID_ACTIVE
+    if SIM:
+        return
+    refresh_camera_list()
+    uid = choose_head_uid()
+    CAM_UID_ACTIVE = uid
+    log("Kopfkamera fuer Quest-HUD: %s" % uid)
+    if not ensure_cam_binary():
+        return
+    while not STOP.is_set():
+        try:
+            if camera_wanted():
+                _touch(CAM_DEMAND)
+            if CAM_PROC is None or CAM_PROC.poll() is not None:
+                if CAM_PROC is not None:
+                    log("Kamera-Streamer beendet (exit %s), Neustart" % CAM_PROC.returncode)
+                CAM_PROC = subprocess.Popen(
+                    [CAM_STREAM_BIN, uid, CAM_LATEST, CAM_DEMAND],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+        except Exception as e:
+            log("camera loop: %r" % e)
+        STOP.wait(1.0)
+    if CAM_PROC is not None and CAM_PROC.poll() is None:
+        try:
+            CAM_PROC.terminate()
+        except Exception:
+            pass
+
+
+def read_latest_jpeg():
+    try:
+        st = os.stat(CAM_LATEST)
+        if time.time() - st.st_mtime > 3.0:
+            return None
+        with open(CAM_LATEST, "rb") as f:
+            data = f.read()
+        if len(data) > 100 and data[:2] == b"\xff\xd8":
+            return data
+    except OSError:
+        return None
+    return None
+
+
+
+def voltage_loop():
+    while not STOP.is_set():
+        try:
+            TELEOP.probe_voltage()
+        except Exception as e:
+            log("voltage probe error: %r" % e)
+        STOP.wait(3.0)
+
+
+# ----------------------------------------------------------------------------- certificate
+def lan_ip():
+    for iface in ("en0", "en1"):
+        try:
+            out = subprocess.run(["ipconfig", "getifaddr", iface], capture_output=True, text=True, timeout=3)
+            ip = out.stdout.strip()
+            if ip:
+                return ip
+        except Exception:
+            pass
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("192.168.2.1", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return "127.0.0.1"
+
+
+def ensure_cert(ip):
+    marker = CERT_PATH + ".ip"
+    try:
+        if os.path.exists(CERT_PATH) and os.path.exists(KEY_PATH) and open(marker).read().strip() == ip:
+            chk = subprocess.run(["/usr/bin/openssl", "x509", "-in", CERT_PATH, "-noout", "-checkend", "86400"],
+                                 capture_output=True)
+            if chk.returncode == 0:
+                return
+    except Exception:
+        pass
+    cmd = ["/usr/bin/openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "825",
+           "-keyout", KEY_PATH, "-out", CERT_PATH, "-subj", "/CN=et-quest-%s" % ip,
+           "-addext", "subjectAltName=IP:%s,DNS:localhost,IP:127.0.0.1" % ip]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        # older LibreSSL without -addext: use a config file
+        cfg = "/tmp/et_quest_openssl.cnf"
+        with open(cfg, "w") as f:
+            f.write("[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=et-quest-%s\n"
+                    "[ext]\nsubjectAltName=IP:%s,DNS:localhost,IP:127.0.0.1\n" % (ip, ip))
+        r = subprocess.run(["/usr/bin/openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "825",
+                            "-keyout", KEY_PATH, "-out", CERT_PATH, "-config", cfg], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise SystemExit("openssl failed: " + r.stderr)
+    os.chmod(KEY_PATH, 0o600)
+    with open(marker, "w") as f:
+        f.write(ip)
+    log("Zertifikat erstellt fuer IP %s" % ip)
+
+
+# ----------------------------------------------------------------------------- websocket
+def recv_exact(sock, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("closed")
+        buf += chunk
+    return buf
+
+
+def ws_send(sock, payload, opcode=0x1):
+    if isinstance(payload, str):
+        payload = payload.encode("utf-8")
+    n = len(payload)
+    hdr = bytes([0x80 | opcode])
+    if n < 126:
+        hdr += bytes([n])
+    elif n < 65536:
+        hdr += bytes([126]) + struct.pack(">H", n)
+    else:
+        hdr += bytes([127]) + struct.pack(">Q", n)
+    sock.sendall(hdr + payload)
+
+
+def ws_recv(sock):
+    """Return (opcode, payload). Handles fragmentation."""
+    data = b""
+    first_op = None
+    while True:
+        b1, b2 = recv_exact(sock, 2)
+        fin = b1 & 0x80
+        op = b1 & 0x0F
+        masked = b2 & 0x80
+        ln = b2 & 0x7F
+        if ln == 126:
+            ln = struct.unpack(">H", recv_exact(sock, 2))[0]
+        elif ln == 127:
+            ln = struct.unpack(">Q", recv_exact(sock, 8))[0]
+        if ln > 1_000_000:
+            raise ConnectionError("frame too big")
+        mask = recv_exact(sock, 4) if masked else None
+        payload = recv_exact(sock, ln) if ln else b""
+        if mask:
+            payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        if op >= 0x8:
+            return op, payload
+        if op != 0:
+            first_op = op
+        data += payload
+        if fin:
+            return first_op, data
+
+
+def handle_ws(sock, conn_id):
+    global WS_CLIENTS
+    with WS_CLIENTS_LOCK:
+        WS_CLIENTS += 1
+    sock.settimeout(5.0)
+    TELEOP_LOCAL = TELEOP
+    last_status = 0.0
+    send_lock = threading.Lock()
+    try:
+        ws_send(sock, json.dumps({"type": "hello", "status": TELEOP_LOCAL.status()}))
+        while not STOP.is_set():
+            try:
+                op, payload = ws_recv(sock)
+            except socket.timeout:
+                # no data: control loop watchdog handles safety; keep sending status
+                op, payload = None, b""
+            except (ssl.SSLWantReadError,):
+                continue
+            if op == 0x8:
+                break
+            if op == 0x9:
+                with send_lock:
+                    ws_send(sock, payload, 0xA)
+            elif op == 0x1:
+                try:
+                    msg = json.loads(payload.decode("utf-8"))
+                except Exception:
+                    msg = None
+                if isinstance(msg, dict):
+                    TELEOP_LOCAL.handle_input(conn_id, msg)
+            now = time.time()
+            if now - last_status > 0.2:
+                last_status = now
+                with send_lock:
+                    ws_send(sock, json.dumps({"type": "status", "status": TELEOP_LOCAL.status()}))
+    except (ConnectionError, OSError, ssl.SSLError):
+        pass
+    finally:
+        with WS_CLIENTS_LOCK:
+            WS_CLIENTS = max(0, WS_CLIENTS - 1)
+        TELEOP_LOCAL.disconnect(conn_id)
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+# ----------------------------------------------------------------------------- HTTP
+def http_response(sock, code, ctype, body):
+    if isinstance(body, str):
+        body = body.encode("utf-8")
+    reason = {200: "OK", 404: "Not Found", 405: "Method Not Allowed"}.get(code, "OK")
+    hdr = ("HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nCache-Control: no-store\r\n"
+           "Connection: close\r\n\r\n" % (code, reason, ctype, len(body)))
+    sock.sendall(hdr.encode("ascii") + body)
+
+
+def read_http_head(sock):
+    buf = b""
+    sock.settimeout(10.0)
+    while b"\r\n\r\n" not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            return None
+        buf += chunk
+        if len(buf) > 65536:
+            return None
+    return buf
+
+
+def handle_client(raw, addr, ctx):
+    sock = None
+    try:
+        raw.settimeout(10.0)
+        sock = ctx.wrap_socket(raw, server_side=True)
+        head = read_http_head(sock)
+        if not head:
+            sock.close()
+            return
+        lines = head.split(b"\r\n")
+        try:
+            method, target, _ = lines[0].decode("latin-1").split(" ", 2)
+        except ValueError:
+            sock.close()
+            return
+        headers = {}
+        for ln in lines[1:]:
+            if b":" in ln:
+                k, v = ln.split(b":", 1)
+                headers[k.strip().lower().decode("latin-1")] = v.strip().decode("latin-1")
+        path = urlsplit(target).path
+        if (headers.get("upgrade", "").lower() == "websocket" and "sec-websocket-key" in headers):
+            if path != "/ws":
+                http_response(sock, 404, "text/plain", "not found")
+                sock.close()
+                return
+            key = headers["sec-websocket-key"]
+            accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode("ascii")).digest()).decode("ascii")
+            sock.sendall(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                          "Sec-WebSocket-Accept: %s\r\n\r\n" % accept).encode("ascii"))
+            log("Quest/WebSocket verbunden: %s" % (addr,))
+            handle_ws(sock, sock)
+            log("WebSocket getrennt: %s" % (addr,))
+            return
+        if method != "GET":
+            http_response(sock, 405, "text/plain", "method not allowed")
+        elif path in ("/", "/index.html"):
+            http_response(sock, 200, "text/html; charset=utf-8", PAGE)
+        elif path == "/status":
+            http_response(sock, 200, "application/json", json.dumps(TELEOP.status()))
+        elif path == "/cam.jpg":
+            global LAST_CAM_REQUEST
+            LAST_CAM_REQUEST = time.time()
+            _touch(CAM_DEMAND)
+            data = read_latest_jpeg()
+            if data is None:
+                # give the streamer a moment on the first request
+                deadline = time.time() + 1.6
+                while data is None and time.time() < deadline:
+                    time.sleep(0.15)
+                    data = read_latest_jpeg()
+            if data is None:
+                http_response(sock, 503, "text/plain", "camera unavailable")
+            else:
+                http_response(sock, 200, "image/jpeg", data)
+        else:
+            http_response(sock, 404, "text/plain", "not found")
+        sock.close()
+    except (ssl.SSLError, OSError, socket.timeout):
+        try:
+            (sock or raw).close()
+        except OSError:
+            pass
+    except Exception as e:
+        log("client error %s: %r" % (addr, e))
+        try:
+            (sock or raw).close()
+        except OSError:
+            pass
+
+
+PAGE = r"""<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>E.T. — Meta Quest 3S Steuerung</title>
+<style>
+  body { margin:0; font-family:-apple-system,Helvetica,Arial,sans-serif; background:#0f1420; color:#eef; }
+  #hud { padding:18px; max-width:1100px; margin:auto; }
+  h1 { font-size:34px; margin:6px 0 12px; }
+  .row { display:flex; flex-wrap:wrap; gap:12px; margin:10px 0; }
+  .card { background:#1b2336; border-radius:14px; padding:14px 18px; flex:1 1 280px; font-size:20px; }
+  .big { font-size:26px; font-weight:700; }
+  button { font-size:26px; padding:18px 26px; border-radius:16px; border:0; margin:6px; color:#fff; font-weight:700; }
+  #btnVR { background:#2d7ff9; font-size:32px; padding:24px 36px; }
+  #btnLive { background:#1f9d55; }
+  #btnTest { background:#555f77; }
+  #btnStop { background:#d7263d; font-size:32px; padding:24px 36px; }
+  .test { color:#ffd166; } .live { color:#5dff9b; } .bad { color:#ff6b6b; } .ok { color:#5dff9b; }
+  pre { font-size:18px; white-space:pre-wrap; margin:4px 0; }
+  #note { font-size:20px; color:#bcd; }
+  canvas#xr { display:none; }
+  #camPreview { width:100%; max-width:640px; border-radius:12px; background:#000; min-height:180px; display:block; }
+  #camState { font-size:18px; color:#bcd; margin-top:6px; }
+</style>
+</head>
+<body>
+<div id="hud">
+  <h1>E.T. — Meta Quest 3S Steuerung</h1>
+  <div class="row">
+    <div class="card">Verbindung: <span id="conn" class="big bad">nicht verbunden</span></div>
+    <div class="card">Modus: <span id="mode" class="big test">TESTMODUS</span></div>
+    <div class="card">E.T. Spannung: <span id="volt" class="big">…</span></div>
+  </div>
+  <div id="note">…</div>
+  <div class="row">
+    <button id="btnVR">VR / Passthrough starten</button>
+    <button id="btnLive">LIVE-STEUERUNG aktivieren</button>
+    <button id="btnTest">Zurück in TESTMODUS</button>
+    <button id="btnStop">NOT-AUS / STOP</button>
+  </div>
+  <div class="row">
+    <div class="card"><b>Linker Controller</b><pre id="cl">–</pre></div>
+    <div class="card"><b>Rechter Controller</b><pre id="cr">–</pre></div>
+    <div class="card"><b>E.T. Kopfkamera</b><img id="camPreview" alt="Kopfkamera"><div id="camState">Kamera wird geladen …</div><div id="gripPct" class="big">Greifer L: – | R: –</div></div>
+  </div>
+  <div class="card" id="help">
+    <b>Bedienung:</b> Start immer im <b>TESTMODUS</b> (nichts bewegt sich). LIVE per Button oder <b>A/X 1 s halten</b>.
+    <b>GRIP halten</b> = Arm folgt der Hand (loslassen = Arm hält). <b>Trigger = Greifer</b> (Zeigefinger: drücken = zu, loslassen = auf).
+    <b>Linker Stick</b> = fahren/drehen. <b>Kopf</b> folgt deiner Kopfbewegung; <b>rechter Stick</b> = Kopf-Feinjustierung. <b>B / Y</b> = NOT-AUS.
+    <div id="fallback"></div>
+  </div>
+</div>
+<canvas id="xr"></canvas>
+<script>
+(function(){
+  var ws = null, wsOk = false, status = null;
+  var pendingCmd = null, sessionEnd = false;
+  var session = null, refSpace = null, gl = null;
+  var hudCanvas = document.createElement('canvas'); hudCanvas.width = 1024; hudCanvas.height = 512;
+  var hctx = hudCanvas.getContext('2d');
+  var hudTex = null, prog = null, quad = null, texLoc = null;
+  var local = {left:null, right:null};
+  var holdStart = {live:0}, prevBtn = {};
+  var xrMode = '';
+  var headQ = null;
+  var camImg = null, camOk = false, vrStarting = false;
+
+  function $(id){ return document.getElementById(id); }
+  function connect(){
+    ws = new WebSocket('wss://' + location.host + '/ws');
+    ws.onopen = function(){ wsOk = true; };
+    ws.onclose = function(){ wsOk = false; setTimeout(connect, 1000); };
+    ws.onerror = function(){ try{ ws.close(); }catch(e){} };
+    ws.onmessage = function(ev){
+      try { var m = JSON.parse(ev.data); if (m.status) { status = m.status; render(); } } catch(e){}
+    };
+  }
+  connect();
+
+  function fmtCtrl(c, s){
+    if (!c) return 'nicht erkannt';
+    var p = c.p ? c.p.map(function(v){return v.toFixed(2);}).join(', ') : '–';
+    return 'Position: ' + p + '\nGrip: ' + c.grip.toFixed(2) + '   Trigger: ' + c.trigger.toFixed(2) +
+           '\nStick: ' + c.stick[0].toFixed(2) + ' / ' + c.stick[1].toFixed(2) +
+           (s && s.engaged ? '\nARM FOLGT' : '');
+  }
+  function render(){
+    $('conn').textContent = wsOk ? 'WSS Verbunden' : 'nicht verbunden';
+    $('conn').className = 'big ' + (wsOk ? 'ok' : 'bad');
+    if (!status) return;
+    var live = status.mode === 'live';
+    $('mode').textContent = live ? 'LIVE-STEUERUNG' : 'TESTMODUS';
+    $('mode').className = 'big ' + (live ? 'live' : 'test');
+    var v = status.volts || {}, p = status.ports || {};
+    function vs(side){
+      if (!p[side]) return 'USB fehlt';
+      return (v[side] === null || v[side] === undefined) ? 'keine Antwort' : v[side].toFixed(1) + 'V';
+    }
+    var okp = p.left && p.right && v.left >= 9 && v.right >= 9;
+    $('volt').textContent = 'Links: ' + vs('left') + ' | Rechts: ' + vs('right');
+    $('volt').className = 'big ' + (okp ? 'ok' : 'bad');
+    var msg = status.message || '';
+    if (!okp) msg += ' — ' + (status.power_hint || '');
+    $('note').textContent = msg + (status.sim ? ' [SIMULATION]' : '');
+    var L = local.left, R = local.right;
+    $('cl').textContent = L ? fmtCtrl(L, status.left) : fmtCtrl(status.left, status.left);
+    $('cr').textContent = R ? fmtCtrl(R, status.right) : fmtCtrl(status.right, status.right);
+    var gL = L || status.left, gR = R || status.right;
+    if ($('gripPct')) $('gripPct').textContent = 'Trigger = Greifer   Greifer L: ' + gripPct(gL) + ' | R: ' + gripPct(gR);
+  }
+  setInterval(render, 250);
+
+  function sendCmd(c){ pendingCmd = c; }
+  $('btnLive').onclick = function(){ sendCmd('live'); };
+  $('btnTest').onclick = function(){ sendCmd('test'); };
+  $('btnStop').onclick = function(){ sendCmd('estop'); };
+
+  function stickOf(gp){
+    if (!gp || !gp.axes) return [0,0];
+    var a = gp.axes;
+    if (a.length >= 4) {
+      if (Math.abs(a[2]||0) < 0.001 && Math.abs(a[3]||0) < 0.001 && (Math.abs(a[0]||0) > 0.001 || Math.abs(a[1]||0) > 0.001)) return [a[0]||0, a[1]||0];
+      return [a[2]||0, a[3]||0];
+    }
+    return [a[0]||0, a[1]||0];
+  }
+  function btn(gp, i){ return gp && gp.buttons && gp.buttons[i] ? gp.buttons[i] : null; }
+  function val(b){ return b ? (b.value !== undefined ? b.value : (b.pressed ? 1 : 0)) : 0; }
+  function pressed(b){ return !!(b && (b.pressed || b.value > 0.5)); }
+
+  function readSources(frame){
+    var out = {left:null, right:null};
+    if (!session) return out;
+    var srcs = session.inputSources;
+    for (var i = 0; i < srcs.length; i++){
+      var s = srcs[i];
+      if (s.handedness !== 'left' && s.handedness !== 'right') continue;
+      var gp = s.gamepad;
+      var space = s.gripSpace || s.targetRaySpace;
+      var pose = (frame && space && refSpace) ? frame.getPose(space, refSpace) : null;
+      var c = {
+        grip: val(btn(gp,1)), grip_btn: pressed(btn(gp,1)), trigger: val(btn(gp,0)),
+        stick: stickOf(gp),
+        a: pressed(btn(gp,4)), b: pressed(btn(gp,5)),
+        p: pose ? [pose.transform.position.x, pose.transform.position.y, pose.transform.position.z] : null,
+        q: pose ? [pose.transform.orientation.x, pose.transform.orientation.y, pose.transform.orientation.z, pose.transform.orientation.w] : null
+      };
+      out[s.handedness] = c;
+    }
+    return out;
+  }
+
+  function checkButtons(inp){
+    var L = inp.left, R = inp.right;
+    var bStop = (L && L.b) || (R && R.b);
+    if (bStop && !prevBtn.stop) sendCmd('estop');
+    prevBtn.stop = bStop;
+    var bLive = (L && L.a) || (R && R.a);
+    if (bLive) {
+      if (!holdStart.live) holdStart.live = performance.now();
+      else if (performance.now() - holdStart.live > 1000 && !prevBtn.liveSent) { sendCmd('live'); prevBtn.liveSent = true; }
+    } else { holdStart.live = 0; prevBtn.liveSent = false; }
+  }
+
+  function gripPct(c){
+    if (!c) return '–';
+    return Math.round(Math.max(0, Math.min(1, c.trigger || 0)) * 100) + '%';
+  }
+  function pollCam(){
+    var im = new Image();
+    im.onload = function(){
+      camImg = im; camOk = true;
+      var prev = $('camPreview');
+      if (prev) prev.src = im.src;
+      if ($('camState')) $('camState').textContent = 'Kopfkamera live';
+      setTimeout(pollCam, 120);
+    };
+    im.onerror = function(){
+      camOk = false;
+      if ($('camState')) $('camState').textContent = 'Kopfkamera gerade nicht verfügbar (Steuerung läuft trotzdem)';
+      setTimeout(pollCam, 1000);
+    };
+    im.src = '/cam.jpg?t=' + Date.now();
+  }
+  pollCam();
+
+  function sendState(){
+    if (!ws || ws.readyState !== 1) return;
+    var m = {type:'state', left: local.left, right: local.right, xr: !!session};
+    if (headQ) m.head = {q: headQ};
+    if (pendingCmd) { m.cmd = pendingCmd; pendingCmd = null; }
+    if (sessionEnd) { m.session_end = true; sessionEnd = false; }
+    ws.send(JSON.stringify(m));
+  }
+  // Heartbeat also outside XR (page buttons, watchdog keep-alive)
+  setInterval(function(){ if (!session) { local.left = null; local.right = null; sendState(); } }, 100);
+
+  function drawHud(){
+    hctx.clearRect(0,0,1024,512);
+    hctx.fillStyle = 'rgba(10, 14, 24, 0.82)'; hctx.fillRect(0,0,1024,512);
+    hctx.fillStyle = '#fff'; hctx.font = 'bold 46px sans-serif';
+    hctx.fillText('E.T. — Meta Quest 3S', 24, 52);
+    var live = status && status.mode === 'live';
+    hctx.fillStyle = live ? '#5dff9b' : '#ffd166'; hctx.font = 'bold 48px sans-serif';
+    hctx.fillText(live ? 'LIVE-STEUERUNG' : 'TESTMODUS', 24, 112);
+    hctx.fillStyle = '#fff'; hctx.font = '32px sans-serif';
+    hctx.fillText(wsOk ? 'WSS Verbunden' : 'WSS getrennt', 24, 156);
+    var v = status ? status.volts || {} : {}, p = status ? status.ports || {} : {};
+    function vs(s){ if (!p[s]) return 'USB fehlt'; return (v[s]==null) ? 'keine Antwort' : v[s].toFixed(1)+'V'; }
+    hctx.fillText('Spannung L: ' + vs('left') + ' | R: ' + vs('right'), 24, 198);
+    hctx.font = 'bold 36px sans-serif'; hctx.fillStyle = '#ffe08a';
+    hctx.fillText('Trigger = Greifer', 24, 250);
+    hctx.fillStyle = '#fff'; hctx.font = 'bold 34px sans-serif';
+    hctx.fillText('Greifer L: ' + gripPct(local.left) + ' | R: ' + gripPct(local.right), 24, 296);
+    hctx.font = '28px sans-serif';
+    function line(c, name){ if (!c) return name + ': nicht erkannt';
+      return name + ': Grip ' + c.grip.toFixed(2) + (status && status[name === 'Links' ? 'left' : 'right'] && status[name === 'Links' ? 'left' : 'right'].engaged ? '  ARM FOLGT' : ''); }
+    hctx.fillText(line(local.left, 'Links'), 24, 340);
+    hctx.fillText(line(local.right, 'Rechts'), 24, 376);
+    hctx.font = '24px sans-serif'; hctx.fillStyle = '#bcd';
+    var msg = status ? (status.message || '') : '';
+    hctx.fillText(msg.substring(0, 42), 24, 420);
+    hctx.fillText('GRIP=Arm | Trigger=Greifer | Kopf folgt Kopf | B/Y=NOT-AUS', 24, 458);
+    hctx.fillText('A/X 1s halten = LIVE', 24, 492);
+
+    var cx = 560, cy = 70, cw = 440, ch = 330;
+    hctx.fillStyle = '#05070c'; hctx.fillRect(cx, cy, cw, ch);
+    if (camOk && camImg && camImg.width) {
+      try { hctx.drawImage(camImg, cx, cy, cw, ch); } catch(e) {}
+      hctx.fillStyle = 'rgba(0,0,0,0.45)'; hctx.fillRect(cx, cy, cw, 36);
+      hctx.fillStyle = '#fff'; hctx.font = 'bold 26px sans-serif';
+      hctx.fillText('E.T. Kopfkamera', cx + 12, cy + 27);
+    } else {
+      hctx.fillStyle = '#9ab'; hctx.font = '28px sans-serif';
+      hctx.fillText('Kopfkamera nicht verfügbar', cx + 28, cy + 170);
+    }
+  }
+
+  function initGL(canvas){
+    gl = canvas.getContext('webgl', {alpha:true, antialias:true, premultipliedAlpha:false});
+    if (!gl) return;
+    var vs = 'attribute vec2 p; varying vec2 uv; void main(){ uv = vec2(p.x*0.5+0.5, 0.5-p.y*0.5); gl_Position = vec4(p*0.6, 0.0, 1.0); }';
+    // place HUD in upper part
+    vs = 'attribute vec2 p; varying vec2 uv; void main(){ uv = vec2(p.x*0.5+0.5, 0.5-p.y*0.5); gl_Position = vec4(p.x*0.66, p.y*0.36 - 0.14, 0.0, 1.0); }';
+    var fs = 'precision mediump float; varying vec2 uv; uniform sampler2D t; void main(){ gl_FragColor = texture2D(t, uv); }';
+    function sh(type, src){ var s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; }
+    prog = gl.createProgram(); gl.attachShader(prog, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, fs)); gl.linkProgram(prog);
+    quad = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, -1,1, 1,-1, 1,1]), gl.STATIC_DRAW);
+    hudTex = gl.createTexture();
+    gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  }
+  function drawHudGL(){
+    if (!gl || !prog) return;
+    drawHud();
+    gl.bindTexture(gl.TEXTURE_2D, hudTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, hudCanvas);
+    gl.useProgram(prog);
+    gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+    var loc = gl.getAttribLocation(prog, 'p');
+    gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+  }
+
+  function onFrame(t, frame){
+    if (!session) return;
+    session.requestAnimationFrame(onFrame);
+    var inp = readSources(frame);
+    local.left = inp.left; local.right = inp.right;
+    var vpPose = frame.getViewerPose(refSpace);
+    if (vpPose && vpPose.transform && vpPose.transform.orientation) {
+      var o = vpPose.transform.orientation;
+      headQ = [o.x, o.y, o.z, o.w];
+    }
+    checkButtons(inp);
+    sendState();
+    var layer = session.renderState.baseLayer;
+    if (gl && layer) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+      gl.clearColor(0,0,0,0);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      var pose = vpPose;
+      if (pose) {
+        for (var i = 0; i < pose.views.length; i++){
+          var vp = layer.getViewport(pose.views[i]);
+          gl.viewport(vp.x, vp.y, vp.width, vp.height);
+          drawHudGL();
+        }
+      }
+    }
+  }
+
+  $('btnVR').onclick = async function(){
+    if (session || vrStarting) {
+      $('fallback').textContent = 'VR läuft bereits.';
+      return;
+    }
+    if (!navigator.xr) { $('fallback').textContent = 'WebXR nicht verfügbar – bitte im Meta Quest Browser öffnen. (2D-Testansicht aktiv)'; return; }
+    vrStarting = true;
+    $('btnVR').disabled = true;
+    var opts = { optionalFeatures: ['local-floor','bounded-floor'] };
+    try {
+      try { session = await navigator.xr.requestSession('immersive-ar', opts); xrMode = 'immersive-ar (Passthrough)'; }
+      catch (e1) {
+        if (session) throw e1;
+        session = await navigator.xr.requestSession('immersive-vr', opts); xrMode = 'immersive-vr';
+      }
+    } catch (e) {
+      var msg = (e && e.message) ? e.message : String(e);
+      if (/already an active/i.test(msg)) msg = 'VR läuft bereits. Bitte die Seite neu laden, falls das Bild hängt.';
+      $('fallback').textContent = 'VR konnte nicht gestartet werden: ' + msg;
+      session = null; vrStarting = false; $('btnVR').disabled = false; return;
+    }
+    vrStarting = false;
+    var canvas = $('xr');
+    initGL(canvas);
+    try { await gl.makeXRCompatible(); } catch(e){}
+    session.updateRenderState({ baseLayer: new XRWebGLLayer(session, gl, {alpha:true}) });
+    try { refSpace = await session.requestReferenceSpace('local-floor'); }
+    catch(e){ refSpace = await session.requestReferenceSpace('local'); }
+    session.addEventListener('end', function(){ session = null; headQ = null; vrStarting = false; $('btnVR').disabled = false; sessionEnd = true; sendCmd('estop'); local.left = null; local.right = null; sendState(); });
+    session.requestAnimationFrame(onFrame);
+    $('fallback').textContent = 'VR aktiv: ' + xrMode;
+  };
+
+  if (!navigator.xr) {
+    $('fallback').textContent = 'Hinweis: Kein WebXR in diesem Browser – 2D-Testansicht. Auf der Quest im Meta Quest Browser öffnen.';
+  } else {
+    navigator.xr.isSessionSupported('immersive-ar').then(function(ok){
+      if (!ok) $('fallback').textContent = 'Hinweis: immersive-ar nicht unterstützt, es wird VR genutzt.';
+    }).catch(function(){});
+  }
+})();
+</script>
+</body>
+</html>
+"""
+
+
+def main():
+    global SIM, TELEOP
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=8443)
+    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--sim", action="store_true")
+    args = ap.parse_args()
+    SIM = args.sim
+    TELEOP = Teleop()
+
+    ip = lan_ip()
+    ensure_cert(ip)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(CERT_PATH, KEY_PATH)
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((args.host, args.port))
+    srv.listen(32)
+    srv.settimeout(1.0)
+
+    def on_sig(signum, frame):
+        STOP.set()
+    signal.signal(signal.SIGINT, on_sig)
+    signal.signal(signal.SIGTERM, on_sig)
+
+    threading.Thread(target=TELEOP.control_loop, daemon=True).start()
+    threading.Thread(target=voltage_loop, daemon=True).start()
+    threading.Thread(target=camera_loop, daemon=True).start()
+    log("%s laeuft%s" % (VERSION, " (SIMULATION)" if SIM else ""))
+    log("Quest Browser: https://%s:%d   (WSS auf gleichem Port: wss://%s:%d/ws)" % (ip, args.port, ip, args.port))
+    log("Start im TESTMODUS - keine Servo-Bewegung.")
+    try:
+        while not STOP.is_set():
+            try:
+                raw, addr = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError as e:
+                if e.errno == errno.EINTR:
+                    continue
+                raise
+            threading.Thread(target=handle_client, args=(raw, addr, ctx), daemon=True).start()
+    finally:
+        STOP.set()
+        try:
+            with TELEOP.lock:
+                if TELEOP.live_hw:
+                    TELEOP.safe_stop_hw()
+        finally:
+            srv.close()
+        log("Server beendet.")
+
+
+if __name__ == "__main__":
+    main()

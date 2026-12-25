@@ -1,0 +1,1591 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content" />
+  <meta name="theme-color" content="#000000" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>E.T. Gesicht</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <style>
+    :root {
+      --bg: #000000;
+      --cyan: #32e8ff;
+      --cyan-dim: rgba(50, 232, 255, 0.25);
+      --pink: #ff5c9e;
+      --surface: rgba(14, 18, 24, 0.92);
+      --border: rgba(50, 232, 255, 0.22);
+      --text: #eafaff;
+      --muted: #82a4b0;
+    }
+
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+      user-select: none;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: #000000;
+      color: var(--text);
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      overflow: hidden;
+      touch-action: manipulation;
+    }
+
+    #face {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+      background: #000000;
+    }
+
+    /* Top-right dim gear button */
+    #gear-btn {
+      position: fixed;
+      top: max(14px, env(safe-area-inset-top));
+      right: max(14px, env(safe-area-inset-right));
+      z-index: 30;
+      width: 44px;
+      height: 44px;
+      border-radius: 50%;
+      border: 1px solid rgba(50, 232, 255, 0.14);
+      background: rgba(10, 14, 20, 0.45);
+      color: rgba(180, 240, 255, 0.55);
+      font-size: 20px;
+      display: grid;
+      place-items: center;
+      cursor: pointer;
+      opacity: 0.28;
+      transition: opacity 0.25s ease, transform 0.25s ease, border-color 0.25s ease;
+    }
+    #gear-btn:hover, #gear-btn:active, #gear-btn.active {
+      opacity: 1;
+      border-color: var(--cyan);
+      color: var(--cyan);
+    }
+
+    /* Action HUD toast */
+    #hud-toast {
+      position: fixed;
+      top: max(18px, env(safe-area-inset-top));
+      left: 50%;
+      transform: translateX(-50%) translateY(-16px);
+      z-index: 25;
+      padding: 10px 20px;
+      border-radius: 999px;
+      background: rgba(8, 20, 28, 0.88);
+      border: 1px solid rgba(50, 232, 255, 0.45);
+      color: #d8fbff;
+      font-size: 15px;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      box-shadow: 0 0 24px rgba(50, 232, 255, 0.25);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.25s ease, transform 0.25s ease;
+      white-space: nowrap;
+    }
+    #hud-toast.visible {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
+
+    /* Bottom primary start / status overlay */
+    #bottom-bar {
+      position: fixed;
+      left: 50%;
+      bottom: max(22px, env(safe-area-inset-bottom));
+      transform: translateX(-50%);
+      z-index: 20;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+      pointer-events: none;
+    }
+
+    #start-btn {
+      pointer-events: auto;
+      padding: 14px 30px;
+      border-radius: 999px;
+      border: 1.5px solid rgba(50, 232, 255, 0.7);
+      background: rgba(6, 22, 30, 0.85);
+      color: #e6fbff;
+      font-size: 17px;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      cursor: pointer;
+      box-shadow: 0 0 28px rgba(50, 232, 255, 0.28);
+      transition: transform 0.15s ease, opacity 0.25s ease, background 0.2s ease;
+    }
+    #start-btn:active {
+      transform: scale(0.96);
+    }
+    /* Start / Stopp toggle states */
+    #start-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 150px;
+      justify-content: center;
+      min-height: 50px;
+      touch-action: manipulation;
+    }
+    #start-btn.state-active, #start-btn.state-connecting {
+      border-color: rgba(255, 107, 107, 0.75);
+      background: rgba(40, 10, 14, 0.85);
+      color: #ffe3e3;
+      box-shadow: 0 0 24px rgba(255, 107, 107, 0.25);
+    }
+    #start-btn.state-standby {
+      opacity: 0.92;
+    }
+
+    #voice-dot.standby {
+      background: #6f8a94;
+      box-shadow: none;
+    }
+
+    #voice-pill {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 14px;
+      border-radius: 999px;
+      background: rgba(6, 14, 20, 0.68);
+      border: 1px solid rgba(50, 232, 255, 0.2);
+      color: var(--muted);
+      font-size: 13px;
+      font-weight: 500;
+      opacity: 0;
+      transition: opacity 0.25s ease;
+    }
+    #voice-pill.visible {
+      opacity: 1;
+    }
+    #voice-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--cyan);
+      box-shadow: 0 0 10px var(--cyan);
+    }
+    #voice-dot.muted {
+      background: #ff6b6b;
+      box-shadow: 0 0 10px #ff6b6b;
+    }
+    #voice-dot.connecting {
+      background: #ffd166;
+      box-shadow: 0 0 10px #ffd166;
+      animation: pulse 1s infinite ease-in-out;
+    }
+    @keyframes pulse {
+      0%, 100% { opacity: 0.35; transform: scale(0.85); }
+      50% { opacity: 1; transform: scale(1.2); }
+    }
+
+    /* Collapsible settings & test panel */
+    #panel {
+      position: fixed;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      max-height: 100vh;
+      max-height: 100dvh;
+      width: min(360px, 92vw);
+      z-index: 40;
+      background: var(--surface);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      border-left: 1px solid var(--border);
+      padding: max(18px, env(safe-area-inset-top)) 18px max(24px, env(safe-area-inset-bottom));
+      overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
+      overscroll-behavior: contain;
+      scroll-padding: 16px;
+      transform: translateX(102%);
+      transition: transform 0.26s cubic-bezier(0.22, 1, 0.36, 1);
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    #panel.open {
+      transform: translateX(0);
+    }
+
+    .panel-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .panel-title {
+      font-size: 17px;
+      font-weight: 700;
+      color: var(--cyan);
+      letter-spacing: 0.02em;
+    }
+    .close-btn {
+      width: 34px;
+      height: 34px;
+      border-radius: 50%;
+      border: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.05);
+      color: var(--text);
+      font-size: 18px;
+      cursor: pointer;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 12px;
+      border-radius: 10px;
+      font-size: 13px;
+      font-weight: 600;
+      background: rgba(50, 232, 255, 0.08);
+      border: 1px solid rgba(50, 232, 255, 0.22);
+      color: #bfefff;
+    }
+    .badge.connected {
+      background: rgba(46, 229, 157, 0.14);
+      border-color: rgba(46, 229, 157, 0.45);
+      color: #8fffd2;
+    }
+    .badge-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #ffd166;
+    }
+    .badge.connected .badge-dot {
+      background: #2ee59d;
+      box-shadow: 0 0 8px #2ee59d;
+    }
+
+    .section-label {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+      margin-bottom: 8px;
+      font-weight: 700;
+    }
+
+    .btn-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 8px;
+    }
+    .btn-grid.three {
+      grid-template-columns: repeat(3, 1fr);
+    }
+
+    .ctrl-btn {
+      padding: 10px 10px;
+      border-radius: 10px;
+      border: 1px solid rgba(50, 232, 255, 0.22);
+      background: rgba(255, 255, 255, 0.04);
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease, transform 0.1s ease;
+    }
+    .ctrl-btn:active {
+      transform: scale(0.96);
+    }
+    .ctrl-btn.active {
+      background: rgba(50, 232, 255, 0.22);
+      border-color: var(--cyan);
+      color: #ffffff;
+    }
+    .ctrl-btn.danger {
+      border-color: rgba(255, 107, 107, 0.4);
+      color: #ffb3b3;
+    }
+    .ctrl-btn.primary {
+      background: rgba(50, 232, 255, 0.18);
+      border-color: rgba(50, 232, 255, 0.6);
+      color: #e6fbff;
+    }
+
+    .bridge-row {
+      display: flex;
+      gap: 8px;
+    }
+    .bridge-input {
+      flex: 1;
+      min-width: 0;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid rgba(50, 232, 255, 0.25);
+      background: rgba(0, 0, 0, 0.55);
+      color: var(--text);
+      font-size: 16px;
+      user-select: text;
+    }
+    .hint {
+      font-size: 11.5px;
+      color: var(--muted);
+      line-height: 1.4;
+      margin-top: 6px;
+    }
+    #error-box {
+      display: none;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: rgba(255, 80, 80, 0.14);
+      border: 1px solid rgba(255, 100, 100, 0.45);
+      color: #ffd0d0;
+      font-size: 12.5px;
+      line-height: 1.35;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="face" aria-label="E.T. Gesicht"></canvas>
+
+  <button id="gear-btn" aria-label="Einstellungen öffnen" title="Einstellungen & Test">⚙</button>
+  <div id="hud-toast" role="status" aria-live="polite"></div>
+
+  <div id="bottom-bar">
+    <button id="start-btn" class="state-standby" aria-pressed="false" aria-label="Gespräch mit E.T. starten">▶ Start</button>
+    <div id="voice-pill">
+      <span id="voice-dot"></span>
+      <span id="voice-label">Bereit</span>
+    </div>
+  </div>
+
+  <aside id="panel" aria-label="Einstellungen und Teststeuerung">
+    <div class="panel-header">
+      <div class="panel-title">E.T. Steuerung</div>
+      <button class="close-btn" id="close-panel" aria-label="Schließen">×</button>
+    </div>
+
+    <div id="bridge-section">
+      <div class="section-label">Lokale Robot-Bridge (optional)</div>
+      <div class="bridge-row">
+        <input id="bridge-url" class="bridge-input" type="text" inputmode="url" placeholder="ws://192.168.x.x:8765" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" />
+        <button class="ctrl-btn primary" id="btn-bridge-connect">Verbinden</button>
+      </div>
+      <div class="hint">
+        Zuhause am XLeRobot: <code>python3 et_bridge.py</code> auf dem Roboter-MacBook starten und hier verbinden. Ohne Bridge werden alle Gesten visuell simuliert.
+      </div>
+    </div>
+
+    <div id="bridge-badge" class="badge">
+      <span class="badge-dot"></span>
+      <span id="bridge-badge-text">Test-Modus (ohne Roboter)</span>
+    </div>
+
+    <div id="error-box"></div>
+
+    <div>
+      <div class="section-label">Gespräch & Display</div>
+      <div class="btn-grid three">
+        <button class="ctrl-btn primary" id="btn-voice-toggle">Starten</button>
+        <button class="ctrl-btn" id="btn-mute">Stumm</button>
+        <button class="ctrl-btn" id="btn-fullscreen">Vollbild</button>
+      </div>
+    </div>
+
+    <div>
+      <div class="section-label">Mimik testen</div>
+      <div class="btn-grid">
+        <button class="ctrl-btn active" data-expr="neutral">🙂 Neutral</button>
+        <button class="ctrl-btn" data-expr="happy">😄 Fröhlich</button>
+        <button class="ctrl-btn" data-expr="curious">🧐 Neugierig</button>
+        <button class="ctrl-btn" data-expr="surprised">😮 Überrascht</button>
+        <button class="ctrl-btn" data-expr="sleepy">😴 Müde</button>
+        <button class="ctrl-btn" data-expr="thinking">🤔 Denkend</button>
+        <button class="ctrl-btn" data-expr="love">😍 Herzlich</button>
+      </div>
+    </div>
+
+    <div>
+      <div class="section-label">Roboter-Gesten testen</div>
+      <div class="btn-grid">
+        <button class="ctrl-btn" data-action="wave">👋 Rechts winken</button>
+        <button class="ctrl-btn" data-action="wave_left">🤚 Links winken</button>
+        <button class="ctrl-btn" data-action="wave_both">🙌 Beide winken</button>
+        <button class="ctrl-btn" data-action="raise_right_arm">🙋 Rechten Arm heben</button>
+        <button class="ctrl-btn" data-action="raise_left_arm">🙋‍♂️ Linken Arm heben</button>
+        <button class="ctrl-btn" data-action="nod">👍 Nicken</button>
+        <button class="ctrl-btn" data-action="shake_head">🙅 Kopfschütteln</button>
+        <button class="ctrl-btn" data-action="look_around">👀 Umschauen</button>
+        <button class="ctrl-btn" data-action="happy_dance">🕺 Freudentanz</button>
+        <button class="ctrl-btn" data-action="park">🛌 Parken</button>
+        <button class="ctrl-btn" id="btn-see-now" style="grid-column: span 2;">📸 Was siehst du? (Kopf-Kamera)</button>
+      </div>
+    </div>
+  </aside>
+
+  <script type="module">
+    import { Conversation } from "https://esm.sh/@elevenlabs/client@1.44.0";
+
+    const AGENT_ID = "agent_5301mabs8xjdf6kv0f099e0v2sq1";
+    const ACTION_LABELS = {
+      wave: "Rechts winken",
+      wave_left: "Links winken",
+      wave_both: "Beide Arme winken",
+      raise_right_arm: "Rechten Arm heben",
+      raise_left_arm: "Linken Arm heben",
+      nod: "Nicken",
+      shake_head: "Kopfschütteln",
+      look_around: "Umschauen",
+      happy_dance: "Freudentanz",
+      park: "Parken",
+    };
+    const VALID_EXPRESSIONS = new Set(["neutral", "happy", "curious", "surprised", "sleepy", "thinking", "love"]);
+    const VALID_ACTIONS = new Set(Object.keys(ACTION_LABELS));
+    // Accept common variants the voice agent might send (German words, wave_right, ...)
+    const ACTION_ALIASES = {
+      wave_right: "wave", right_wave: "wave", winken: "wave", winken_rechts: "wave", right_arm_wave: "wave",
+      left_wave: "wave_left", winken_links: "wave_left", left_arm_wave: "wave_left",
+      wave_both_arms: "wave_both", both_wave: "wave_both", winken_beide: "wave_both",
+      raise_arm: "raise_right_arm", raise_arm_right: "raise_right_arm", rechten_arm_heben: "raise_right_arm",
+      raise_arm_left: "raise_left_arm", linken_arm_heben: "raise_left_arm",
+      nicken: "nod", kopfschuetteln: "shake_head", shake: "shake_head", umschauen: "look_around", look: "look_around",
+      dance: "happy_dance", freudentanz: "happy_dance", parken: "park",
+    };
+    function normalizeAction(action) {
+      let a = String(action || "").toLowerCase().trim().replace(/[\s-]+/g, "_");
+      if (ACTION_ALIASES[a]) a = ACTION_ALIASES[a];
+      return a;
+    }
+
+    // DOM refs
+    const canvas = document.getElementById("face");
+    const ctx = canvas.getContext("2d");
+    const gearBtn = document.getElementById("gear-btn");
+    const panel = document.getElementById("panel");
+    const closePanelBtn = document.getElementById("close-panel");
+    const hudToast = document.getElementById("hud-toast");
+    const startBtn = document.getElementById("start-btn");
+    const voicePill = document.getElementById("voice-pill");
+    const voiceDot = document.getElementById("voice-dot");
+    const voiceLabel = document.getElementById("voice-label");
+    const btnVoiceToggle = document.getElementById("btn-voice-toggle");
+    const btnMute = document.getElementById("btn-mute");
+    const btnFullscreen = document.getElementById("btn-fullscreen");
+    const bridgeBadge = document.getElementById("bridge-badge");
+    const bridgeBadgeText = document.getElementById("bridge-badge-text");
+    const bridgeUrlInput = document.getElementById("bridge-url");
+    const btnBridgeConnect = document.getElementById("btn-bridge-connect");
+    const btnSeeNow = document.getElementById("btn-see-now");
+    const errorBox = document.getElementById("error-box");
+
+    // App state
+    let conversation = null;
+    let voiceStatus = "disconnected"; // disconnected | connecting | connected
+    let voiceMode = "listening"; // listening | speaking
+    let isMuted = false;
+    let wakeLock = null;
+    // Explicit user intent: voice only runs after ▶ Start, and never restarts by itself.
+    let voiceWanted = false;
+    let sessionSeq = 0;
+    let pendingSession = null;
+    let micPermissionStream = null;
+    let currentExpression = "neutral";
+    let toastTimer = null;
+
+    // Robot bridge WebSocket
+    let bridgeWs = null;
+
+    const pendingVisionRequests = new Map();
+    let visionReqCounter = 0;
+
+    function requestBridgeVisionFrame(mode = "around", timeoutMs = 35000) {
+      return new Promise((resolve, reject) => {
+        if (!bridgeConnected || !bridgeWs || bridgeWs.readyState !== WebSocket.OPEN) {
+          reject(new Error("Bridge nicht verbunden"));
+          return;
+        }
+        const reqId = "vis_" + Date.now() + "_" + (++visionReqCounter);
+        const timer = setTimeout(() => {
+          pendingVisionRequests.delete(reqId);
+          reject(new Error("Kamera-Timeout"));
+        }, timeoutMs);
+        pendingVisionRequests.set(reqId, {
+          resolve: (msg) => { clearTimeout(timer); resolve(msg); },
+          reject: (err) => { clearTimeout(timer); reject(err); },
+        });
+        try {
+          bridgeWs.send(JSON.stringify({ type: "see", request_id: reqId, mode }));
+        } catch (err) {
+          clearTimeout(timer);
+          pendingVisionRequests.delete(reqId);
+          reject(err);
+        }
+      });
+    }
+
+    async function captureAndDescribe(question = "", lookAround = true) {
+      if (!bridgeConnected || !bridgeWs || bridgeWs.readyState !== WebSocket.OPEN) {
+        return "Meine Roboter-Bridge ist gerade nicht verbunden, deshalb kann ich meine Kopf-Kamera im Moment nicht benutzen.";
+      }
+      setExpression("curious");
+      showToast(lookAround ? "👀 E.T. hebt den Kopf und schaut sich um (links, Mitte, rechts, oben)…" : "👀 E.T. hebt den Kopf und schaut genau hin…");
+      let frame;
+      try {
+        frame = await requestBridgeVisionFrame(lookAround ? "around" : "front", 35000);
+      } catch (err) {
+        const msg = err?.message || String(err);
+        showToast("⚠️ Kamera: " + msg);
+        return "Ich konnte gerade kein Foto mit meiner Kopf-Kamera machen (" + msg + ").";
+      }
+      const images = Array.isArray(frame?.images) ? frame.images.filter((im) => im && (im.data_url || im.image_base64)) : [];
+      if (!frame || frame.status !== "ok" || (!frame.image_base64 && !images.length)) {
+        const errMsg = frame?.message || frame?.status || "unbekannter Kamerafehler";
+        showToast("⚠️ Kamera: " + errMsg);
+        return "Meine Kopf-Kamera hat leider einen Fehler gemeldet: " + errMsg;
+      }
+      const n = images.length || 1;
+      showToast("🧠 E.T. wertet " + n + (n === 1 ? " Foto" : " Fotos aus verschiedenen Blickwinkeln") + " aus…");
+      const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const fetchTimer = ctrl ? setTimeout(() => ctrl.abort(), 30000) : null;
+      try {
+        const payload = { question: String(question || "") };
+        if (images.length) payload.images = images;
+        if (frame.image_base64) payload.image_base64 = frame.image_base64;
+        const resp = await fetch("/api/vision", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          credentials: "same-origin",
+          body: JSON.stringify(payload),
+          signal: ctrl ? ctrl.signal : undefined,
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || !data?.ok || !data?.description) {
+          const errMsg = data?.error || ("HTTP " + resp.status);
+          showToast("⚠️ Vision: " + errMsg);
+          return "Ich habe die Fotos gemacht, konnte sie aber gerade nicht auswerten (" + errMsg + ").";
+        }
+        setExpression("happy");
+        showToast("👀 " + data.description.slice(0, 160));
+        return data.description;
+      } catch (err) {
+        const msg = err?.name === "AbortError" ? "Zeitüberschreitung bei der Bildauswertung" : (err?.message || String(err));
+        showToast("⚠️ Vision: " + msg);
+        return "Bei der Bildauswertung gab es gerade ein Verbindungsproblem: " + msg;
+      } finally {
+        if (fetchTimer) clearTimeout(fetchTimer);
+      }
+    }
+
+
+    let bridgeConnected = false;
+    const DEFAULT_BRIDGE_URL = "ws://192.168.2.132:8765";
+    let savedBridgeUrl = localStorage.getItem("et_bridge_url") || "";
+    if (!savedBridgeUrl || /^wss?:\/\/192\.168\.2\.132:8765\/?$/i.test(savedBridgeUrl.trim())) {
+      savedBridgeUrl = DEFAULT_BRIDGE_URL;
+      localStorage.setItem("et_bridge_url", savedBridgeUrl);
+    }
+    bridgeUrlInput.value = savedBridgeUrl;
+
+    // Animation state (smoothly lerped)
+    const eyeState = {
+      // Gaze (-1..1)
+      gazeX: 0, gazeY: 0, targetGazeX: 0, targetGazeY: 0,
+      // Scale & aspect
+      leftW: 1, leftH: 1, rightW: 1, rightH: 1,
+      leftTilt: 0, rightTilt: 0,
+      // Upper/lower lid closure (0 = open, 1 = closed)
+      upperLid: 0, lowerLid: 0,
+      // Happy arc blend (0..1) and heart blend (0..1)
+      happyAmt: 0, heartAmt: 0,
+      // Color RGB
+      r: 50, g: 232, b: 255,
+      // Blink
+      blink: 0, nextBlinkAt: performance.now() + 2600,
+      // Idle gaze timer
+      nextGazeAt: performance.now() + 2200,
+      // Audio volume (0..1)
+      outVol: 0, inVol: 0,
+      // Micro-action animation
+      actionAnim: null, // { type, start, duration }
+    };
+
+    function showError(msg) {
+      if (!msg) {
+        errorBox.style.display = "none";
+        errorBox.textContent = "";
+        return;
+      }
+      errorBox.textContent = msg;
+      errorBox.style.display = "block";
+    }
+
+    function showToast(text) {
+      hudToast.textContent = text;
+      hudToast.classList.add("visible");
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => hudToast.classList.remove("visible"), 2600);
+    }
+
+    let lastExplicitExprAt = 0;
+
+    function setExpression(expr, opts) {
+      const normalized = String(expr || "neutral").toLowerCase().trim();
+      if (!VALID_EXPRESSIONS.has(normalized)) return;
+      if (opts && opts.explicit) lastExplicitExprAt = Date.now();
+      currentExpression = normalized;
+      document.querySelectorAll("[data-expr]").forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.expr === normalized);
+      });
+    }
+
+    function triggerRobotAction(action) {
+      const normalized = normalizeAction(action);
+      if (!VALID_ACTIONS.has(normalized)) {
+        console.warn("Unknown robot action:", action);
+        return;
+      }
+      const label = ACTION_LABELS[normalized] || normalized;
+      const prefix = bridgeConnected ? "🤖 E.T." : "🤖 Simuliert";
+      showToast(`${prefix}: ${label}`);
+
+      const durations = {
+        wave: 3600,
+        wave_left: 3600,
+        wave_both: 3600,
+        raise_right_arm: 4200,
+        raise_left_arm: 4200,
+        nod: 1300,
+        shake_head: 1300,
+        look_around: 3000,
+        happy_dance: 7200,
+        park: 1800,
+      };
+      eyeState.actionAnim = {
+        type: normalized,
+        start: performance.now(),
+        duration: durations[normalized] || 1600,
+      };
+
+      // Don't overwrite an explicit expression (e.g. "schau verliebt" -> love) with a gesture fallback.
+      const explicitRecent = (Date.now() - lastExplicitExprAt) <= 6000 && currentExpression !== "neutral";
+      if (!explicitRecent) {
+        if (["happy_dance", "wave", "wave_left", "wave_both", "raise_right_arm", "raise_left_arm"].includes(normalized)) {
+          setExpression("happy");
+        } else if (normalized === "look_around") {
+          setExpression("curious");
+        } else if (normalized === "park") {
+          setExpression("sleepy");
+        }
+      }
+
+      if (bridgeConnected && bridgeWs && bridgeWs.readyState === WebSocket.OPEN) {
+        try {
+          bridgeWs.send(JSON.stringify({ type: "action", action: normalized }));
+        } catch (err) {
+          console.warn("Bridge send failed:", err);
+        }
+      }
+    }
+
+    // Wake Lock + Fullscreen helpers
+    async function requestWakeLock() {
+      try {
+        if ("wakeLock" in navigator) {
+          wakeLock = await navigator.wakeLock.request("screen");
+          wakeLock.addEventListener("release", () => { wakeLock = null; });
+        }
+      } catch (e) {
+        // Ignore if not supported or denied
+      }
+    }
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && !wakeLock) {
+        requestWakeLock();
+      }
+    });
+    // Wake lock needs a user gesture on many browsers: grab it on the first touch anywhere.
+    document.addEventListener("pointerdown", () => { if (!wakeLock) requestWakeLock(); }, { passive: true });
+
+    async function enterFullscreen() {
+      try {
+        if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
+          await document.documentElement.requestFullscreen();
+        }
+      } catch (e) {
+        // Fullscreen may be restricted on some browsers
+      }
+    }
+
+    async function toggleFullscreen() {
+      try {
+        if (document.fullscreenElement) {
+          await document.exitFullscreen();
+        } else {
+          await enterFullscreen();
+        }
+      } catch (e) {}
+    }
+
+    // Voice UI sync
+    function updateVoiceUI() {
+      startBtn.classList.remove("hidden", "state-standby", "state-active", "state-connecting");
+      voicePill.classList.add("visible");
+      if (voiceStatus === "disconnected") {
+        startBtn.textContent = "▶ Start";
+        startBtn.classList.add("state-standby");
+        startBtn.setAttribute("aria-pressed", "false");
+        startBtn.setAttribute("aria-label", "Gespräch mit E.T. starten");
+        voiceDot.className = "standby";
+        voiceLabel.textContent = "Standby · Sprache aus";
+        btnVoiceToggle.textContent = "Starten";
+        btnVoiceToggle.classList.add("primary");
+        btnVoiceToggle.classList.remove("danger");
+        btnMute.textContent = "Stumm";
+        btnMute.classList.remove("active");
+      } else if (voiceStatus === "connecting") {
+        startBtn.textContent = "⏹ Stopp";
+        startBtn.classList.add("state-connecting");
+        startBtn.setAttribute("aria-pressed", "true");
+        startBtn.setAttribute("aria-label", "Gespräch mit E.T. stoppen");
+        voiceDot.className = "connecting";
+        voiceLabel.textContent = "Verbinde mit E.T. …";
+        btnVoiceToggle.textContent = "Stopp";
+        btnVoiceToggle.classList.remove("primary");
+        btnVoiceToggle.classList.add("danger");
+      } else {
+        startBtn.textContent = "⏹ Stopp";
+        startBtn.classList.add("state-active");
+        startBtn.setAttribute("aria-pressed", "true");
+        startBtn.setAttribute("aria-label", "Gespräch mit E.T. stoppen");
+        if (isMuted) {
+          voiceDot.className = "muted";
+          voiceLabel.textContent = "Mikrofon stumm";
+        } else if (voiceMode === "speaking") {
+          voiceDot.className = "";
+          voiceLabel.textContent = "E.T. spricht";
+        } else {
+          voiceDot.className = "";
+          voiceLabel.textContent = "E.T. hört zu";
+        }
+        btnVoiceToggle.textContent = "Stopp";
+        btnVoiceToggle.classList.remove("primary");
+        btnVoiceToggle.classList.add("danger");
+        btnMute.textContent = isMuted ? "Aktivieren" : "Stumm";
+        btnMute.classList.toggle("active", isMuted);
+      }
+    }
+
+    function releaseMicPermissionStream() {
+      if (micPermissionStream) {
+        try { micPermissionStream.getTracks().forEach((t) => t.stop()); } catch (e) {}
+        micPermissionStream = null;
+      }
+    }
+
+    function silenceSession(conv) {
+      if (!conv) return;
+      try { conv.setMicMuted(true); } catch (e) {}
+      try { if (conv.setVolume) conv.setVolume({ volume: 0 }); } catch (e) {}
+    }
+
+    // ElevenLabs session start/stop
+    async function startVoiceSession() {
+      if (voiceStatus !== "disconnected") return;
+      showError("");
+      voiceWanted = true;
+      const seq = ++sessionSeq;
+      const alive = () => voiceWanted && seq === sessionSeq;
+      voiceStatus = "connecting";
+      updateVoiceUI();
+
+      // Request fullscreen & wake lock directly inside user gesture
+      enterFullscreen();
+      requestWakeLock();
+
+      try {
+        micPermissionStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      } catch (err) {
+        if (!alive()) return;
+        voiceWanted = false;
+        voiceStatus = "disconnected";
+        updateVoiceUI();
+        showError("Mikrofon-Zugriff wurde benötigt, aber abgelehnt.");
+        showToast("🎤 Bitte Mikrofon erlauben");
+        return;
+      }
+      // Only needed to obtain permission; the ElevenLabs SDK opens its own mic stream.
+      releaseMicPermissionStream();
+      if (!alive()) return; // Stopp pressed while the permission prompt was open
+
+      const clientTools = {
+        set_expression: ({ expression }) => {
+          if (!alive()) return "stopped";
+          setExpression(expression, { explicit: true });
+          return "ok";
+        },
+        robot_action: ({ action }) => {
+          if (!alive()) return "stopped";
+          triggerRobotAction(action);
+          return "ok";
+        },
+        see_what_you_see: async ({ question, look_around } = {}) => {
+          if (!alive()) return "stopped";
+          const lookAround = !(look_around === false || look_around === "false");
+          return await captureAndDescribe(question || "", lookAround);
+        },
+      };
+
+      const sessionCallbacks = {
+        onConnect: () => {
+          if (!alive()) return;
+          voiceStatus = "connected";
+          isMuted = false;
+          updateVoiceUI();
+          setExpression("happy");
+          showToast("✨ E.T. hört zu!");
+        },
+        onDisconnect: () => {
+          if (seq !== sessionSeq) return; // stale session ended after Stopp / new Start
+          conversation = null;
+          pendingSession = null;
+          voiceWanted = false;
+          voiceStatus = "disconnected";
+          voiceMode = "listening";
+          isMuted = false;
+          updateVoiceUI();
+          setExpression("neutral");
+        },
+        onModeChange: ({ mode }) => {
+          if (!alive()) return;
+          voiceMode = mode || "listening";
+          updateVoiceUI();
+        },
+        onStatusChange: ({ status }) => {
+          if (!alive()) return;
+          if (status === "connected") voiceStatus = "connected";
+          else if (status === "connecting") voiceStatus = "connecting";
+          else if (status === "disconnected") voiceStatus = "disconnected";
+          updateVoiceUI();
+        },
+        onError: (err) => {
+          if (!alive()) return;
+          console.error("ElevenLabs error:", err);
+          const msg = typeof err === "string" ? err : (err?.message || "Verbindungsfehler");
+          showError("Sprachverbindung: " + msg);
+        },
+        onUnhandledClientToolCall: (call) => {
+          if (!alive()) return;
+          if (call?.tool_name === "set_expression") setExpression(call?.parameters?.expression, { explicit: true });
+          if (call?.tool_name === "robot_action") triggerRobotAction(call?.parameters?.action);
+        },
+      };
+
+      // If the user pressed Stopp before startSession resolved, kill the late session immediately.
+      const adopt = async (p) => {
+        pendingSession = p;
+        const conv = await p;
+        if (pendingSession === p) pendingSession = null;
+        if (!alive()) {
+          silenceSession(conv);
+          try { await conv.endSession(); } catch (e) {}
+          return null;
+        }
+        return conv;
+      };
+
+      try {
+        conversation = await adopt(Conversation.startSession({
+          agentId: AGENT_ID,
+          connectionType: "webrtc",
+          clientTools,
+          ...sessionCallbacks,
+        }));
+      } catch (webrtcErr) {
+        if (!alive()) return;
+        console.warn("WebRTC failed, trying WebSocket fallback:", webrtcErr);
+        try {
+          conversation = await adopt(Conversation.startSession({
+            agentId: AGENT_ID,
+            connectionType: "websocket",
+            clientTools,
+            ...sessionCallbacks,
+          }));
+        } catch (wsErr) {
+          if (!alive()) return;
+          console.error("Both WebRTC and WebSocket failed:", wsErr);
+          voiceWanted = false;
+          voiceStatus = "disconnected";
+          updateVoiceUI();
+          showError("Konnte nicht mit ElevenLabs verbinden: " + (wsErr?.message || String(wsErr)));
+          showToast("⚠️ Verbindung fehlgeschlagen");
+        }
+      }
+    }
+
+    async function stopVoiceSession() {
+      // Invalidate this session first so any late callbacks / resolves are ignored.
+      voiceWanted = false;
+      sessionSeq++;
+      const conv = conversation;
+      const pending = pendingSession;
+      conversation = null;
+      pendingSession = null;
+
+      // Silence immediately, then tear down.
+      silenceSession(conv);
+      voiceStatus = "disconnected";
+      voiceMode = "listening";
+      isMuted = false;
+      updateVoiceUI();
+      setExpression("neutral");
+      releaseMicPermissionStream();
+
+      for (const c of [conv, pending]) {
+        if (!c) continue;
+        try {
+          const resolved = await c; // pending is a Promise, conv is the session
+          silenceSession(resolved);
+          try { await resolved.endSession(); } catch (e) {}
+        } catch (e) {}
+      }
+      // Safety: mute/pause any stray media elements the SDK may have created.
+      document.querySelectorAll("audio, video").forEach((el) => {
+        try { el.pause(); } catch (e) {}
+      });
+      showToast("⏹ Sprache aus · E.T. ist im Standby");
+    }
+
+    function toggleVoiceSession() {
+      if (voiceStatus === "disconnected") startVoiceSession();
+      else stopVoiceSession();
+    }
+
+    // Bridge WebSocket logic
+    function updateBridgeUI() {
+      bridgeBadge.classList.toggle("connected", bridgeConnected);
+      bridgeBadgeText.textContent = bridgeConnected
+        ? "Verbunden mit E.T."
+        : "Test-Modus (ohne Roboter)";
+      btnBridgeConnect.textContent = (bridgeConnected || bridgeWanted) ? "Trennen" : "Verbinden";
+    }
+
+    let bridgeWanted = false;        // user wants the bridge connection (persisted)
+    let bridgeRetryTimer = null;
+    let bridgeRetryCount = 0;
+    let bridgeManualClose = false;
+
+    function clearBridgeRetry() {
+      if (bridgeRetryTimer) { clearTimeout(bridgeRetryTimer); bridgeRetryTimer = null; }
+    }
+
+    function disconnectBridge(manual = true) {
+      if (manual) {
+        bridgeWanted = false;
+        localStorage.setItem("et_bridge_autoconnect", "0");
+        clearBridgeRetry();
+      }
+      if (bridgeWs) {
+        bridgeManualClose = true;
+        try { bridgeWs.close(); } catch (e) {}
+        bridgeWs = null;
+      }
+      bridgeConnected = false;
+      updateBridgeUI();
+    }
+
+    function scheduleBridgeReconnect(url) {
+      if (!bridgeWanted || bridgeRetryTimer) return;
+      bridgeRetryCount++;
+      const delay = Math.min(15000, 2000 * bridgeRetryCount);
+      bridgeBadgeText.textContent = "Bridge getrennt · neuer Versuch …";
+      bridgeRetryTimer = setTimeout(() => {
+        bridgeRetryTimer = null;
+        if (bridgeWanted && !bridgeConnected) connectBridge(url, true);
+      }, delay);
+    }
+
+    // Mobile keyboards love to capitalize / insert spaces: "Ws: //192..." -> "ws://192..."
+    function normalizeBridgeUrl(url) {
+      let u = String(url || "").trim().replace(/\s+/g, "");
+      if (!u) return "";
+      const m = u.match(/^(wss?|https?):(\/\/)(.*)$/i);
+      if (m) {
+        let scheme = m[1].toLowerCase();
+        if (scheme === "http") scheme = "ws";
+        if (scheme === "https") scheme = "wss";
+        u = scheme + "://" + m[3];
+      } else if (!/^wss?:\/\//i.test(u)) {
+        u = "ws://" + u.replace(/^:+\/*/, "");
+      }
+      return u;
+    }
+
+    function connectBridge(url, isRetry = false) {
+      disconnectBridge(false);
+      clearBridgeRetry();
+      const trimmed = normalizeBridgeUrl(url);
+      if (!trimmed) return;
+      if (bridgeUrlInput.value !== trimmed) bridgeUrlInput.value = trimmed;
+      localStorage.setItem("et_bridge_url", trimmed);
+      bridgeWanted = true;
+      localStorage.setItem("et_bridge_autoconnect", "1");
+      if (!isRetry) bridgeRetryCount = 0;
+      let opened = false;
+      try {
+        const ws = new WebSocket(trimmed);
+        bridgeWs = ws;
+        bridgeManualClose = false;
+        ws.onopen = () => {
+          if (bridgeWs !== ws) return;
+          opened = true;
+          bridgeConnected = true;
+          bridgeRetryCount = 0;
+          updateBridgeUI();
+          showError("");
+          showToast("🤖 Mit E.T.-Bridge verbunden");
+        };
+        ws.onmessage = (ev) => {
+          if (bridgeWs !== ws) return;
+          try {
+            const msg = JSON.parse(ev.data);
+            if ((msg?.type === "vision_frame" || msg?.type === "see_result") && msg.request_id && pendingVisionRequests.has(msg.request_id)) {
+              const p = pendingVisionRequests.get(msg.request_id);
+              pendingVisionRequests.delete(msg.request_id);
+              p.resolve(msg);
+              return;
+            }
+            if (msg?.type === "ack" && msg.status && !String(msg.status).startsWith("ok")) {
+              showToast("⚠️ E.T.: " + (msg.message || msg.status));
+            }
+          } catch (e) {}
+        };
+        ws.onclose = () => {
+          if (bridgeWs !== ws) return;
+          const wasConnected = bridgeConnected || opened;
+          bridgeConnected = false;
+          bridgeWs = null;
+          updateBridgeUI();
+          if (bridgeManualClose) return;
+          if (bridgeWanted) {
+            if (wasConnected) showToast("🔌 E.T.-Bridge getrennt – verbinde neu …");
+            else if (!isRetry || bridgeRetryCount === 0) showToast("⚠️ Bridge nicht erreichbar (" + trimmed + ")");
+            if (!wasConnected && bridgeRetryCount === 0 && !isRetry) {
+              showError("Bridge nicht erreichbar (" + trimmed + "). Läuft python3 et_bridge.py auf dem Laptop im selben WLAN?");
+            }
+            scheduleBridgeReconnect(trimmed);
+          }
+        };
+        ws.onerror = () => {
+          // onclose follows and handles the toast / retry
+        };
+      } catch (err) {
+        showError("Ungültige Bridge-URL: " + (err?.message || String(err)));
+      }
+    }
+
+    // Event wiring
+    gearBtn.addEventListener("click", () => {
+      panel.classList.toggle("open");
+      gearBtn.classList.toggle("active", panel.classList.contains("open"));
+    });
+    closePanelBtn.addEventListener("click", () => {
+      panel.classList.remove("open");
+      gearBtn.classList.remove("active");
+    });
+
+    startBtn.addEventListener("click", toggleVoiceSession);
+    btnVoiceToggle.addEventListener("click", toggleVoiceSession);
+    btnMute.addEventListener("click", () => {
+      if (!conversation || voiceStatus !== "connected") return;
+      isMuted = !isMuted;
+      try { conversation.setMicMuted(isMuted); } catch (e) {}
+      updateVoiceUI();
+    });
+    btnFullscreen.addEventListener("click", toggleFullscreen);
+
+    document.querySelectorAll("[data-expr]").forEach((btn) => {
+      btn.addEventListener("click", () => setExpression(btn.dataset.expr, { explicit: true }));
+    });
+    document.querySelectorAll("[data-action]").forEach((btn) => {
+      btn.addEventListener("click", () => triggerRobotAction(btn.dataset.action));
+    });
+
+    if (btnSeeNow) {
+      btnSeeNow.addEventListener("click", async () => {
+        btnSeeNow.disabled = true;
+        try {
+          const desc = await captureAndDescribe("", true);
+          showToast("👀 " + desc);
+        } finally {
+          btnSeeNow.disabled = false;
+        }
+      });
+    }
+
+    btnBridgeConnect.addEventListener("click", () => {
+      if (bridgeConnected || bridgeWanted) {
+        disconnectBridge(true);
+        showToast("🔌 Bridge getrennt");
+      } else connectBridge(bridgeUrlInput.value);
+    });
+
+    // Interactive touch gaze on the face canvas
+    canvas.addEventListener("pointerdown", (e) => {
+      if (panel.classList.contains("open")) {
+        panel.classList.remove("open");
+        gearBtn.classList.remove("active");
+        return;
+      }
+      const nx = (e.clientX / window.innerWidth) * 2 - 1;
+      const ny = (e.clientY / window.innerHeight) * 2 - 1;
+      eyeState.targetGazeX = Math.max(-1, Math.min(1, nx));
+      eyeState.targetGazeY = Math.max(-1, Math.min(1, ny));
+      eyeState.nextGazeAt = performance.now() + 2600;
+    });
+
+    // Canvas resize with DPR
+    function resizeCanvas() {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+      canvas.width = Math.floor(window.innerWidth * dpr);
+      canvas.height = Math.floor(window.innerHeight * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    window.addEventListener("resize", resizeCanvas);
+    resizeCanvas();
+
+    // Helper math
+    function lerp(a, b, t) { return a + (b - a) * t; }
+
+    function drawRoundedRect(x, y, w, h, r) {
+      const rad = Math.min(r, w / 2, h / 2);
+      ctx.beginPath();
+      ctx.moveTo(x + rad, y);
+      ctx.arcTo(x + w, y, x + w, y + h, rad);
+      ctx.arcTo(x + w, y + h, x, y + h, rad);
+      ctx.arcTo(x, y + h, x, y, rad);
+      ctx.arcTo(x, y, x + w, y, rad);
+      ctx.closePath();
+    }
+
+    function drawHeart(cx, cy, size) {
+      ctx.beginPath();
+      const topCurveHeight = size * 0.32;
+      ctx.moveTo(cx, cy + size * 0.42);
+      ctx.bezierCurveTo(
+        cx - size * 0.62, cy + size * 0.02,
+        cx - size * 0.58, cy - size * 0.52,
+        cx, cy - topCurveHeight * 0.4
+      );
+      ctx.bezierCurveTo(
+        cx + size * 0.58, cy - size * 0.52,
+        cx + size * 0.62, cy + size * 0.02,
+        cx, cy + size * 0.42
+      );
+      ctx.closePath();
+    }
+
+    function getExpressionTargets(expr, now) {
+      const t = {
+        leftW: 1, leftH: 1, rightW: 1, rightH: 1,
+        leftTilt: 0, rightTilt: 0,
+        upperLid: 0, lowerLid: 0,
+        happyAmt: 0, heartAmt: 0,
+        r: 50, g: 232, b: 255,
+        gazeBiasX: 0, gazeBiasY: 0,
+      };
+      switch (expr) {
+        case "happy":
+          t.leftW = 1.08; t.rightW = 1.08;
+          t.leftH = 0.88; t.rightH = 0.88;
+          t.happyAmt = 1;
+          t.r = 72; t.g = 242; t.b = 255;
+          break;
+        case "curious":
+          t.leftW = 0.88; t.leftH = 0.82;
+          t.rightW = 1.15; t.rightH = 1.16;
+          t.leftTilt = -0.09; t.rightTilt = 0.1;
+          t.gazeBiasX = 0.25; t.gazeBiasY = -0.15;
+          t.r = 60; t.g = 238; t.b = 255;
+          break;
+        case "surprised":
+          t.leftW = 1.14; t.rightW = 1.14;
+          t.leftH = 1.24; t.rightH = 1.24;
+          t.r = 120; t.g = 246; t.b = 255;
+          break;
+        case "sleepy":
+          t.leftW = 1.04; t.rightW = 1.04;
+          t.leftH = 0.72; t.rightH = 0.72;
+          t.upperLid = 0.56;
+          t.gazeBiasY = 0.25;
+          t.r = 45; t.g = 195; t.b = 235;
+          break;
+        case "thinking": {
+          const pulse = 0.5 + 0.5 * Math.sin(now * 0.004);
+          t.leftW = 0.96; t.rightW = 1.02;
+          t.leftH = 0.76; t.rightH = 0.84;
+          t.upperLid = 0.24;
+          t.gazeBiasX = 0.55; t.gazeBiasY = -0.45;
+          t.r = lerp(70, 125, pulse); t.g = lerp(210, 225, pulse); t.b = 255;
+          break;
+        }
+        case "love":
+          t.leftW = 1.06; t.rightW = 1.06;
+          t.leftH = 1.06; t.rightH = 1.06;
+          t.heartAmt = 1;
+          t.r = 255; t.g = 96; t.b = 162;
+          break;
+        default:
+          break;
+      }
+      return t;
+    }
+
+    function computeActionOffset(now) {
+      const a = eyeState.actionAnim;
+      if (!a) return { dx: 0, dy: 0, rot: 0, scale: 1 };
+      const p = (now - a.start) / a.duration;
+      if (p >= 1) {
+        eyeState.actionAnim = null;
+        return { dx: 0, dy: 0, rot: 0, scale: 1 };
+      }
+      const env = Math.sin(p * Math.PI); // smooth in/out
+      switch (a.type) {
+        case "nod":
+          return { dx: 0, dy: Math.sin(p * Math.PI * 4) * 26 * env, rot: 0, scale: 1 };
+        case "shake_head":
+          return { dx: Math.sin(p * Math.PI * 4) * 32 * env, dy: 0, rot: Math.sin(p * Math.PI * 4) * 0.06 * env, scale: 1 };
+        case "wave":
+        case "wave_left":
+        case "wave_both":
+          return { dx: Math.sin(p * Math.PI * 6) * 10 * env, dy: -Math.abs(Math.sin(p * Math.PI * 3)) * 16 * env, rot: Math.sin(p * Math.PI * 6) * 0.12 * env, scale: 1 + 0.05 * env };
+        case "look_around":
+          return { dx: Math.sin(p * Math.PI * 2) * 44 * env, dy: -8 * env, rot: Math.sin(p * Math.PI * 2) * 0.05 * env, scale: 1 };
+        case "happy_dance":
+          return { dx: Math.sin(p * Math.PI * 6) * 20 * env, dy: -Math.abs(Math.sin(p * Math.PI * 6)) * 26 * env, rot: Math.sin(p * Math.PI * 6) * 0.11 * env, scale: 1 + 0.08 * Math.abs(Math.sin(p * Math.PI * 6)) };
+        case "raise_right_arm":
+        case "raise_left_arm":
+          return { dx: (a.type === "raise_left_arm" ? -1 : 1) * 14 * env, dy: -22 * env, rot: (a.type === "raise_left_arm" ? -0.06 : 0.06) * env, scale: 1 + 0.04 * env };
+        case "park":
+          return { dx: 0, dy: 24 * env, rot: 0, scale: 1 - 0.06 * env };
+        default:
+          return { dx: 0, dy: 0, rot: 0, scale: 1 };
+      }
+    }
+
+    function drawSingleEye(cx, cy, w, h, tilt, color, glowColor, happyAmt, heartAmt, upperLid, lowerLid, blinkAmt, now) {
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(tilt);
+
+      const effH = Math.max(8, h * (1 - blinkAmt * 0.92));
+
+      // Soft AMOLED bloom glow
+      ctx.shadowColor = glowColor;
+      ctx.shadowBlur = Math.max(22, w * 0.34);
+
+      if (heartAmt > 0.5) {
+        const beat = 1 + 0.07 * Math.sin(now * 0.008);
+        const hs = Math.min(w, h) * 1.18 * beat * (1 - blinkAmt * 0.6);
+        drawHeart(0, 0, hs);
+        ctx.fillStyle = color;
+        ctx.fill();
+        ctx.shadowBlur = 0;
+        // Soft glossy highlight inside heart
+        ctx.fillStyle = "rgba(255, 235, 245, 0.45)";
+        ctx.beginPath();
+        ctx.ellipse(-hs * 0.18, -hs * 0.12, hs * 0.11, hs * 0.07, -0.5, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (happyAmt > 0.5) {
+        // Joyful glowing smiling arc (^ ^)
+        const strokeW = Math.max(14, Math.min(w, h) * 0.24);
+        ctx.strokeStyle = color;
+        ctx.lineWidth = strokeW;
+        ctx.lineCap = "round";
+        ctx.beginPath();
+        ctx.arc(0, effH * 0.22, w * 0.46, Math.PI * 1.14, Math.PI * 1.86);
+        ctx.stroke();
+
+        // Subtle warm cheek glow below happy eye
+        ctx.shadowBlur = 0;
+        const grad = ctx.createRadialGradient(0, effH * 0.46, 2, 0, effH * 0.46, w * 0.38);
+        grad.addColorStop(0, "rgba(255, 115, 175, 0.35)");
+        grad.addColorStop(1, "rgba(255, 115, 175, 0)");
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.ellipse(0, effH * 0.46, w * 0.38, effH * 0.16, 0, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        // Classic glowing rounded-rect robot eye
+        const radius = Math.min(w, effH) * 0.42;
+        drawRoundedRect(-w / 2, -effH / 2, w, effH, radius);
+        ctx.fillStyle = color;
+        ctx.fill();
+
+        // Subtle inner glossy highlight
+        ctx.shadowBlur = 0;
+        if (effH > h * 0.32) {
+          ctx.fillStyle = "rgba(235, 253, 255, 0.55)";
+          ctx.beginPath();
+          ctx.ellipse(-w * 0.18, -effH * 0.22, w * 0.12, effH * 0.11, -0.35, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        // Upper / lower eyelid masks in pure #000000 (true AMOLED off)
+        if (upperLid > 0.02) {
+          ctx.fillStyle = "#000000";
+          ctx.fillRect(-w * 0.65, -effH * 0.6, w * 1.3, effH * upperLid);
+        }
+        if (lowerLid > 0.02) {
+          ctx.fillStyle = "#000000";
+          ctx.fillRect(-w * 0.65, effH * (0.5 - lowerLid), w * 1.3, effH * lowerLid + 6);
+        }
+      }
+
+      ctx.restore();
+    }
+
+    function drawVoiceVisuals(w, h, baseEyeSize, color, glowColor, now) {
+      const mouthY = h * 0.5 + baseEyeSize * 0.86;
+      const cx = w * 0.5;
+
+      if (voiceStatus === "connected" && voiceMode === "speaking") {
+        // Lively audio-reactive waveform mouth
+        const bars = 9;
+        const barSpacing = Math.max(12, baseEyeSize * 0.14);
+        const totalW = (bars - 1) * barSpacing;
+        const vol = Math.max(0.14, eyeState.outVol);
+
+        ctx.save();
+        ctx.fillStyle = color;
+        ctx.shadowColor = glowColor;
+        ctx.shadowBlur = 16;
+
+        for (let i = 0; i < bars; i++) {
+          const distFromCenter = Math.abs(i - (bars - 1) / 2) / ((bars - 1) / 2);
+          const bell = 1 - distFromCenter * 0.68;
+          const wave = 0.55 + 0.45 * Math.sin(now * 0.015 + i * 1.05);
+          const barH = Math.max(6, baseEyeSize * 0.46 * vol * bell * wave);
+          const barW = Math.max(6, barSpacing * 0.48);
+          const bx = cx - totalW / 2 + i * barSpacing - barW / 2;
+          const by = mouthY - barH / 2;
+          drawRoundedRect(bx, by, barW, barH, barW / 2);
+          ctx.fill();
+        }
+        ctx.restore();
+      } else if (voiceStatus === "connected" && !isMuted) {
+        // Subtle glowing listening ring/dot
+        const pulse = 0.5 + 0.5 * Math.sin(now * 0.005);
+        const inBoost = eyeState.inVol * 18;
+        const r = 6 + pulse * 3 + inBoost * 0.4;
+        ctx.save();
+        ctx.strokeStyle = glowColor;
+        ctx.globalAlpha = 0.35 + pulse * 0.35;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(cx, mouthY, r + 6 + inBoost * 0.4, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.fillStyle = color;
+        ctx.globalAlpha = 0.85;
+        ctx.shadowColor = glowColor;
+        ctx.shadowBlur = 14;
+        ctx.beginPath();
+        ctx.arc(cx, mouthY, Math.max(4, r * 0.55), 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      } else if (currentExpression === "thinking") {
+        // Gentle floating thought dots
+        ctx.save();
+        ctx.fillStyle = color;
+        for (let i = 0; i < 3; i++) {
+          const p = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(now * 0.005 - i * 0.9));
+          ctx.globalAlpha = p * 0.8;
+          ctx.beginPath();
+          ctx.arc(cx + (i - 1) * 18, mouthY, 4 + i * 0.8, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+    }
+
+    // Main 60fps render loop
+    let lastTime = performance.now();
+    function render(now) {
+      const dt = Math.min(0.05, (now - lastTime) / 1000);
+      lastTime = now;
+      const smooth = 1 - Math.exp(-dt * 9.5);
+
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      const isLandscape = w >= h;
+
+      // Pure #000000 AMOLED clear
+      ctx.fillStyle = "#000000";
+      ctx.fillRect(0, 0, w, h);
+
+      // Audio volume sampling
+      let targetOut = 0;
+      let targetIn = 0;
+      if (conversation && voiceStatus === "connected") {
+        try {
+          targetOut = conversation.getOutputVolume ? conversation.getOutputVolume() : 0;
+          targetIn = conversation.getInputVolume ? conversation.getInputVolume() : 0;
+        } catch (e) {}
+        if (voiceMode === "speaking" && targetOut < 0.05) {
+          // Gentle fallback animation if WebRTC output volume isn't exposed on a device
+          targetOut = 0.25 + 0.25 * Math.abs(Math.sin(now * 0.011));
+        }
+      }
+      eyeState.outVol = lerp(eyeState.outVol, targetOut, 1 - Math.exp(-dt * 18));
+      eyeState.inVol = lerp(eyeState.inVol, targetIn, 1 - Math.exp(-dt * 14));
+
+      // Random natural blinking
+      if (now >= eyeState.nextBlinkAt && currentExpression !== "sleepy" && currentExpression !== "happy") {
+        eyeState.blink = 1;
+        const doubleBlink = Math.random() < 0.18;
+        eyeState.nextBlinkAt = now + (doubleBlink ? 260 : 2400 + Math.random() * 3400);
+      } else {
+        eyeState.blink = lerp(eyeState.blink, 0, 1 - Math.exp(-dt * 22));
+      }
+
+      // Subtle idle gaze drift
+      if (now >= eyeState.nextGazeAt) {
+        eyeState.targetGazeX = (Math.random() - 0.5) * 0.7;
+        eyeState.targetGazeY = (Math.random() - 0.5) * 0.45;
+        eyeState.nextGazeAt = now + 2000 + Math.random() * 2800;
+      }
+
+      const tgt = getExpressionTargets(currentExpression, now);
+      const listenBoost = (voiceStatus === "connected" && voiceMode === "listening" && !isMuted) ? 1.05 : 1.0;
+      const speakBounce = (voiceStatus === "connected" && voiceMode === "speaking") ? eyeState.outVol * 0.09 : 0;
+
+      eyeState.leftW = lerp(eyeState.leftW, tgt.leftW * listenBoost, smooth);
+      eyeState.rightW = lerp(eyeState.rightW, tgt.rightW * listenBoost, smooth);
+      eyeState.leftH = lerp(eyeState.leftH, tgt.leftH * (listenBoost + speakBounce), smooth);
+      eyeState.rightH = lerp(eyeState.rightH, tgt.rightH * (listenBoost + speakBounce), smooth);
+      eyeState.leftTilt = lerp(eyeState.leftTilt, tgt.leftTilt, smooth);
+      eyeState.rightTilt = lerp(eyeState.rightTilt, tgt.rightTilt, smooth);
+      eyeState.upperLid = lerp(eyeState.upperLid, tgt.upperLid, smooth);
+      eyeState.lowerLid = lerp(eyeState.lowerLid, tgt.lowerLid, smooth);
+      eyeState.happyAmt = lerp(eyeState.happyAmt, tgt.happyAmt, smooth);
+      eyeState.heartAmt = lerp(eyeState.heartAmt, tgt.heartAmt, smooth);
+      eyeState.r = lerp(eyeState.r, tgt.r, smooth);
+      eyeState.g = lerp(eyeState.g, tgt.g, smooth);
+      eyeState.b = lerp(eyeState.b, tgt.b, smooth);
+
+      const gxTarget = eyeState.targetGazeX * 0.65 + tgt.gazeBiasX;
+      const gyTarget = eyeState.targetGazeY * 0.65 + tgt.gazeBiasY;
+      eyeState.gazeX = lerp(eyeState.gazeX, gxTarget, 1 - Math.exp(-dt * 4.5));
+      eyeState.gazeY = lerp(eyeState.gazeY, gyTarget, 1 - Math.exp(-dt * 4.5));
+
+      const act = computeActionOffset(now);
+      const breathe = 1 + 0.018 * Math.sin(now * 0.0022);
+
+      // Responsive geometry tailored for 6.5" AMOLED in both landscape & portrait
+      const baseEyeW = isLandscape ? Math.min(w * 0.21, h * 0.42) : Math.min(w * 0.30, h * 0.20);
+      const baseEyeH = baseEyeW * 1.18;
+      const eyeGap = isLandscape ? baseEyeW * 1.52 : baseEyeW * 1.36;
+
+      const gazePxX = eyeState.gazeX * baseEyeW * 0.24;
+      const gazePxY = eyeState.gazeY * baseEyeH * 0.18;
+      const speakY = -speakBounce * baseEyeH * 0.5;
+
+      const centerX = w * 0.5 + gazePxX + act.dx;
+      const centerY = h * (isLandscape ? 0.46 : 0.44) + gazePxY + act.dy + speakY;
+
+      const color = `rgb(${Math.round(eyeState.r)}, ${Math.round(eyeState.g)}, ${Math.round(eyeState.b)})`;
+      const glowColor = `rgba(${Math.round(eyeState.r)}, ${Math.round(eyeState.g)}, ${Math.round(eyeState.b)}, 0.72)`;
+
+      ctx.save();
+      ctx.translate(centerX, centerY);
+      ctx.rotate(act.rot);
+      ctx.scale(act.scale * breathe, act.scale * breathe);
+
+      drawSingleEye(
+        -eyeGap * 0.5, 0,
+        baseEyeW * eyeState.leftW, baseEyeH * eyeState.leftH,
+        eyeState.leftTilt, color, glowColor,
+        eyeState.happyAmt, eyeState.heartAmt,
+        eyeState.upperLid, eyeState.lowerLid,
+        eyeState.blink, now
+      );
+      drawSingleEye(
+        eyeGap * 0.5, 0,
+        baseEyeW * eyeState.rightW, baseEyeH * eyeState.rightH,
+        eyeState.rightTilt, color, glowColor,
+        eyeState.happyAmt, eyeState.heartAmt,
+        eyeState.upperLid, eyeState.lowerLid,
+        eyeState.blink, now
+      );
+      ctx.restore();
+
+      drawVoiceVisuals(w, h, baseEyeW, color, glowColor, now);
+
+      requestAnimationFrame(render);
+    }
+
+    // Page load: eyes animate, voice stays OFF (standby) until ▶ Start is pressed.
+    voiceWanted = false;
+    voiceStatus = "disconnected";
+    updateVoiceUI();
+    updateBridgeUI();
+    // Auto-reconnect to the saved bridge if it was connected last time.
+    if (savedBridgeUrl && localStorage.getItem("et_bridge_autoconnect") !== "0") {
+      connectBridge(savedBridgeUrl);
+    }
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && bridgeWanted && !bridgeConnected) {
+        clearBridgeRetry();
+        connectBridge(bridgeUrlInput.value || savedBridgeUrl, true);
+      }
+    });
+    // Keep the settings drawer inside the visible area when the Android keyboard opens.
+    function syncPanelToViewport() {
+      const vv = window.visualViewport;
+      if (!vv) return;
+      const top = Math.max(0, vv.offsetTop || 0);
+      const h = Math.round(vv.height);
+      panel.style.top = top + "px";
+      panel.style.height = h + "px";
+      panel.style.maxHeight = h + "px";
+      panel.style.bottom = "auto";
+    }
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener("resize", syncPanelToViewport);
+      window.visualViewport.addEventListener("scroll", syncPanelToViewport);
+      syncPanelToViewport();
+    }
+    window.addEventListener("resize", syncPanelToViewport);
+    bridgeUrlInput.addEventListener("focus", () => {
+      setTimeout(() => {
+        syncPanelToViewport();
+        bridgeUrlInput.scrollIntoView({ behavior: "smooth", block: "center" });
+      }, 120);
+      setTimeout(() => {
+        syncPanelToViewport();
+        bridgeUrlInput.scrollIntoView({ behavior: "smooth", block: "center" });
+      }, 450);
+    });
+    bridgeUrlInput.addEventListener("blur", () => {
+      setTimeout(() => {
+        const n = normalizeBridgeUrl(bridgeUrlInput.value);
+        if (n) bridgeUrlInput.value = n;
+        syncPanelToViewport();
+      }, 150);
+    });
+
+    requestWakeLock();
+    requestAnimationFrame(render);
+  </script>
+</body>
+</html>
