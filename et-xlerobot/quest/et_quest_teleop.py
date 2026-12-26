@@ -46,12 +46,13 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-VERSION = "et_quest_teleop v4.4 (25.12.2026)"
+VERSION = "et_quest_teleop v5 (26.12.2026)"
 
 LEFT_PORT = "/dev/cu.usbmodem5B790144191"   # Left arm IDs 1..6, Head pan=7 tilt=8
 RIGHT_PORT = "/dev/cu.usbmodem5C940864321"  # Right arm IDs 1..6, Wheels IDs 9..10
 
 IOSSIOSPEED_CANDIDATES = ((0x80045402, "I"), (0x80085402, "Q"))
+IOSSDATALAT = 0x80045400      # macOS _IOW('T', 0, int): USB serial latency timer in microseconds
 BAUD_RATE = 1_000_000
 
 POS_MIN, POS_MAX = 200, 3900
@@ -68,9 +69,22 @@ REG_PRESENT_POSITION = 56
 REG_PRESENT_VOLTAGE = 62
 REG_PRESENT_CURRENT = 69      # 2 bytes LE, magnitude = raw & 0x7FFF, 1 unit = 6.5 mA
 
-GENTLE_ACC = 15
-ARM_GOAL_SPEED = 500          # gentle servo goal speed for teleop
+GENTLE_ACC = 15               # startup / prepare acceleration stays gentle
+# v5: brisk but smooth teleop defaults (Normal preset). 1800 steps/s ~= 158 deg/s.
+ARM_GOAL_SPEED = 1800
+ARM_ACC = 60
 HEAD_GOAL_SPEED = 500
+SPEED_PRESETS = {
+    # name: (label, arm goal speed steps/s, arm acceleration, step limit ticks/s)
+    "sanft": ("Sanft", 700, 30, 1200.0),
+    "normal": ("Normal (v5)", 1800, 60, 2400.0),
+    "schnell": ("Schnell", 2600, 80, 3000.0),
+}
+DEFAULT_SPEED_PRESET = "normal"
+SYNC_START_REG = 41           # Acc(41) + GoalPos(42..43) + GoalTime(44..45) + GoalSpeed(46..47)
+SYNC_DATA_LEN = 7
+READ_TIMEOUT_FAST = 0.008     # v5: short timeout for gripper current/position sensing
+READ_AFTER_WRITE_GUARD_S = 0.0004
 GRIP_SOFT = 380
 GRIP_FULL = 1000
 
@@ -91,6 +105,7 @@ ARM_READY_POSE = {1: 2048, 2: 1450, 3: 2450, 4: 2048, 5: 2048, 6: 2720}   # forw
 PRESET_SPEED = 350
 PRESET_ACC = 15
 PRESET_MAX_STEP = 10          # ticks per 50 Hz control tick (~500 ticks/s)
+PRESET_TICKS_PER_SEC = 500.0   # v5: dt-scaled, parking/ready stay gentle
 TELEMETRY_PATH = "/tmp/et_quest_telemetry.jsonl"
 TELEMETRY_INTERVAL = 0.10
 TELEMETRY_MAX_BYTES = 5 * 1024 * 1024
@@ -114,7 +129,8 @@ IK_GAIN = 0.85                # meters of end-effector motion per meter of hand 
 YAW_TICKS_PER_M = 2000.0      # hand X displacement -> base yaw (ID 1) ticks
 TICKS_PER_M = 2200.0          # legacy reference
 MAX_DELTA = 1200              # max ticks any joint may deviate from its anchor while gripped
-MAX_STEP_PER_TICK = 24        # rate limit per control tick (~50 Hz) => ~1200 ticks/s max
+MAX_STEP_PER_TICK = 24        # legacy v4.4 value (kept for reference)
+MAX_TICKS_PER_SEC = 2400.0    # v5: dt-scaled step limit (~211 deg/s), Normal preset
 WRIST_GAIN = 650.0            # ticks per radian of wrist rotation
 GRIP_THRESHOLD = 0.6
 TRIGGER_THRESHOLD = 0.12
@@ -135,9 +151,10 @@ GRIP_CONTACT_MA = 140.0       # enter contact (~22 raw units)
 GRIP_RELEASE_MA = 90.0        # exit contact (hysteresis)
 GRIP_HOLD_MAX_TRIG = 0.72     # hold-at-contact only in soft mode; above this firmer grip allowed
 GRIP_HOLD_PAST_TICKS = 55     # max closing overshoot past the contact position
-GRIP_SENSE_EVERY = 4          # read current+position every 4th control tick (~12.5 Hz)
+GRIP_SENSE_EVERY = 8          # v5: every 8th tick at ~100 Hz (~12.5 Hz, same as v4.4)
 CURRENT_UNIT_MA = 6.5
-GRIPPER_MAX_STEP = 18         # smooth & responsive gripper open/close rate per tick
+GRIPPER_MAX_STEP = 18         # legacy per 20 ms tick
+GRIPPER_TICKS_PER_SEC = 900.0  # v5: dt-scaled (same speed as v4.4)
 HEAD_TRACK_GAIN = 650.0       # ticks per radian of user head yaw/pitch
 HEAD_PAN_MIN, HEAD_PAN_MAX = 1200, 2900
 HEAD_TILT_MIN, HEAD_TILT_MAX = 1550, 2250   # v4.2: no upper stop, no 90 deg drop onto the phone
@@ -145,14 +162,16 @@ HEAD_TILT_MIN, HEAD_TILT_MAX = 1550, 2250   # v4.2: no upper stop, no 90 deg dro
 # Torque-off in TESTMODUS lets gravity droop the head to ~2400-2500, so never anchor to that reading.
 HEAD_NEUTRAL = {7: 2048, 8: 1850}
 HEAD_ACC = 20
-HEAD_MAX_STEP = 16            # rate limit per control tick for the head
+HEAD_MAX_STEP = 16            # legacy per 20 ms tick
+HEAD_TICKS_PER_SEC = 800.0     # v5: dt-scaled (same speed as v4.4)
 STICK_DEADZONE = 0.15
 WHEEL_MAX = 750
 HEAD_RATE = 450.0             # ticks/s at full stick deflection
 
 WATCHDOG_S = 0.5
 WHEEL_WATCHDOG_S = 0.4
-CONTROL_HZ = 50.0
+CONTROL_HZ = 100.0            # v5: fallback ceiling; a new Quest packet wakes the loop immediately
+MIN_CONTROL_PERIOD = 0.004    # min spacing between control ticks (never saturate the 1 Mbaud bus)
 
 CERT_PATH = "/tmp/et_quest_cert.pem"
 KEY_PATH = "/tmp/et_quest_key.pem"
@@ -196,6 +215,9 @@ class FeetechBus:
         self.name = name
         self.fd = None
         self.sim_regs = {}
+        self.io_lock = threading.RLock()   # v5: serialises access to this bus (state lock is separate)
+        self.last_write_t = 0.0
+        self.low_latency = None
 
     @property
     def is_open(self):
@@ -236,6 +258,12 @@ class FeetechBus:
             else:
                 raise PortError("%s: 1.000.000 Baud konnte nicht gesetzt werden (%s)" % (self.name, "; ".join(errors)))
             termios.tcflush(fd, termios.TCIOFLUSH)
+            # v5: ask macOS for a 1 us USB-serial latency timer (optional, ignored if unsupported)
+            try:
+                fcntl.ioctl(fd, IOSSDATALAT, struct.pack("I", 1))
+                self.low_latency = True
+            except Exception:
+                self.low_latency = False
         except Exception:
             os.close(fd)
             raise
@@ -256,6 +284,16 @@ class FeetechBus:
         return b"\xFF\xFF" + body + bytes([(~sum(body)) & 0xFF])
 
     def write_bytes(self, sid, reg, data):
+        reg = int(reg)
+        if reg in (5, 16):
+            # Safety: never touch STS3215 servo ID (5) or max torque limit (16).
+            log("BLOCKED write to protected register %d (servo %s)" % (reg, sid))
+            return
+        with self.io_lock:
+            self._write_bytes_locked(sid, reg, data)
+
+    def _write_bytes_locked(self, sid, reg, data):
+        # v5: fire-and-forget WRITE, no fixed sleep afterwards.
         if SIM:
             self.sim_regs[(sid, reg)] = bytes(data)
             if reg == REG_GOAL_POSITION and len(data) >= 2:
@@ -267,9 +305,49 @@ class FeetechBus:
             os.write(self.fd, self._packet(sid, 0x03, bytes([reg]) + bytes(data)))
         except OSError:
             return
-        time.sleep(0.002)
+        self.last_write_t = time.perf_counter()
+
+    def build_sync_write(self, entries):
+        """Build a Feetech SYNC_WRITE (0x83) packet for registers 41..47.
+        entries: iterable of (sid, pos, acc, speed). Returns packet bytes."""
+        params = bytearray([SYNC_START_REG, SYNC_DATA_LEN])
+        for sid, pos, acc, speed in entries:
+            acc = max(0, min(254, int(round(acc))))
+            speed = max(0, min(65535, int(round(speed))))
+            params.append(int(sid) & 0xFF)
+            params.append(acc)
+            params += struct.pack("<HHH", clamp_pos(pos), 0, speed)
+        return self._packet(0xFE, 0x83, bytes(params))
+
+    def sync_write_positions(self, entries):
+        """Write goal position (+acc, time=0, speed) for several servos in ONE packet."""
+        entries = list(entries)
+        if not entries:
+            return
+        pkt = self.build_sync_write(entries)
+        with self.io_lock:
+            if SIM:
+                for sid, pos, acc, speed in entries:
+                    data = struct.pack("<HHH", clamp_pos(pos), 0, int(speed))
+                    self.sim_regs[(int(sid), REG_ACCELERATION)] = bytes([int(acc) & 0xFF])
+                    self.sim_regs[(int(sid), REG_GOAL_POSITION)] = data
+                    self.sim_regs[(int(sid), REG_PRESENT_POSITION)] = data[:2]
+                self.sync_packets = getattr(self, "sync_packets", [])
+                self.sync_packets.append(pkt)
+                return
+            if self.fd is None:
+                return
+            try:
+                os.write(self.fd, pkt)
+            except OSError:
+                return
+            self.last_write_t = time.perf_counter()
 
     def read_bytes(self, sid, reg, n, timeout=0.06):
+        with self.io_lock:
+            return self._read_bytes_locked(sid, reg, n, timeout)
+
+    def _read_bytes_locked(self, sid, reg, n, timeout=0.06):
         if SIM:
             if reg == REG_PRESENT_VOLTAGE:
                 return bytes([120])
@@ -279,6 +357,10 @@ class FeetechBus:
         if self.fd is None:
             return None
         try:
+            # v5: tiny read-after-write guard so the previous TX frame has left the bus
+            gap = time.perf_counter() - self.last_write_t
+            if 0.0 <= gap < READ_AFTER_WRITE_GUARD_S:
+                time.sleep(READ_AFTER_WRITE_GUARD_S - gap)
             termios.tcflush(self.fd, termios.TCIFLUSH)
             os.write(self.fd, self._packet(sid, 0x02, bytes([reg, n])))
         except OSError:
@@ -315,9 +397,9 @@ class FeetechBus:
                 return d[0] / 10.0
         return None
 
-    def read_position(self, sid):
+    def read_position(self, sid, timeout=0.06):
         for _ in range(2):
-            d = self.read_bytes(sid, REG_PRESENT_POSITION, 2)
+            d = self.read_bytes(sid, REG_PRESENT_POSITION, 2, timeout)
             if d and len(d) == 2:
                 v = struct.unpack("<H", d)[0]
                 return v & 0x0FFF
@@ -330,7 +412,7 @@ class FeetechBus:
                 return 0.0
             return (struct.unpack("<H", d)[0] & 0x7FFF) * CURRENT_UNIT_MA
         for _ in range(2):
-            d = self.read_bytes(sid, REG_PRESENT_CURRENT, 2)
+            d = self.read_bytes(sid, REG_PRESENT_CURRENT, 2, READ_TIMEOUT_FAST)
             if d and len(d) == 2:
                 return (struct.unpack("<H", d)[0] & 0x7FFF) * CURRENT_UNIT_MA
         return None
@@ -517,6 +599,26 @@ class Teleop:
         self.preset = None            # "ready" | "park" while a pose move is slewing
         self.preset_head = False
         self.last_telemetry = 0.0
+        # v5 low-latency state
+        self.wake_cv = threading.Condition()
+        self.input_seq = 0
+        self.seen_seq = 0
+        self.last_rx_mono = None
+        self.hw_epoch = 0             # incremented whenever motion must stop
+        self.speed_preset = DEFAULT_SPEED_PRESET
+        self.arm_speed = SPEED_PRESETS[DEFAULT_SPEED_PRESET][1]
+        self.arm_acc = SPEED_PRESETS[DEFAULT_SPEED_PRESET][2]
+        self.arm_step_rate = SPEED_PRESETS[DEFAULT_SPEED_PRESET][3]
+        self.dt_ctrl = 1.0 / CONTROL_HZ
+        self._last_loop = 0.0
+        self._tick_times = []
+        self.latency = {"rx_to_serial_ms": None, "serial_write_ms": None, "control_hz": 0.0}
+        self._lat_rx = []
+        self._lat_wr = []
+        self.workers = {}
+        for side in ("left", "right"):
+            w = _BusWorker("bus-" + side)
+            self.workers[side] = w
 
     # ---- helpers
     def bus(self, side):
@@ -534,10 +636,9 @@ class Teleop:
     def probe_voltage(self):
         """Read-only: open ports briefly, read reg 62, close. Never writes."""
         if self.live_hw:
-            with self.lock:
-                if self.live_hw:
-                    self._read_volts_live()
-                    return
+            # v5: voltage reads are serial I/O -> do not hold the state lock
+            self._read_volts_live()
+            return
         if not self.probe_lock.acquire(False):
             return
         try:
@@ -563,7 +664,8 @@ class Teleop:
                 finally:
                     with self.lock:
                         if not self.live_hw:
-                            bus.close()
+                            with bus.io_lock:
+                                bus.close()
             with self.lock:
                 if not self.live_hw:
                     self.volts = res
@@ -587,7 +689,18 @@ class Teleop:
 
     # ---- safe stop
     def safe_stop_hw(self):
-        """Wheels 0 + torque off on all servos, restore gripper torque limit, close ports."""
+        """Wheels 0 + torque off on all servos, restore gripper torque limit, close ports.
+        v5: caller must NOT hold self.lock; both bus io_locks are held so no motion
+        write can slip in between/after the stop writes."""
+        try:
+            with self.left.io_lock:
+                with self.right.io_lock:
+                    self._safe_stop_hw_locked()
+        finally:
+            with self.lock:
+                self._safe_stop_reset_state()
+
+    def _safe_stop_hw_locked(self):
         try:
             if self.right.is_open:
                 for _ in range(2):
@@ -605,6 +718,8 @@ class Teleop:
         finally:
             self.left.close()
             self.right.close()
+
+    def _safe_stop_reset_state(self):
             self.live_hw = False
             self.wheels = (0, 0)
             self.wheels_active = False
@@ -628,18 +743,47 @@ class Teleop:
     def stop_to_test(self, reason):
         with self.lock:
             was_live = self.mode == "live" or self.live_hw
-            if self.live_hw:
-                self.safe_stop_hw()
+            do_hw = self.live_hw
+            self.hw_epoch += 1
             self.mode = "test"
-            if was_live:
+        if do_hw:
+            self.safe_stop_hw()
+        if was_live:
+            with self.lock:
                 self.note("STOPP (%s): Raeder = 0, Drehmoment aus. Zurueck im TESTMODUS." % reason)
 
     def estop(self, reason="NOT-AUS"):
         with self.lock:
-            if self.live_hw:
-                self.safe_stop_hw()
+            do_hw = self.live_hw
+            self.hw_epoch += 1
             self.mode = "test"
+        if do_hw:
+            self.safe_stop_hw()
+        with self.lock:
             self.note("NOT-AUS (%s): Raeder = 0, Drehmoment auf allen Servos aus." % reason)
+
+    def motion_allowed(self, epoch):
+        return self.hw_epoch == epoch and self.live_hw and self.mode == "live"
+
+    def set_speed_preset(self, name):
+        key = str(name or "").strip().lower()
+        alias = {"sanft": "sanft", "soft": "soft", "gentle": "sanft", "normal": "normal", "v5": "normal",
+                 "schnell": "schnell", "fast": "schnell"}
+        key = alias.get(key)
+        if key == "soft":
+            key = "sanft"
+        if key not in SPEED_PRESETS:
+            return False
+        label, speed, acc, rate = SPEED_PRESETS[key]
+        with self.lock:
+            changed = key != self.speed_preset
+            self.speed_preset = key
+            self.arm_speed = speed
+            self.arm_acc = acc
+            self.arm_step_rate = rate
+            if changed:
+                self.note("Tempo: %s (Arm-Servo %d Schritte/s, Beschleunigung %d)." % (label, speed, acc))
+        return True
 
     # ---- live activation
     def go_live(self):
@@ -653,93 +797,135 @@ class Teleop:
                 self.probe_lock.release()
 
     def _go_live_locked(self):
+        # v5: serial I/O happens without holding self.lock (bus io_locks serialise the ports).
         with self.lock:
             if self.mode == "live":
                 return True
-            present = self.ports_present()
-            if not (present["left"] and present["right"]):
-                missing = [n for s, n in (("left", "links"), ("right", "rechts")) if not present[s]]
+            epoch0 = self.hw_epoch
+        present = self.ports_present()
+        if not (present["left"] and present["right"]):
+            missing = [n for s, n in (("left", "links"), ("right", "rechts")) if not present[s]]
+            with self.lock:
                 self.note("LIVE nicht moeglich: USB-Board %s nicht gefunden. %s" % ("/".join(missing), POWER_HINT))
-                return False
-            try:
+            return False
+        try:
+            with self.left.io_lock:
                 self.left.open()
+            with self.right.io_lock:
                 self.right.open()
-            except PortError as e:
+        except PortError as e:
+            with self.left.io_lock:
                 self.left.close()
+            with self.right.io_lock:
                 self.right.close()
+            with self.lock:
                 self.note("LIVE nicht moeglich: %s" % e)
-                return False
+            return False
+        with self.lock:
             self.live_hw = True
-            self._read_volts_live()
-            bad = []
-            for side, name in (("left", "Links"), ("right", "Rechts")):
-                v = self.volts.get(side)
-                if v is None:
-                    bad.append("%s: kein Servo antwortet" % name)
-                elif v < MIN_VOLTAGE:
-                    bad.append("%s: nur %.1f V" % (name, v))
-            if bad:
-                self.safe_stop_hw()
-                left_silent = self.volts.get("left") is None
-                right_ok = isinstance(self.volts.get("right"), (int, float)) and self.volts.get("right") >= MIN_VOLTAGE
-                if left_silent and right_ok:
-                    hint = ("Das rechte Board hat %.1f V, die Anker SOLIX ist also an. "
-                            "Bitte das Stromkabel / die 12-V-Versorgung des LINKEN Waveshare-Boards pruefen."
-                            % self.volts.get("right"))
-                else:
-                    hint = POWER_HINT
+        # Voltage check (reg 62) BEFORE anything can move.
+        self._read_volts_live()
+        bad = []
+        for side, name in (("left", "Links"), ("right", "Rechts")):
+            v = self.volts.get(side)
+            if v is None:
+                bad.append("%s: kein Servo antwortet" % name)
+            elif v < MIN_VOLTAGE:
+                bad.append("%s: nur %.1f V" % (name, v))
+        if bad:
+            with self.lock:
+                self.hw_epoch += 1
+            self.safe_stop_hw()
+            left_silent = self.volts.get("left") is None
+            right_ok = isinstance(self.volts.get("right"), (int, float)) and self.volts.get("right") >= MIN_VOLTAGE
+            if left_silent and right_ok:
+                hint = ("Das rechte Board hat %.1f V, die Anker SOLIX ist also an. "
+                        "Bitte das Stromkabel / die 12-V-Versorgung des LINKEN Waveshare-Boards pruefen."
+                        % self.volts.get("right"))
+            else:
+                hint = POWER_HINT
+            with self.lock:
                 self.note("LIVE nicht moeglich: Spannung fehlt (%s). %s" % ("; ".join(bad), hint))
-                return False
-            # Read current positions; nothing is energised until GRIP / trigger / stick is used.
-            for a in self.arms.values():
-                a.engaged = False
-                a.anchor_theta = None
-                a.anchor_rz = None
-                a.grip_prev = False
-                a.gripper_enabled = False
-                a.gripper_open_pos = None
-                a.gripper_anchor = None
-                a.gripper_soft = False
-                a.grip_cmd = None
-            for hid in (7, 8):
-                self.head[hid] = self.left.read_position(hid)
-            self.head_user_anchor = None
-            self.head_robot_anchor = None
-            self.head_trim = [0.0, 0.0]
-            self.head_enabled = False
-            self.mode = "live"
-            self.preset = None
-            self.preset_head = False
-            self.last_packet = time.time()
-            self.note("LIVE-STEUERUNG aktiv. Arme folgen nur, solange GRIP gehalten wird.")
-            return True
+            return False
+        # Read current positions; nothing is energised until GRIP / trigger / stick is used.
+        heads = {}
+        for hid in (7, 8):
+            heads[hid] = self.left.read_position(hid)
+        with self.lock:
+            if self.hw_epoch != epoch0 or not self.live_hw:
+                aborted = True
+            else:
+                aborted = False
+                for a in self.arms.values():
+                    a.engaged = False
+                    a.anchor_theta = None
+                    a.anchor_rz = None
+                    a.grip_prev = False
+                    a.gripper_enabled = False
+                    a.gripper_open_pos = None
+                    a.gripper_anchor = None
+                    a.gripper_soft = False
+                    a.grip_cmd = None
+                for hid in (7, 8):
+                    self.head[hid] = heads[hid]
+                self.head_user_anchor = None
+                self.head_robot_anchor = None
+                self.head_trim = [0.0, 0.0]
+                self.head_enabled = False
+                self.mode = "live"
+                self.preset = None
+                self.preset_head = False
+                self.last_packet = time.time()
+                self.note("LIVE-STEUERUNG aktiv. Arme folgen nur, solange GRIP gehalten wird.")
+        if aborted:
+            self.safe_stop_hw()
+            return False
+        return True
 
     # ---- input processing (called for every WS packet)
-    def handle_input(self, conn, msg):
+    def handle_input(self, conn, msg, rx_mono=None):
         now = time.time()
+        if rx_mono is None:
+            rx_mono = time.perf_counter()
+        spd = msg.get("speed")
+        if spd is not None:
+            self.set_speed_preset(spd)
+        stop_call = None
         with self.lock:
             if self.owner is not None and self.owner is not conn:
                 return
             self.owner = conn
             self.last_packet = now
             self.last_input = msg
+            self.last_rx_mono = rx_mono
             cmd = msg.get("cmd")
             if cmd == "estop":
-                self.estop("Quest")
-                return
-            if cmd == "test":
-                self.stop_to_test("Quest")
-                return
-            if cmd == "live":
-                self.go_live()
-                return
-            if cmd in ("ready", "park"):
+                stop_call = ("estop", "Quest")
+            elif cmd == "test":
+                stop_call = ("test", "Quest")
+            elif cmd == "live":
+                pass
+            elif cmd in ("ready", "park"):
                 self.start_preset(cmd)
-                return
-            if msg.get("session_end"):
+            elif isinstance(cmd, str) and cmd.startswith("speed_"):
+                pass
+            elif msg.get("session_end"):
                 if self.mode == "live" or self.live_hw:
-                    self.stop_to_test("VR-Session beendet")
-                return
+                    stop_call = ("test", "VR-Session beendet")
+        if isinstance(cmd, str) and cmd.startswith("speed_"):
+            self.set_speed_preset(cmd[6:])
+        # v5: wake the control loop immediately (no waiting for the next 10 ms tick)
+        with self.wake_cv:
+            self.input_seq += 1
+            self.wake_cv.notify()
+        if cmd == "live":
+            self.go_live()
+            return
+        if stop_call:
+            if stop_call[0] == "estop":
+                self.estop(stop_call[1])
+            else:
+                self.stop_to_test(stop_call[1])
 
     def start_preset(self, name):
         """Queue a gentle per-tick pose move (called with self.lock held). LIVE only."""
@@ -754,9 +940,11 @@ class Teleop:
         self.note("Arbeits-Pose wird angefahren ..." if name == "ready" else "Startpose wird angefahren ...")
         return True
 
-    def _slew_presets(self):
+    def _slew_presets(self, epoch=None, pending=None):
         pose = ARM_READY_POSE if self.preset == "ready" else ARM_START_POSE
         done = True
+        dt = self.dt_ctrl
+        pstep = max(1.0, PRESET_TICKS_PER_SEC * dt)
         for side in ("left", "right"):
             a = self.arms[side]
             bus = self.bus(side)
@@ -767,10 +955,13 @@ class Teleop:
                     if p is None:
                         return   # try again next tick
                     cur[sid] = p
-                for sid in range(1, 7):
-                    bus.prepare_position_servo(sid, PRESET_SPEED)
-                    bus.write_bytes(sid, REG_ACCELERATION, bytes([PRESET_ACC]))
-                bus.write_u16(6, REG_TORQUE_LIMIT, GRIP_FULL)
+                with bus.io_lock:
+                    if epoch is not None and not self.motion_allowed(epoch):
+                        return
+                    for sid in range(1, 7):
+                        bus.prepare_position_servo(sid, PRESET_SPEED)
+                        bus.write_bytes(sid, REG_ACCELERATION, bytes([PRESET_ACC]))
+                    bus.write_u16(6, REG_TORQUE_LIMIT, GRIP_FULL)
                 a.cmd = dict(cur)
                 a.grip_cmd = cur[6]
                 a.gripper_enabled = True
@@ -782,22 +973,25 @@ class Teleop:
                 prev = a.cmd.get(sid, tgt)
                 if abs(tgt - prev) < 1:
                     continue
-                step = max(-PRESET_MAX_STEP, min(PRESET_MAX_STEP, tgt - prev))
+                step = max(-pstep, min(pstep, tgt - prev))
                 new = clamp_pos(prev + step)
-                bus.move_to(sid, new, PRESET_SPEED)
+                if pending is not None:
+                    pending[side][sid] = (new, PRESET_ACC, PRESET_SPEED)
+                else:
+                    bus.move_to(sid, new, PRESET_SPEED)
                 a.cmd[sid] = new
                 if sid == 6:
                     a.grip_cmd = new
                 if abs(tgt - new) >= 1:
                     done = False
         if self.preset_head:
-            self._enable_head()
+            self._enable_head(epoch)
             for hid in (7, 8):
                 if self.head[hid] is None:
                     self.head[hid] = HEAD_NEUTRAL[hid]
             before = dict(self.head)
-            self._slew_head(7, HEAD_NEUTRAL[7], HEAD_PAN_MIN, HEAD_PAN_MAX)
-            self._slew_head(8, HEAD_NEUTRAL[8], HEAD_TILT_MIN, HEAD_TILT_MAX)
+            self._slew_head(7, HEAD_NEUTRAL[7], HEAD_PAN_MIN, HEAD_PAN_MAX, pending)
+            self._slew_head(8, HEAD_NEUTRAL[8], HEAD_TILT_MIN, HEAD_TILT_MAX, pending)
             if abs(self.head[7] - HEAD_NEUTRAL[7]) >= 1 or abs(self.head[8] - HEAD_NEUTRAL[8]) >= 1:
                 done = False
             # keep head anchor consistent so tracking resumes from neutral
@@ -846,17 +1040,30 @@ class Teleop:
             pass
 
     def disconnect(self, conn):
+        do_stop = False
         with self.lock:
             if self.owner is conn:
                 self.owner = None
                 self.last_input = None
                 if self.mode == "live" or self.live_hw:
-                    self.stop_to_test("Verbindung getrennt")
+                    do_stop = True
+        if do_stop:
+            self.stop_to_test("Verbindung getrennt")
 
     # ---- control loop
     def control_loop(self):
         period = 1.0 / CONTROL_HZ
         while not STOP.is_set():
+            # v5: event-driven. Wake as soon as a Quest packet arrives, else every 10 ms.
+            with self.wake_cv:
+                if self.input_seq == self.seen_seq:
+                    self.wake_cv.wait(period)
+                self.seen_seq = self.input_seq
+            if self._last_loop:
+                gap = time.perf_counter() - self._last_loop
+                if gap < MIN_CONTROL_PERIOD:
+                    time.sleep(MIN_CONTROL_PERIOD - gap)
+            self._last_loop = time.perf_counter()
             t0 = time.time()
             try:
                 self.tick(t0)
@@ -866,25 +1073,36 @@ class Teleop:
                     self.estop("interner Fehler")
                 except Exception:
                     pass
-            dt = time.time() - t0
-            STOP.wait(max(0.002, period - dt))
+            self._note_hz(self._last_loop)
+
+    def _note_hz(self, t):
+        self._tick_times.append(t)
+        while self._tick_times and t - self._tick_times[0] > 1.0:
+            self._tick_times.pop(0)
+        hz = float(len(self._tick_times))
+        self.latency["control_hz"] = round(hz, 1)
 
     def tick(self, now):
+        """v5: self.lock is held only for short state snapshots/updates, never during serial I/O."""
         with self.lock:
-            dt = min(0.1, max(0.0, now - self.last_tick))
+            dt = min(0.05, max(0.0, now - self.last_tick))
+            if dt <= 0.0:
+                dt = 1.0 / CONTROL_HZ
             self.last_tick = now
-            if self.mode != "live":
+            self.dt_ctrl = dt
+            if self.mode != "live" or not self.live_hw:
                 return
             age = now - self.last_packet
             if age > WATCHDOG_S or self.owner is None:
-                self.stop_to_test("Watchdog: keine Daten seit %.1f s" % age)
-                return
+                stop_reason = "Watchdog: keine Daten seit %.1f s" % age
+            else:
+                stop_reason = None
+            wheel_stale = age > WHEEL_WATCHDOG_S
             msg = self.last_input or {}
-            if age > WHEEL_WATCHDOG_S:
-                self._drive(0.0, 0.0)
-                return
-            if self.preset:
-                # GRIP on either controller cancels the pose move and hands control back.
+            rx_mono = self.last_rx_mono
+            epoch = self.hw_epoch
+            preset_active = False
+            if stop_reason is None and not wheel_stale and self.preset:
                 cancel = False
                 for side in ("left", "right"):
                     c = self._ctrl(msg, side)
@@ -896,21 +1114,86 @@ class Teleop:
                     for a in self.arms.values():
                         a.preset_prepared = False
                 else:
-                    self._slew_presets()
-                    self._wheels(msg)
-                    self._telemetry(now, msg)
-                    return
-            self._arms_and_grippers(msg, dt)
-            self._wheels(msg)
-            self._head(msg, dt)
+                    preset_active = True
+        if stop_reason:
+            self.stop_to_test(stop_reason)
+            return
+        if wheel_stale:
+            self._drive(0.0, 0.0, epoch)
+            return
+        pending = {"left": {}, "right": {}}
+        if preset_active:
+            self._slew_presets(epoch, pending)
+            self._flush_pending(pending, epoch, rx_mono)
+            self._wheels(msg, epoch)
+            with self.lock:
+                self._telemetry(now, msg)
+            return
+        self._arms_and_grippers(msg, dt, epoch, pending)
+        self._head(msg, dt, epoch, pending)
+        self._flush_pending(pending, epoch, rx_mono)
+        self._wheels(msg, epoch)
+        with self.lock:
             self._telemetry(now, msg)
+
+    def _run_buses(self, jobs):
+        """Run per-bus jobs in parallel and wait for both."""
+        submitted = []
+        inline = []
+        for side, fn in jobs.items():
+            if fn is None:
+                continue
+            w = self.workers.get(side)
+            if w is None:
+                inline.append(fn)
+            else:
+                w.submit(fn)
+                submitted.append(w)
+        for fn in inline:
+            fn()
+        for w in submitted:
+            w.wait()
+
+    def _flush_pending(self, pending, epoch, rx_mono):
+        jobs = {}
+        t_start = time.perf_counter()
+        for side in ("left", "right"):
+            entries = pending.get(side) or {}
+            if not entries:
+                jobs[side] = None
+                continue
+            bus = self.bus(side)
+            items = [(sid, v[0], v[1], v[2]) for sid, v in sorted(entries.items())]
+
+            def job(bus=bus, items=items):
+                with bus.io_lock:
+                    if not self.motion_allowed(epoch):
+                        return
+                    bus.sync_write_positions(items)
+            jobs[side] = job
+        if jobs.get("left") is None and jobs.get("right") is None:
+            return
+        self._run_buses(jobs)
+        t_end = time.perf_counter()
+        wr_ms = (t_end - t_start) * 1000.0
+        self._lat_wr.append(wr_ms)
+        if len(self._lat_wr) > 50:
+            self._lat_wr.pop(0)
+        self.latency["serial_write_ms"] = round(sum(self._lat_wr) / len(self._lat_wr), 2)
+        if rx_mono is not None:
+            rx_ms = (t_end - rx_mono) * 1000.0
+            if 0.0 <= rx_ms < 5000.0:
+                self._lat_rx.append(rx_ms)
+                if len(self._lat_rx) > 50:
+                    self._lat_rx.pop(0)
+                self.latency["rx_to_serial_ms"] = round(sum(self._lat_rx) / len(self._lat_rx), 2)
 
     @staticmethod
     def _ctrl(msg, side):
         c = msg.get(side)
         return c if isinstance(c, dict) else None
 
-    def _arms_and_grippers(self, msg, dt):
+    def _arms_and_grippers(self, msg, dt, epoch=None, pending=None):
         for side in ("left", "right"):
             a = self.arms[side]
             c = self._ctrl(msg, side)
@@ -929,8 +1212,14 @@ class Teleop:
                         break
                     servo[sid] = p
                 if ok:
-                    for sid in (1, 2, 3, 4, 5):
-                        bus.prepare_position_servo(sid, ARM_GOAL_SPEED)
+                    with bus.io_lock:
+                        if epoch is not None and not self.motion_allowed(epoch):
+                            ok = False
+                        else:
+                            for sid in (1, 2, 3, 4, 5):
+                                bus.prepare_position_servo(sid, self.arm_speed)
+                                bus.write_bytes(sid, REG_ACCELERATION, bytes([int(self.arm_acc)]))
+                if ok:
                     a.anchor_p = tuple(float(v) for v in c["p"][:3])
                     a.anchor_q = q_norm(tuple(float(v) for v in c["q"][:4]))
                     a.anchor_servo = servo
@@ -954,10 +1243,10 @@ class Teleop:
                 a.engaged = False   # hold last position (torque stays on until STOP/watchdog)
                 log("%s arm released (holding)" % side)
             if a.engaged:
-                self._follow(a, c, bus)
+                self._follow(a, c, bus, dt, pending)
             # gripper via trigger (always active in LIVE; default OPEN, squeeze closes, release opens)
             trig = float(c.get("trigger", 0.0)) if c else 0.0
-            self._gripper(a, bus, trig)
+            self._gripper(a, bus, trig, dt, epoch, pending)
 
     @staticmethod
     def _user_heading(msg):
@@ -1014,19 +1303,25 @@ class Teleop:
             5: a.anchor_servo[5] + sgn["j5_roll"] * roll * WRIST_GAIN,
         }
 
-    def _follow(self, a, c, bus):
+    def _follow(self, a, c, bus, dt=None, pending=None):
+        if dt is None:
+            dt = self.dt_ctrl
         p = tuple(float(v) for v in c["p"][:3])
         q = q_norm(tuple(float(v) for v in c["q"][:4]))
         targets = self._compute_ik_targets(a, p, q)
+        step_lim = max(1.0, self.arm_step_rate * dt)   # v5: dt-scaled step limit
         for sid, tgt in targets.items():
             base = a.anchor_servo[sid]
             tgt = max(base - MAX_DELTA, min(base + MAX_DELTA, tgt))
             tgt = clamp_pos(tgt)
             prev = a.cmd.get(sid, base)
-            step = max(-MAX_STEP_PER_TICK, min(MAX_STEP_PER_TICK, tgt - prev))
+            step = max(-step_lim, min(step_lim, tgt - prev))
             new = clamp_pos(prev + step)
             if abs(new - prev) >= 1:
-                bus.move_to(sid, new, ARM_GOAL_SPEED)
+                if pending is not None:
+                    pending[a.side][sid] = (new, self.arm_acc, self.arm_speed)
+                else:
+                    bus.move_to(sid, new, self.arm_speed)
             a.cmd[sid] = new
 
     @staticmethod
@@ -1041,17 +1336,22 @@ class Teleop:
         a.grip_present_pos = None
         a.grip_contact_pos = None
 
-    def _gripper(self, a, bus, trig):
+    def _gripper(self, a, bus, trig, dt=None, epoch=None, pending=None):
+        if dt is None:
+            dt = self.dt_ctrl
         # v4.2: default OPEN. On the first LIVE control tick enable torque on ID 6 and
         # smoothly open the gripper to GRIP_OPEN_POS, starting from its real current position.
         if not a.gripper_enabled:
             cur = bus.read_position(6)
             if cur is None:
                 return
-            bus.write_u16(6, REG_TORQUE_LIMIT, GRIP_FULL)
-            bus.prepare_position_servo(6, GRIPPER_SPEED)
-            bus.write_bytes(6, REG_ACCELERATION, bytes([GRIPPER_ACC]))
-            bus.write_u16(6, REG_TORQUE_LIMIT, GRIP_FULL)
+            with bus.io_lock:
+                if epoch is not None and not self.motion_allowed(epoch):
+                    return
+                bus.write_u16(6, REG_TORQUE_LIMIT, GRIP_FULL)
+                bus.prepare_position_servo(6, GRIPPER_SPEED)
+                bus.write_bytes(6, REG_ACCELERATION, bytes([GRIPPER_ACC]))
+                bus.write_u16(6, REG_TORQUE_LIMIT, GRIP_FULL)
             a.gripper_soft = False
             a.gripper_enabled = True
             a.gripper_open_pos = GRIP_OPEN_POS
@@ -1075,7 +1375,7 @@ class Teleop:
             a.grip_sense_tick += 1
             if a.grip_sense_tick % GRIP_SENSE_EVERY == 1 % GRIP_SENSE_EVERY or a.grip_present_pos is None:
                 ma = bus.read_current_ma(6)
-                pos = bus.read_position(6)
+                pos = bus.read_position(6, READ_TIMEOUT_FAST)
                 if ma is not None:
                     a.grip_ma = ma if a.grip_ma == 0.0 and not a.grip_contact else 0.5 * a.grip_ma + 0.5 * ma
                 if pos is not None:
@@ -1112,17 +1412,27 @@ class Teleop:
             tgt = GRIP_OPEN_POS
         tgt = clamp_pos(tgt)
         prev = a.grip_cmd if a.grip_cmd is not None else tgt
-        step = max(-GRIPPER_MAX_STEP, min(GRIPPER_MAX_STEP, tgt - prev))
+        gstep = max(1.0, GRIPPER_TICKS_PER_SEC * dt)
+        step = max(-gstep, min(gstep, tgt - prev))
         new = clamp_pos(prev + step)
         # While holding at contact, don't keep pushing the command further closed than the clamp.
         if trig > GRIPPER_TRIGGER_ON and trig <= GRIP_HOLD_MAX_TRIG and a.grip_contact and a.grip_contact_pos is not None and new < tgt:
             new = clamp_pos(tgt)
         if abs(new - prev) >= 1:
-            bus.move_to(6, new, GRIPPER_SPEED)
+            if pending is not None:
+                pending[a.side][6] = (new, GRIPPER_ACC, GRIPPER_SPEED)
+            else:
+                bus.move_to(6, new, GRIPPER_SPEED)
         a.grip_cmd = new
 
-    def _drive(self, fwd, turn):
+    def _drive(self, fwd, turn, epoch=None):
         """fwd > 0 forward, turn > 0 = turn right (clockwise)."""
+        with self.right.io_lock:
+            if epoch is not None and (fwd != 0.0 or turn != 0.0) and not self.motion_allowed(epoch):
+                return
+            self._drive_locked(fwd, turn)
+
+    def _drive_locked(self, fwd, turn):
         if not self.right.is_open:
             return
         v9 = -fwd * WHEEL_MAX - turn * WHEEL_MAX
@@ -1146,13 +1456,13 @@ class Teleop:
         self.right.write_u16(10, REG_GOAL_SPEED, sign_magnitude(v10))
         self.wheels = (v9, v10)
 
-    def _wheels(self, msg):
+    def _wheels(self, msg, epoch=None):
         c = self._ctrl(msg, "left")
         st = c.get("stick") if c else None
         sx, sy = (st[0], st[1]) if st and len(st) >= 2 else (0.0, 0.0)
         fwd = -dz(sy)      # stick up = negative axis = forward
         turn = dz(sx)      # stick right = clockwise
-        self._drive(fwd, turn)
+        self._drive(fwd, turn, epoch)
 
     @staticmethod
     def _head_yaw_pitch(q):
@@ -1175,9 +1485,15 @@ class Teleop:
         except (TypeError, ValueError):
             return None
 
-    def _enable_head(self):
+    def _enable_head(self, epoch=None):
         if self.head_enabled:
             return
+        with self.left.io_lock:
+            if epoch is not None and not self.motion_allowed(epoch):
+                return
+            self._enable_head_locked()
+
+    def _enable_head_locked(self):
         for hid in (7, 8):
             cur = self.left.prepare_position_servo(hid, HEAD_GOAL_SPEED)
             self.left.write_bytes(hid, REG_ACCELERATION, bytes([HEAD_ACC]))
@@ -1185,23 +1501,28 @@ class Teleop:
                 self.head[hid] = cur
         self.head_enabled = True
 
-    def _slew_head(self, hid, target, lo, hi):
+    def _slew_head(self, hid, target, lo, hi, pending=None):
+        hstep = max(1.0, HEAD_TICKS_PER_SEC * self.dt_ctrl)
         target = max(lo, min(hi, target))
         prev = self.head[hid] if self.head[hid] is not None else target
         # If the servo starts outside the safe range (e.g. drooped tilt ~2450 > 2250),
         # walk it back in gently instead of clamping it in a single jump.
         if prev > hi:
-            new = max(hi, prev - HEAD_MAX_STEP)
+            new = max(hi, prev - hstep)
         elif prev < lo:
-            new = min(lo, prev + HEAD_MAX_STEP)
+            new = min(lo, prev + hstep)
         else:
-            step = max(-HEAD_MAX_STEP, min(HEAD_MAX_STEP, target - prev))
+            step = max(-hstep, min(hstep, target - prev))
             new = max(lo, min(hi, prev + step))
+        new = int(round(new))
         if abs(new - prev) >= 1:
-            self.left.move_to(hid, new, HEAD_GOAL_SPEED)
+            if pending is not None:
+                pending["left"][hid] = (new, HEAD_ACC, HEAD_GOAL_SPEED)
+            else:
+                self.left.move_to(hid, new, HEAD_GOAL_SPEED)
         self.head[hid] = new
 
-    def _head(self, msg, dt):
+    def _head(self, msg, dt, epoch=None, pending=None):
         c = self._ctrl(msg, "right")
         st = c.get("stick") if c else None
         sx, sy = (st[0], st[1]) if st and len(st) >= 2 else (0.0, 0.0)
@@ -1221,7 +1542,9 @@ class Teleop:
         tracking = hq is not None and self.head_user_anchor is not None and self.head_robot_anchor is not None
         if not tracking and px == 0.0 and py == 0.0:
             return
-        self._enable_head()
+        self._enable_head(epoch)
+        if epoch is not None and not self.motion_allowed(epoch):
+            return
         if self.head[7] is None:
             self.head[7] = 2048
         if self.head[8] is None:
@@ -1242,15 +1565,15 @@ class Teleop:
             # tilt: look up (dpitch>0) -> ID8 decreases; look down -> ID8 increases
             t7 = self.head_robot_anchor[0] + dyaw * HEAD_TRACK_GAIN + self.head_trim[0]
             t8 = self.head_robot_anchor[1] - dpitch * HEAD_TRACK_GAIN + self.head_trim[1]
-            self._slew_head(7, t7, HEAD_PAN_MIN, HEAD_PAN_MAX)
-            self._slew_head(8, t8, HEAD_TILT_MIN, HEAD_TILT_MAX)
+            self._slew_head(7, t7, HEAD_PAN_MIN, HEAD_PAN_MAX, pending)
+            self._slew_head(8, t8, HEAD_TILT_MIN, HEAD_TILT_MAX, pending)
             return
 
         # no head pose: right stick only, same directions as before
         if px:
-            self._slew_head(7, self.head[7] + px * HEAD_RATE * dt, HEAD_PAN_MIN, HEAD_PAN_MAX)
+            self._slew_head(7, self.head[7] + px * HEAD_RATE * dt, HEAD_PAN_MIN, HEAD_PAN_MAX, pending)
         if py:
-            self._slew_head(8, self.head[8] + py * HEAD_RATE * dt, HEAD_TILT_MIN, HEAD_TILT_MAX)
+            self._slew_head(8, self.head[8] + py * HEAD_RATE * dt, HEAD_TILT_MIN, HEAD_TILT_MAX, pending)
 
     def status(self):
         with self.lock:
@@ -1275,7 +1598,46 @@ class Teleop:
                 "grip_cmd": {sd: self.arms[sd].grip_cmd for sd in ("left", "right")},
                 "age": round(time.time() - self.last_packet, 2) if self.last_packet else None,
                 "cams": read_cam_status_info(),
+                "speed_preset": self.speed_preset,
+                "speed_label": SPEED_PRESETS[self.speed_preset][0],
+                "arm_speed": self.arm_speed,
+                "latency": dict(self.latency),
             }
+
+
+class _BusWorker:
+    """Persistent worker thread for one Waveshare bus (v5 parallel dispatch)."""
+
+    def __init__(self, name):
+        self._cv = threading.Condition()
+        self._fn = None
+        self._done = threading.Event()
+        self._done.set()
+        self.thread = threading.Thread(target=self._run, name=name, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        while True:
+            with self._cv:
+                while self._fn is None:
+                    self._cv.wait()
+                fn = self._fn
+                self._fn = None
+            try:
+                fn()
+            except Exception as e:
+                log("bus worker error: %r" % e)
+            finally:
+                self._done.set()
+
+    def submit(self, fn):
+        self._done.clear()
+        with self._cv:
+            self._fn = fn
+            self._cv.notify()
+
+    def wait(self, timeout=2.0):
+        self._done.wait(timeout)
 
 
 STOP = threading.Event()
@@ -1793,12 +2155,13 @@ def handle_ws(sock, conn_id):
                 with send_lock:
                     ws_send(sock, payload, 0xA)
             elif op == 0x1:
+                rx_mono = time.perf_counter()
                 try:
                     msg = json.loads(payload.decode("utf-8"))
                 except Exception:
                     msg = None
                 if isinstance(msg, dict):
-                    TELEOP_LOCAL.handle_input(conn_id, msg)
+                    TELEOP_LOCAL.handle_input(conn_id, msg, rx_mono)
             now = time.time()
             # ~15 Hz status while LIVE and a trigger is pressed (snappy haptics), else ~5 Hz
             interval = 0.2
@@ -1825,12 +2188,12 @@ def handle_ws(sock, conn_id):
 
 
 # ----------------------------------------------------------------------------- HTTP
-def http_response(sock, code, ctype, body):
+def http_response(sock, code, ctype, body, keep=False):
     if isinstance(body, str):
         body = body.encode("utf-8")
-    reason = {200: "OK", 404: "Not Found", 405: "Method Not Allowed"}.get(code, "OK")
+    reason = {200: "OK", 404: "Not Found", 405: "Method Not Allowed", 503: "Service Unavailable"}.get(code, "OK")
     hdr = ("HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nCache-Control: no-store, no-cache, must-revalidate\r\nPragma: no-cache\r\n"
-           "Connection: close\r\n\r\n" % (code, reason, ctype, len(body)))
+           "Connection: %s\r\n\r\n" % (code, reason, ctype, len(body), "keep-alive" if keep else "close"))
     sock.sendall(hdr.encode("ascii") + body)
 
 
@@ -1851,59 +2214,26 @@ def handle_client(raw, addr, ctx):
     sock = None
     try:
         raw.settimeout(10.0)
-        sock = ctx.wrap_socket(raw, server_side=True)
-        head = read_http_head(sock)
-        if not head:
-            sock.close()
-            return
-        lines = head.split(b"\r\n")
         try:
-            method, target, _ = lines[0].decode("latin-1").split(" ", 2)
-        except ValueError:
-            sock.close()
-            return
-        headers = {}
-        for ln in lines[1:]:
-            if b":" in ln:
-                k, v = ln.split(b":", 1)
-                headers[k.strip().lower().decode("latin-1")] = v.strip().decode("latin-1")
-        path = urlsplit(target).path
-        if (headers.get("upgrade", "").lower() == "websocket" and "sec-websocket-key" in headers):
-            if path != "/ws":
-                http_response(sock, 404, "text/plain", "not found")
+            raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        sock = ctx.wrap_socket(raw, server_side=True)
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        # v5: HTTP/1.1 keep-alive loop (camera preview reuses one TLS connection)
+        served = 0
+        while served < 2000 and not STOP.is_set():
+            head = read_http_head(sock)
+            if not head:
                 sock.close()
                 return
-            key = headers["sec-websocket-key"]
-            accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode("ascii")).digest()).decode("ascii")
-            sock.sendall(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                          "Sec-WebSocket-Accept: %s\r\n\r\n" % accept).encode("ascii"))
-            log("Quest/WebSocket verbunden: %s" % (addr,))
-            handle_ws(sock, sock)
-            log("WebSocket getrennt: %s" % (addr,))
-            return
-        if method != "GET":
-            http_response(sock, 405, "text/plain", "method not allowed")
-        elif path in ("/", "/index.html"):
-            http_response(sock, 200, "text/html; charset=utf-8", PAGE)
-        elif path == "/status":
-            http_response(sock, 200, "application/json", json.dumps(TELEOP.status()))
-        elif path == "/cam.jpg":
-            global LAST_CAM_REQUEST
-            LAST_CAM_REQUEST = time.time()
-            _touch(CAM_DEMAND)
-            data = read_latest_jpeg()
-            if data is None:
-                # give the streamer a moment on the first request
-                deadline = time.time() + 1.6
-                while data is None and time.time() < deadline:
-                    time.sleep(0.15)
-                    data = read_latest_jpeg()
-            if data is None:
-                http_response(sock, 503, "text/plain", "camera unavailable")
-            else:
-                http_response(sock, 200, "image/jpeg", data)
-        else:
-            http_response(sock, 404, "text/plain", "not found")
+            served += 1
+            keep = _serve_http(sock, head, addr)
+            if not keep:
+                break
         sock.close()
     except (ssl.SSLError, OSError, socket.timeout):
         try:
@@ -1917,6 +2247,66 @@ def handle_client(raw, addr, ctx):
         except OSError:
             pass
 
+
+def _client_wants_keep_alive(version, headers):
+    conn = headers.get("connection", "").lower()
+    if "close" in conn:
+        return False
+    if version == "HTTP/1.0":
+        return "keep-alive" in conn
+    return True
+
+
+def _serve_http(sock, head, addr):
+    """Serve one HTTP request. Returns True if the connection may be kept alive."""
+    lines = head.split(b"\r\n")
+    try:
+        method, target, version = lines[0].decode("latin-1").split(" ", 2)
+    except ValueError:
+        return False
+    headers = {}
+    for ln in lines[1:]:
+        if b":" in ln:
+            k, v = ln.split(b":", 1)
+            headers[k.strip().lower().decode("latin-1")] = v.strip().decode("latin-1")
+    keep = _client_wants_keep_alive(version.strip(), headers)
+    path = urlsplit(target).path
+    if (headers.get("upgrade", "").lower() == "websocket" and "sec-websocket-key" in headers):
+        if path != "/ws":
+            http_response(sock, 404, "text/plain", "not found", keep=False)
+            return False
+        key = headers["sec-websocket-key"]
+        accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode("ascii")).digest()).decode("ascii")
+        sock.sendall(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                      "Sec-WebSocket-Accept: %s\r\n\r\n" % accept).encode("ascii"))
+        log("Quest/WebSocket verbunden: %s" % (addr,))
+        handle_ws(sock, sock)
+        log("WebSocket getrennt: %s" % (addr,))
+        return False
+    if method != "GET":
+        http_response(sock, 405, "text/plain", "method not allowed", keep=keep)
+    elif path in ("/", "/index.html"):
+        http_response(sock, 200, "text/html; charset=utf-8", PAGE, keep=keep)
+    elif path == "/status":
+        http_response(sock, 200, "application/json", json.dumps(TELEOP.status()), keep=keep)
+    elif path == "/cam.jpg":
+        global LAST_CAM_REQUEST
+        LAST_CAM_REQUEST = time.time()
+        _touch(CAM_DEMAND)
+        data = read_latest_jpeg()
+        if data is None:
+            # give the streamer a moment on the first request
+            deadline = time.time() + 1.6
+            while data is None and time.time() < deadline:
+                time.sleep(0.15)
+                data = read_latest_jpeg()
+        if data is None:
+            http_response(sock, 503, "text/plain", "camera unavailable", keep=keep)
+        else:
+            http_response(sock, 200, "image/jpeg", data, keep=keep)
+    else:
+        http_response(sock, 404, "text/plain", "not found", keep=keep)
+    return keep
 
 PAGE = r"""<!DOCTYPE html>
 <html lang="de">
@@ -1936,6 +2326,8 @@ PAGE = r"""<!DOCTYPE html>
   #btnLive { background:#1f9d55; }
   #btnTest { background:#555f77; }
   #btnStop { background:#d7263d; font-size:32px; padding:24px 36px; }
+  button.spd { font-size:22px; padding:12px 18px; opacity:0.65; }
+  button.spd.active { opacity:1; outline:4px solid #fff; }
   .test { color:#ffd166; } .live { color:#5dff9b; } .bad { color:#ff6b6b; } .ok { color:#5dff9b; }
   pre { font-size:18px; white-space:pre-wrap; margin:4px 0; }
   #note { font-size:20px; color:#bcd; }
@@ -1948,7 +2340,8 @@ PAGE = r"""<!DOCTYPE html>
 <body>
 <div id="hud">
   <h1>E.T. — Meta Quest 3S Steuerung</h1>
-  <div id="ver" style="font-size:18px;color:#9fb3d1">et_quest_teleop v4.4 (25.12.2026)</div>
+  <div id="ver" style="font-size:18px;color:#9fb3d1">et_quest_teleop v5 (26.12.2026)</div>
+  <div id="lat" style="font-size:18px;color:#9fb3d1">Latenz: –</div>
   <div class="row">
     <div class="card">Verbindung: <span id="conn" class="big bad">nicht verbunden</span></div>
     <div class="card">Modus: <span id="mode" class="big test">TESTMODUS</span></div>
@@ -1963,6 +2356,11 @@ PAGE = r"""<!DOCTYPE html>
     <button id="btnStop">NOT-AUS / STOP</button>
     <button id="btnReady" disabled style="background:#2a7f8f">Arbeits-Pose</button>
     <button id="btnPark" disabled style="background:#7a5fb0">Startpose</button>
+  </div>
+  <div class="row" id="speedRow">
+    <button id="btnSanft" class="spd" data-speed="sanft" style="background:#3d6b4f">Tempo Sanft</button>
+    <button id="btnNormal" class="spd" data-speed="normal" style="background:#2d7ff9">Tempo Normal (v5)</button>
+    <button id="btnSchnell" class="spd" data-speed="schnell" style="background:#b06a2a">Tempo Schnell</button>
   </div>
   <div class="row">
     <div class="card"><b>Linker Controller</b><pre id="cl">–</pre></div>
@@ -2030,6 +2428,13 @@ PAGE = r"""<!DOCTYPE html>
     var msg = status.message || '';
     if (!okp) msg += ' — ' + (status.power_hint || '');
     $('note').textContent = msg + (status.sim ? ' [SIMULATION]' : '');
+    var lat = status.latency || {};
+    if ($('lat')) {
+      var rx = (lat.rx_to_serial_ms === null || lat.rx_to_serial_ms === undefined) ? '–' : Number(lat.rx_to_serial_ms).toFixed(1) + ' ms';
+      var sw = (lat.serial_write_ms === null || lat.serial_write_ms === undefined) ? '–' : Number(lat.serial_write_ms).toFixed(2) + ' ms';
+      $('lat').textContent = 'Latenz Quest→Servo: ' + rx + '   Bus-Schreiben: ' + sw + '   Takt: ' + (lat.control_hz || 0) + ' Hz   Tempo: ' + (status.speed_label || '');
+    }
+    if (status.speed_preset) markSpeed(status.speed_preset);
     var err = $('liveError');
     if (err) {
       var failed = !live && /LIVE nicht moeglich/.test(status.message || '');
@@ -2050,6 +2455,21 @@ PAGE = r"""<!DOCTYPE html>
   $('btnStop').onclick = function(){ sendCmd('estop'); };
   $('btnReady').onclick = function(){ sendCmd('ready'); };
   $('btnPark').onclick = function(){ sendCmd('park'); };
+  var speedChoice = null;
+  try {
+    var qp = new URLSearchParams(location.search).get('speed');
+    if (qp) speedChoice = String(qp).toLowerCase();
+  } catch (e) {}
+  var spdBtns = document.querySelectorAll('button.spd');
+  for (var si = 0; si < spdBtns.length; si++) {
+    spdBtns[si].onclick = function(){ speedChoice = this.getAttribute('data-speed'); sendCmd('speed_' + speedChoice); };
+  }
+  function markSpeed(name){
+    for (var i = 0; i < spdBtns.length; i++) {
+      var on = spdBtns[i].getAttribute('data-speed') === name;
+      spdBtns[i].className = on ? 'spd active' : 'spd';
+    }
+  }
 
   function stickOf(gp){
     if (!gp || !gp.axes) return [0,0];
@@ -2145,10 +2565,13 @@ PAGE = r"""<!DOCTYPE html>
 
   function sendState(){
     if (!ws || ws.readyState !== 1) return;
-    var m = {type:'state', left: local.left, right: local.right, xr: !!session};
+    // v5: latest-frame-wins. If the socket is backed up, skip this pose frame (commands still go out).
+    if (ws.bufferedAmount > 1024 && !pendingCmd && !sessionEnd) return;
+    var m = {type:'state', left: local.left, right: local.right, xr: !!session, tc: Math.round(performance.now())};
     if (headQ) m.head = {q: headQ};
     if (pendingCmd) { m.cmd = pendingCmd; pendingCmd = null; }
     if (sessionEnd) { m.session_end = true; sessionEnd = false; }
+    if (speedChoice) m.speed = speedChoice;
     ws.send(JSON.stringify(m));
   }
   // Heartbeat also outside XR (page buttons, watchdog keep-alive)
@@ -2193,12 +2616,17 @@ PAGE = r"""<!DOCTYPE html>
     hctx.fillStyle = failed ? '#ff6b6b' : (live ? '#5dff9b' : '#ffd166');
     hctx.font = 'bold 22px sans-serif';
     var pill;
+    var lat = status && status.latency ? status.latency : null;
+    var latTxt = '';
+    if (lat && lat.rx_to_serial_ms !== null && lat.rx_to_serial_ms !== undefined) {
+      latTxt = '   ' + Number(lat.rx_to_serial_ms).toFixed(0) + 'ms ' + Math.round(lat.control_hz || 0) + 'Hz';
+    }
     if (failed) {
       var why = (status.message || '').replace(/^LIVE nicht moeglich:\s*/, '');
       pill = '○ TEST · ' + why;
     } else {
       pill = (live ? '● LIVE' : '○ TEST') + '   L ' + vs('left') + '  |  R ' + vs('right') +
-             '   Greifer L ' + gripPct(local.left) + '  R ' + gripPct(local.right);
+             '   Greifer L ' + gripPct(local.left) + '  R ' + gripPct(local.right) + latTxt;
     }
     // Fit the reason into the pill so the headset shows why LIVE stayed off.
     var size = 22;
@@ -2360,8 +2788,11 @@ def main():
         STOP.set()
         try:
             with TELEOP.lock:
-                if TELEOP.live_hw:
-                    TELEOP.safe_stop_hw()
+                TELEOP.hw_epoch += 1
+                TELEOP.mode = "test"
+                do_hw = TELEOP.live_hw
+            if do_hw:
+                TELEOP.safe_stop_hw()
         finally:
             srv.close()
         log("Server beendet.")
