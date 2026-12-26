@@ -45,7 +45,7 @@
    "title": "Humanoid Logbook",
    "intro": "We are teaching a robot arm not just to execute tasks but to **learn** them: **Seeed reBot B601-RS**, **LeRobot**, teleoperation with a leader arm, recording demonstrations and training locally on a Mac mini. This logbook records every working day – mindset, wins, fails and learnings – so you can rebuild it yourself.",
    "status": {
-    "Phase": "Quest 3S WebXR teleoperation running live with 3D IK; telemetry-driven v4.5 tuning next",
+    "Phase": "MCP voice control and camera-guided grasping running; first contact with objects, depth camera and reliable lifting next; Quest teleoperation v5 ready for live testing",
     "Arm": "reBot B601-RS + reBot 102 (leader)",
     "Software": "LeRobot 0.7.x, teleop app 3.8",
     "Training": "1 ACT run, untested on the arm",
@@ -57,7 +57,7 @@
    "title": "Humanoid-Logbuch",
    "intro": "Wir bringen einem Roboterarm bei, Aufgaben nicht nur auszuführen, sondern zu **lernen**: **Seeed reBot B601-RS**, **LeRobot**, Teleoperation per Leader-Arm, Demonstrationen aufnehmen und lokal auf dem Mac mini trainieren. Dieses Logbuch hält jeden Arbeitstag fest – mit Denkweise, Wins, Fails und Learnings –, damit du es nachbauen kannst.",
    "status": {
-    "Phase": "Quest-3S-WebXR-Teleoperation läuft live mit 3D-IK; als Nächstes Telemetrie-basiertes v4.5-Tuning",
+    "Phase": "MCP-Sprachsteuerung und kamerageführtes Greifen laufen; erster Objektkontakt, als Nächstes Tiefenkamera und zuverlässiges Anheben; Quest-Teleoperation v5 bereit für den Live-Test",
     "Arm": "reBot B601-RS + reBot 102 (Leader)",
     "Software": "LeRobot 0.7.x, Teleop-App 3.8",
     "Training": "1 ACT-Lauf, am Arm ungetestet",
