@@ -427,6 +427,16 @@
         <button class="ctrl-btn" data-action="look_around">👀 Umschauen</button>
         <button class="ctrl-btn" data-action="happy_dance">🕺 Freudentanz</button>
         <button class="ctrl-btn" data-action="park">🛌 Parken</button>
+        <button class="ctrl-btn" data-action="hold_object">🤲 Halt mal</button>
+        <button class="ctrl-btn" data-action="release_object">👐 Lass los</button>
+        <button class="ctrl-btn" data-action="high_five">✋ High Five</button>
+        <button class="ctrl-btn" data-action="fist_bump">👊 Fist Bump</button>
+        <button class="ctrl-btn" data-action="rock_paper_scissors">✂️ Schere, Stein, Papier</button>
+        <button class="ctrl-btn" data-action="shrug">🤷 Schulterzucken</button>
+        <button class="ctrl-btn" data-action="bow">🙇 Verbeugen</button>
+        <button class="ctrl-btn" data-action="clap">👏 Klatschen</button>
+        <button class="ctrl-btn" data-action="point_left">👈 Nach links zeigen</button>
+        <button class="ctrl-btn" data-action="point_right">👉 Nach rechts zeigen</button>
         <button class="ctrl-btn" id="btn-see-now" style="grid-column: span 2;">📸 Was siehst du? (Kopf-Kamera)</button>
       </div>
     </div>
@@ -447,6 +457,16 @@
       look_around: "Umschauen",
       happy_dance: "Freudentanz",
       park: "Parken",
+      hold_object: "Halt mal",
+      release_object: "Lass los",
+      high_five: "High Five",
+      fist_bump: "Fist Bump",
+      rock_paper_scissors: "Schere, Stein, Papier",
+      shrug: "Schulterzucken",
+      bow: "Verbeugen",
+      clap: "Klatschen",
+      point_left: "Nach links zeigen",
+      point_right: "Nach rechts zeigen",
     };
     const VALID_EXPRESSIONS = new Set(["neutral", "happy", "curious", "surprised", "sleepy", "thinking", "love"]);
     const VALID_ACTIONS = new Set(Object.keys(ACTION_LABELS));
@@ -459,6 +479,16 @@
       raise_arm_left: "raise_left_arm", linken_arm_heben: "raise_left_arm",
       nicken: "nod", kopfschuetteln: "shake_head", shake: "shake_head", umschauen: "look_around", look: "look_around",
       dance: "happy_dance", freudentanz: "happy_dance", parken: "park",
+      hold: "hold_object", halt_mal: "hold_object", gib_her: "hold_object", halten: "hold_object",
+      release: "release_object", lass_los: "release_object", loslassen: "release_object",
+      highfive: "high_five", high_5: "high_five",
+      fistbump: "fist_bump", ghettofaust: "fist_bump",
+      schere_stein_papier: "rock_paper_scissors",
+      schulterzucken: "shrug", keine_ahnung: "shrug",
+      verbeugen: "bow", verbeugung: "bow",
+      klatschen: "clap", klatsch: "clap",
+      zeig_links: "point_left", nach_links_zeigen: "point_left",
+      zeig_rechts: "point_right", nach_rechts_zeigen: "point_right",
     };
     function normalizeAction(action) {
       let a = String(action || "").toLowerCase().trim().replace(/[\s-]+/g, "_");
@@ -647,11 +677,32 @@
       });
     }
 
+    const pendingActionAcks = [];
+    function waitForActionAck(action, timeoutMs) {
+      return new Promise((resolve) => {
+        const entry = { action, resolve, timer: null };
+        entry.timer = setTimeout(() => {
+          const i = pendingActionAcks.indexOf(entry);
+          if (i >= 0) pendingActionAcks.splice(i, 1);
+          resolve({ status: "timeout", message: "E.T. hat nicht rechtzeitig geantwortet.", action });
+        }, timeoutMs);
+        pendingActionAcks.push(entry);
+      });
+    }
+    function settleActionAck(msg) {
+      const i = pendingActionAcks.findIndex((e) => e.action === msg.action);
+      if (i < 0) return false;
+      const entry = pendingActionAcks.splice(i, 1)[0];
+      clearTimeout(entry.timer);
+      entry.resolve(msg);
+      return true;
+    }
+
     function triggerRobotAction(action) {
       const normalized = normalizeAction(action);
       if (!VALID_ACTIONS.has(normalized)) {
         console.warn("Unknown robot action:", action);
-        return;
+        return Promise.resolve({ status: "unknown_action", message: "Unbekannte Geste: " + action, action: normalized });
       }
       const label = ACTION_LABELS[normalized] || normalized;
       const prefix = bridgeConnected ? "🤖 E.T." : "🤖 Simuliert";
@@ -668,6 +719,16 @@
         look_around: 3000,
         happy_dance: 7200,
         park: 1800,
+        hold_object: 7000,
+        release_object: 6000,
+        high_five: 5500,
+        fist_bump: 5500,
+        rock_paper_scissors: 9000,
+        shrug: 4500,
+        bow: 4500,
+        clap: 6000,
+        point_left: 5500,
+        point_right: 5500,
       };
       eyeState.actionAnim = {
         type: normalized,
@@ -688,12 +749,16 @@
       }
 
       if (bridgeConnected && bridgeWs && bridgeWs.readyState === WebSocket.OPEN) {
+        const ackPromise = waitForActionAck(normalized, 40000);
         try {
           bridgeWs.send(JSON.stringify({ type: "action", action: normalized }));
         } catch (err) {
           console.warn("Bridge send failed:", err);
+          return Promise.resolve({ status: "error", message: "Bridge send failed", action: normalized });
         }
+        return ackPromise;
       }
+      return Promise.resolve({ status: "error_bridge", message: "E.T.-Bridge ist nicht verbunden.", action: normalized });
     }
 
     // Wake Lock + Fullscreen helpers
@@ -833,10 +898,17 @@
           setExpression(expression, { explicit: true });
           return "ok";
         },
-        robot_action: ({ action }) => {
+        robot_action: async ({ action } = {}) => {
           if (!alive()) return "stopped";
-          triggerRobotAction(action);
-          return "ok";
+          const ack = await triggerRobotAction(action);
+          const out = {
+            status: ack?.status || "unknown",
+            message: ack?.message || "",
+            action: ack?.action || action || "",
+          };
+          if (ack && ack.choice) out.choice = ack.choice;
+          if (ack && ack.holding) out.holding = true;
+          return JSON.stringify(out);
         },
         see_what_you_see: async ({ question, look_around } = {}) => {
           if (!alive()) return "stopped";
@@ -1064,8 +1136,11 @@
               p.resolve(msg);
               return;
             }
-            if (msg?.type === "ack" && msg.status && !String(msg.status).startsWith("ok")) {
-              showToast("⚠️ E.T.: " + (msg.message || msg.status));
+            if (msg?.type === "ack") {
+              settleActionAck(msg);
+              if (msg.status && !String(msg.status).startsWith("ok")) {
+                showToast("⚠️ E.T.: " + (msg.message || msg.status));
+              }
             }
           } catch (e) {}
         };

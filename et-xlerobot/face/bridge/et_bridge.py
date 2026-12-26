@@ -4,7 +4,10 @@ E.T. (XLeRobot 0.4.0) Local WebSocket Bridge for the Galaxy A15 AMOLED Face App.
 
 Listens on ws://0.0.0.0:8765 and executes robot gestures sent by the browser app:
   {"type": "action", "action": "wave" | "wave_left" | "wave_both" | "raise_right_arm" | "raise_left_arm"
-                                   | "nod" | "shake_head" | "look_around" | "happy_dance" | "park"}
+                                   | "nod" | "shake_head" | "look_around" | "happy_dance" | "park"
+                                   | "hold_object" | "release_object" | "high_five" | "fist_bump"
+                                   | "rock_paper_scissors" | "shrug" | "bow" | "clap"
+                                   | "point_left" | "point_right"}
 
 Gesture policy (since 24.12.2026):
   * Every gesture except "park" first reads the ACTUAL current position of each servo it will
@@ -36,6 +39,7 @@ import fcntl
 import hashlib
 import json
 import os
+import random
 import select
 import struct
 import subprocess
@@ -66,8 +70,10 @@ REG_TORQUE_ENABLE = 40
 REG_ACCELERATION = 41
 REG_GOAL_POSITION = 42
 REG_GOAL_SPEED = 46
+REG_TORQUE_LIMIT = 48
 REG_PRESENT_POSITION = 56
 REG_PRESENT_VOLTAGE = 62
+REG_PRESENT_CURRENT = 69      # 2 bytes LE, magnitude = raw & 0x7FFF, 1 unit = 6.5 mA
 
 GENTLE_ACC = 20  # STS3215 acceleration units (gentle ramp)
 
@@ -85,6 +91,18 @@ ACTION_BOARDS = {
     "look_around": ("left",),
     "happy_dance": ("left", "right"),
     "park": ("left", "right"),
+    # Paket 1: Hand & Soft-Grip (right arm + right gripper)
+    "hold_object": ("right",),
+    "release_object": ("right",),
+    "high_five": ("right",),
+    "fist_bump": ("right",),
+    # Paket 2: Games & expressive gestures
+    "rock_paper_scissors": ("right",),
+    "shrug": ("left", "right"),
+    "bow": ("left", "right"),
+    "clap": ("left", "right"),
+    "point_left": ("left",),
+    "point_right": ("right",),      # head is on the left board; opened separately, see HEAD_ACTIONS
 }
 
 # Which servos each gesture touches: {side: (ids...)} -- start positions are read for exactly these
@@ -99,7 +117,50 @@ ACTION_SERVOS = {
     "look_around": {"left": (7, 8)},
     "happy_dance": {"left": (2, 3, 4, 5, 7, 8), "right": (2, 3, 4, 5)},
     "park": {"left": (1, 2, 3, 4, 5, 6, 7, 8), "right": (1, 2, 3, 4, 5, 6)},
+    "hold_object": {"right": (1, 2, 3, 4, 5, 6)},
+    "release_object": {"right": (1, 2, 3, 4, 5, 6)},
+    "high_five": {"right": (1, 2, 3, 4, 5, 6)},
+    "fist_bump": {"right": (1, 2, 3, 4, 5, 6)},
+    "rock_paper_scissors": {"right": (1, 2, 3, 4, 5, 6)},
+    "shrug": {"left": (1, 2, 3, 4, 5, 7, 8), "right": (1, 2, 3, 4, 5)},
+    "bow": {"left": (1, 2, 3, 4, 5, 7, 8), "right": (1, 2, 3, 4, 5)},
+    "clap": {"left": (1, 2, 3, 4, 5), "right": (1, 2, 3, 4, 5)},
+    "point_left": {"left": (1, 2, 3, 4, 5, 6, 7, 8)},
+    "point_right": {"left": (7, 8), "right": (1, 2, 3, 4, 5, 6)},
 }
+
+# Actions that move the head although the head board is not implied by the arm side alone.
+# point_right uses the right arm, but the head (IDs 7 & 8) sits on the left board.
+HEAD_ACTIONS = {"point_right"}
+
+# Gripper (ID 6): higher ticks = OPEN (verified, et_breakfast_show GRIP_OPEN_DELTA = +500)
+GRIP_OPEN = 2720
+GRIP_CLOSED = 2000
+GRIP_HALF = 2380          # scissors
+GRIP_REST = 2051
+GRIP_SOFT_LIMIT = 380     # reg 48 while softly holding
+GRIP_FULL_LIMIT = 1000
+CURRENT_UNIT_MA = 6.5
+SOFT_CONTACT_MA = 140.0   # stop closing when present current reaches this
+
+# Base yaw (ID 1). Breakfast-show "Tadaa, Arme auf" opens the arms OUTWARD with
+# left j1=+350 and right j1=-350, so OUTWARD is left +, right -, and INWARD (clap) is the opposite.
+YAW_OUT_LEFT = +1
+YAW_OUT_RIGHT = -1
+
+HEAD_PAN_CENTER = 2048
+HEAD_TILT_CENTER = 1850
+HEAD_PAN_MIN, HEAD_PAN_MAX = 1200, 2900
+HEAD_TILT_MIN, HEAD_TILT_MAX = 1550, 2250
+
+# Forward presentation pose, relative to the verified folded start
+# folded {2: 840, 3: 3052, 4: 2175, 5: 1022} -> ready {2: 1450, 3: 2450, 4: 2048, 5: 2048}
+FWD_ID2_DELTA = 610
+FWD_ID3_DELTA = -600
+PRESENT_ID4 = 2048
+PRESENT_ID5 = 2048
+
+RPS_CHOICES = ("Stein", "Schere", "Papier")
 
 # Arm lift / wave offsets (same sign on both arms, see et_breakfast_show.py)
 LIFT_ID2_DELTA = 750      # bigger shoulder lift: ID2 increases
@@ -122,7 +183,7 @@ SEE_PAN_DELTA = 520
 CAM_HELPER_VERSION = "v4-hd-1024px-q88"
 
 # Built-in E.T. head USB camera (port 1.1.3 on USB hub; 0x1111... and 0x1112... are the two wrist cameras)
-DEFAULT_CAMERA_UID = "0x111100005a39230"  # HEAD camera (visually verified 24.12.2026: looks into the room; 0x1130... and 0x1112... are wrist cameras looking down)
+DEFAULT_CAMERA_UID = "0x11100005a39230"  # HEAD camera (visually verified 24.12.2026: looks into the room; 0x1130... and 0x1112... are wrist cameras looking down)
 CAM_SNAP_BIN = "/tmp/et_cam_snap"
 
 # Tiny 1x1 JPEG for --sim mode
@@ -258,6 +319,14 @@ class FeetechBus:
         self.sim = sim
         self.fd = None
         self.baud_ioctl = None
+        # Simulation state (never touches serial hardware)
+        self.sim_pos = {}
+        self.sim_torque = {}
+        self.sim_limit = {}
+        self.sim_goal = {}
+        self.sim_wheel = {}
+        self.sim_current_ma = 0.0
+        self.sim_writes = []
 
     @property
     def is_open(self) -> bool:
@@ -312,7 +381,10 @@ class FeetechBus:
         return b"\xFF\xFF" + body + bytes([checksum])
 
     def write_bytes(self, servo_id: int, reg: int, data: bytes):
-        if self.sim or self.fd is None:
+        if self.sim:
+            self._sim_write(servo_id, reg, data)
+            return
+        if self.fd is None:
             return
         pkt = self._packet(servo_id, 0x03, bytes([reg]) + data)
         try:
@@ -323,7 +395,9 @@ class FeetechBus:
 
     def read_bytes(self, servo_id: int, reg: int, n: int, timeout: float = 0.08):
         """READ (0x02) n bytes from reg. Returns bytes or None if no valid reply."""
-        if self.sim or self.fd is None:
+        if self.sim:
+            return self._sim_read(servo_id, reg, n)
+        if self.fd is None:
             return None
         try:
             termios.tcflush(self.fd, termios.TCIFLUSH)
@@ -358,6 +432,47 @@ class FeetechBus:
                 i += 2
             if len(buf) >= want + 8 and time.time() > deadline:
                 break
+        return None
+
+    def _sim_default_pos(self, servo_id: int) -> int:
+        folded = {1: 2049, 2: 840, 3: 3052, 4: 2175, 5: 1022, 6: 2051, 7: 2048, 8: 1850}
+        return folded.get(servo_id, 2048)
+
+    def _sim_write(self, servo_id: int, reg: int, data: bytes):
+        self.sim_writes.append((servo_id, reg, bytes(data)))
+        if reg == REG_GOAL_POSITION and len(data) >= 2:
+            pos = struct.unpack("<H", data[:2])[0] & 0x0FFF
+            self.sim_goal[servo_id] = pos
+            self.sim_pos[servo_id] = pos
+        elif reg == REG_TORQUE_ENABLE and data:
+            self.sim_torque[servo_id] = 1 if data[0] else 0
+        elif reg == REG_TORQUE_LIMIT and data:
+            self.sim_limit[servo_id] = struct.unpack("<H", data[:2])[0] if len(data) >= 2 else data[0]
+        elif reg == REG_GOAL_SPEED and len(data) >= 2:
+            self.sim_wheel[servo_id] = struct.unpack("<H", data[:2])[0]
+
+    def _sim_read(self, servo_id: int, reg: int, n: int):
+        if reg == REG_PRESENT_VOLTAGE:
+            return bytes([120])  # 12.0 V
+        if reg == REG_PRESENT_POSITION:
+            pos = self.sim_pos.get(servo_id, self._sim_default_pos(servo_id))
+            return struct.pack("<H", int(pos) & 0x0FFF)
+        if reg == REG_PRESENT_CURRENT:
+            raw = int(round(self.sim_current_ma / CURRENT_UNIT_MA)) & 0x7FFF
+            return struct.pack("<H", raw)
+        if reg == REG_TORQUE_ENABLE:
+            return bytes([self.sim_torque.get(servo_id, 0)])
+        if reg == REG_TORQUE_LIMIT:
+            return struct.pack("<H", self.sim_limit.get(servo_id, GRIP_FULL_LIMIT))
+        return bytes(n)
+
+    def set_torque_limit(self, servo_id: int, limit: int):
+        self.write_bytes(servo_id, REG_TORQUE_LIMIT, struct.pack("<H", int(limit)))
+
+    def read_current_ma(self, servo_id: int):
+        data = self.read_bytes(servo_id, REG_PRESENT_CURRENT, 2)
+        if data and len(data) == 2:
+            return (struct.unpack("<H", data)[0] & 0x7FFF) * CURRENT_UNIT_MA
         return None
 
     def read_voltage(self, servo_id: int):
@@ -404,6 +519,9 @@ class ETRobotController:
         self.right = FeetechBus(RIGHT_PORT, "Rechtes Board", sim=sim)
         self._busy = False
         self._moved = {"left": set(), "right": set()}
+        self._holding = False          # right gripper softly holding an object
+        self._last_choice = None
+        self._action_message = None
 
     def _bus(self, side: str) -> FeetechBus:
         return self.left if side == "left" else self.right
@@ -451,15 +569,25 @@ class ETRobotController:
             self._close_all()
         return report
 
-    def _safe_shutdown(self):
-        """Guaranteed wheel stop + torque off on all servos of opened boards."""
+    def _board_open(self, side: str) -> bool:
+        bus = self._bus(side)
+        return bus.sim or bus.fd is not None
+
+    def _safe_shutdown(self, keep_soft_grip: bool = False):
+        """Guaranteed wheel stop + torque off on all servos of opened boards.
+        While an object is softly held, ONLY the right gripper (ID 6) keeps torque on
+        at the soft limit (reg 48 = 380)."""
         try:
-            if self.right.fd is not None:
+            if self._board_open("right"):
                 for wid in (9, 10):
                     self.right.stop_wheel(wid)
                 for sid in range(1, 7):
+                    if keep_soft_grip and sid == 6:
+                        self.right.set_torque_limit(6, GRIP_SOFT_LIMIT)
+                        self.right.set_torque(6, True)
+                        continue
                     self.right.set_torque(sid, False)
-            if self.left.fd is not None:
+            if self._board_open("left"):
                 for sid in range(1, 9):
                     self.left.set_torque(sid, False)
         finally:
@@ -665,6 +793,216 @@ class ETRobotController:
             self._park_pose(320)
             time.sleep(1.1)
 
+
+    # ---- Paket 1 & 2 helpers -------------------------------------------------------
+    def _pause(self, seconds: float):
+        time.sleep(0.01 if self.sim else seconds)
+
+    @staticmethod
+    def _head_pan(val: int) -> int:
+        return max(HEAD_PAN_MIN, min(HEAD_PAN_MAX, int(val)))
+
+    @staticmethod
+    def _head_tilt(val: int) -> int:
+        return max(HEAD_TILT_MIN, min(HEAD_TILT_MAX, int(val)))
+
+    def _forward_targets(self, side: str, start: dict, extra_lift: int = 0):
+        """Presentation pose relative to the current start (folded -> near the ready pose)."""
+        return {
+            2: clamp_pos(start[(side, 2)] + FWD_ID2_DELTA + extra_lift),
+            3: clamp_pos(start[(side, 3)] + FWD_ID3_DELTA - extra_lift // 2),
+            4: PRESENT_ID4,
+            5: PRESENT_ID5,
+        }
+
+    def _extend_forward(self, side: str, start: dict, gripper: int, extra_lift: int = 0, speed: int = 320):
+        ids = [sid for sid in (1, 2, 3, 4, 5, 6) if (side, sid) in start]
+        self._enable(side, ids)
+        tgt = self._forward_targets(side, start, extra_lift)
+        if (side, 1) in start:
+            self._move(side, 1, start[(side, 1)], speed)
+        self._move(side, 6, gripper, 360)
+        self._move(side, 2, tgt[2], speed)
+        self._move(side, 3, tgt[3], speed)
+        if (side, 4) in start:
+            self._move(side, 4, tgt[4], 300)
+        if (side, 5) in start:
+            self._move(side, 5, tgt[5], 300)
+
+    def _soft_close_gripper(self, side: str = "right") -> dict:
+        """Close gripper ID 6 gently toward GRIP_CLOSED in small steps, stopping early on contact."""
+        bus = self._bus(side)
+        bus.set_torque_limit(6, GRIP_SOFT_LIMIT)
+        cur = bus.read_position(6)
+        pos = int(cur) if cur is not None else GRIP_OPEN
+        contact = False
+        reached = pos
+        while pos > GRIP_CLOSED:
+            pos = max(GRIP_CLOSED, pos - 45)
+            self._move(side, 6, pos, 220)
+            self._pause(0.12)
+            reached = pos
+            ma = bus.read_current_ma(6)
+            if ma is not None and ma >= SOFT_CONTACT_MA:
+                contact = True
+                # ease back a hair so the object is held, not squeezed further
+                back = clamp_pos(pos + 12)
+                self._move(side, 6, back, 180)
+                reached = back
+                print(f"[ET-Bridge] Soft grip contact at {ma:.0f} mA, pos {pos}", flush=True)
+                break
+        bus.set_torque_limit(6, GRIP_SOFT_LIMIT)
+        return {"contact": contact, "gripper_pos": reached}
+
+    def _run_new_action(self, action: str, start: dict):
+        if action == "hold_object":
+            self.right.set_torque_limit(6, GRIP_FULL_LIMIT)
+            self._extend_forward("right", start, GRIP_OPEN)
+            self._pause(2.5)  # Zeit, damit David/Lina etwas in die Hand legen koennen
+            info = self._soft_close_gripper("right")
+            self._pause(0.4)
+            # Arm sanft zurueck in die Startpose; NUR der Greifer haelt weiter weich.
+            for sid in (1, 2, 3, 4, 5):
+                if ("right", sid) in start:
+                    self._move("right", sid, start[("right", sid)], RETURN_SPEED)
+            self._pause(1.2)
+            self._holding = True
+            if info["contact"]:
+                self._action_message = "Ich halte es ganz vorsichtig fest. Sag 'lass los', wenn du es wiederhaben moechtest."
+            else:
+                self._action_message = "Ich habe die Hand geschlossen und halte sanft. Sag 'lass los' zum Loslassen."
+
+        elif action == "release_object":
+            self._enable("right", [sid for sid in (1, 2, 3, 4, 5, 6) if ("right", sid) in start])
+            # Hand leicht nach vorn reichen, dann oeffnen
+            tgt = self._forward_targets("right", start, extra_lift=-80)
+            self._move("right", 2, tgt[2], 300)
+            self._move("right", 3, tgt[3], 300)
+            self._pause(0.9)
+            self.right.set_torque_limit(6, GRIP_FULL_LIMIT)
+            self._move("right", 6, GRIP_OPEN, 300)
+            self._pause(1.5)  # Zeit zum Herausnehmen
+            self._move("right", 6, start.get(("right", 6), GRIP_REST), 280)
+            self._pause(0.5)
+            self._holding = False
+            self._action_message = "Bitte schoen, ich habe losgelassen."
+
+        elif action == "high_five":
+            self.right.set_torque_limit(6, GRIP_FULL_LIMIT)
+            self._extend_forward("right", start, GRIP_OPEN, extra_lift=160, speed=340)
+            self._pause(2.5)
+            self._action_message = "High Five!"
+
+        elif action == "fist_bump":
+            self.right.set_torque_limit(6, GRIP_FULL_LIMIT)
+            self._extend_forward("right", start, GRIP_CLOSED, extra_lift=-40, speed=320)
+            self._pause(2.5)
+            self._action_message = "Fist Bump!"
+
+        elif action == "rock_paper_scissors":
+            self.right.set_torque_limit(6, GRIP_FULL_LIMIT)
+            self._extend_forward("right", start, start.get(("right", 6), GRIP_REST), extra_lift=40, speed=340)
+            self._pause(0.8)
+            base2 = self._forward_targets("right", start, 40)[2]
+            base3 = self._forward_targets("right", start, 40)[3]
+            for _ in range(3):  # rhythmisches Zaehlen: 1, 2, 3
+                self._move("right", 2, clamp_pos(base2 + 140), 420)
+                self._move("right", 3, clamp_pos(base3 - 120), 420)
+                self._pause(0.32)
+                self._move("right", 2, base2, 420)
+                self._move("right", 3, base3, 420)
+                self._pause(0.32)
+            choice = random.choice(RPS_CHOICES)
+            self._last_choice = choice
+            if choice == "Stein":
+                self._move("right", 5, PRESENT_ID5, 320)
+                self._move("right", 6, GRIP_CLOSED, 340)
+            elif choice == "Schere":
+                self._move("right", 5, 1600, 320)
+                self._move("right", 6, GRIP_HALF, 340)
+            else:
+                self._move("right", 5, PRESENT_ID5, 320)
+                self._move("right", 6, GRIP_OPEN, 340)
+            self._pause(3.0)
+            self._action_message = f"Schere, Stein, Papier: E.T. hat {choice} gezeigt!"
+
+        elif action == "shrug":
+            for side in ("left", "right"):
+                self._enable(side, [sid for sid in (1, 2, 3, 4, 5) if (side, sid) in start])
+            self._enable("left", [7, 8])
+            for side, outward in (("left", YAW_OUT_LEFT), ("right", YAW_OUT_RIGHT)):
+                self._move(side, 2, clamp_pos(start[(side, 2)] + 240), 300)
+                self._move(side, 3, clamp_pos(start[(side, 3)] - 160), 300)
+                # wrists roll outward (mirrored like the base yaw)
+                self._move(side, 5, clamp_pos(start[(side, 5)] + outward * 220), 300)
+                self._move(side, 1, clamp_pos(start[(side, 1)] + outward * 120), 280)
+            self._move("left", 7, self._head_pan(HEAD_PAN_CENTER + 140), 280)
+            self._move("left", 8, self._head_tilt(HEAD_TILT_CENTER - 90), 280)
+            self._pause(1.8)
+            self._action_message = "Keine Ahnung!"
+
+        elif action == "bow":
+            for side in ("left", "right"):
+                self._enable(side, [sid for sid in (1, 2, 3, 4, 5) if (side, sid) in start])
+            self._enable("left", [7, 8])
+            self._move("left", 8, self._head_tilt(2150), 280)  # Kopf sanft nach unten
+            for side, outward in (("left", YAW_OUT_LEFT), ("right", YAW_OUT_RIGHT)):
+                self._move(side, 1, clamp_pos(start[(side, 1)] + outward * 280), 280)
+                self._move(side, 2, clamp_pos(start[(side, 2)] + 260), 280)
+                self._move(side, 3, clamp_pos(start[(side, 3)] - 220), 280)
+            self._pause(1.8)
+            self._action_message = "Ich verbeuge mich."
+
+        elif action == "clap":
+            for side in ("left", "right"):
+                self._enable(side, [sid for sid in (1, 2, 3, 4, 5) if (side, sid) in start])
+            # Nach vorn und nach innen. Innen = entgegen der Aussenrichtung.
+            inward = {"left": -YAW_OUT_LEFT, "right": -YAW_OUT_RIGHT}
+            open_yaw = 180
+            close_yaw = 340   # bleibt mit Sicherheitsabstand, damit die Greifer nicht hart zusammenstossen
+            for side in ("left", "right"):
+                self._move(side, 2, clamp_pos(start[(side, 2)] + 460), 320)
+                self._move(side, 3, clamp_pos(start[(side, 3)] - 420), 320)
+                self._move(side, 4, PRESENT_ID4, 300)
+                self._move(side, 5, PRESENT_ID5, 300)
+                self._move(side, 1, clamp_pos(start[(side, 1)] + inward[side] * open_yaw), 300)
+            self._pause(1.0)
+            for _ in range(3):
+                for side in ("left", "right"):
+                    self._move(side, 1, clamp_pos(start[(side, 1)] + inward[side] * close_yaw), 380)
+                self._pause(0.38)
+                for side in ("left", "right"):
+                    self._move(side, 1, clamp_pos(start[(side, 1)] + inward[side] * open_yaw), 380)
+                self._pause(0.38)
+            self._action_message = "Klatsch, klatsch, klatsch!"
+
+        elif action == "point_left":
+            self._enable("left", [sid for sid in (1, 2, 3, 4, 5, 6, 7, 8) if ("left", sid) in start])
+            self._move("left", 1, clamp_pos(start[("left", 1)] + YAW_OUT_LEFT * 520), 300)
+            self._move("left", 2, clamp_pos(start[("left", 2)] + 680), 320)
+            self._move("left", 3, clamp_pos(start[("left", 3)] - 620), 320)
+            self._move("left", 4, PRESENT_ID4, 300)
+            self._move("left", 5, PRESENT_ID5, 300)
+            self._move("left", 6, GRIP_REST, 300)
+            self._move("left", 7, self._head_pan(HEAD_PAN_CENTER - 420), 300)
+            self._move("left", 8, self._head_tilt(HEAD_TILT_CENTER), 300)
+            self._pause(2.5)
+            self._action_message = "Ich zeige nach links."
+
+        elif action == "point_right":
+            self._enable("right", [sid for sid in (1, 2, 3, 4, 5, 6) if ("right", sid) in start])
+            self._enable("left", [7, 8])
+            self._move("right", 1, clamp_pos(start[("right", 1)] + YAW_OUT_RIGHT * 520), 300)
+            self._move("right", 2, clamp_pos(start[("right", 2)] + 680), 320)
+            self._move("right", 3, clamp_pos(start[("right", 3)] - 620), 320)
+            self._move("right", 4, PRESENT_ID4, 300)
+            self._move("right", 5, PRESENT_ID5, 300)
+            self._move("right", 6, GRIP_REST, 300)
+            self._move("left", 7, self._head_pan(HEAD_PAN_CENTER + 420), 300)
+            self._move("left", 8, self._head_tilt(HEAD_TILT_CENTER), 300)
+            self._pause(2.5)
+            self._action_message = "Ich zeige nach rechts."
+
     # ---- head USB camera capture (zero-install macOS AVFoundation via Swift) -----
     def _ensure_cam_helper(self):
         src_path = "/tmp/et_cam_snap.swift"
@@ -772,23 +1110,28 @@ class ETRobotController:
             images = []
             errors = []
             s7, s8 = start[("left", 7)], start[("left", 8)]
-            t8 = self._head_up_target(s8)            # eye-level (lower ticks = up)
-            t8_up = clamp_pos(t8 - HEAD_UP_EXTRA)    # a bit higher
-            t8_down = clamp_pos(s8 + HEAD_DOWN_DELTA)  # slightly down, still room
-            print(f"[ET-Bridge] see start: pan7={s7} tilt8={s8} -> eye {t8}, up {t8_up}, down {t8_down}", flush=True)
+            # Always anchor to calibrated straight-ahead head neutral (pan 2048, tilt 1850)
+            # instead of drifting/drooping torque-off positions.
+            c7 = 2048
+            t8 = 1850
+            t8_up = clamp_pos(t8 - 170)     # 1680: clearly up
+            t8_down = clamp_pos(t8 + 200)   # 2050: slightly down toward table/room
+            neutral = {("left", 7): c7, ("left", 8): t8}
+            print(f"[ET-Bridge] see start: raw=({s7},{s8}) -> calibrated center=({c7},{t8}), up={t8_up}, down={t8_down}", flush=True)
             try:
                 self._enable("left", [7, 8])
+                self._move("left", 7, c7, 320)
                 self._move("left", 8, t8, 320)
                 if mode == "around":
                     views = [
-                        ("Links", s7 - SEE_PAN_DELTA, t8),
-                        ("Mitte", s7, t8),
-                        ("Rechts", s7 + SEE_PAN_DELTA, t8),
-                        ("Oben", s7, t8_up),
-                        ("Unten", s7, t8_down),
+                        ("Links", c7 - SEE_PAN_DELTA, t8),
+                        ("Mitte", c7, t8),
+                        ("Rechts", c7 + SEE_PAN_DELTA, t8),
+                        ("Oben", c7, t8_up),
+                        ("Unten", c7, t8_down),
                     ]
                 else:
-                    views = [("Mitte", s7, t8), ("Oben", s7, t8_up)]
+                    views = [("Mitte", c7, t8), ("Oben", c7, t8_up)]
                 for label, p7, p8 in views:
                     self._move("left", 7, clamp_pos(p7), 320)
                     self._move("left", 8, clamp_pos(p8), 320)
@@ -802,7 +1145,7 @@ class ETRobotController:
                         print(f"[ET-Bridge] see photo '{label}' failed: {e}", flush=True)
             finally:
                 try:
-                    self._return_to_start(start)
+                    self._return_to_start(neutral)
                 except Exception as e:
                     print(f"[ET-Bridge] Return-to-start error after see: {e!r}", flush=True)
 
@@ -847,30 +1190,32 @@ class ETRobotController:
         print(f"[ET-Bridge] Executing action={action!r} (sim={self.sim})", flush=True)
         opened = False
         try:
-            if self.sim:
-                time.sleep(0.35)
-                return {"status": "ok_sim", "message": f"Simulation: {action}"}
-
             sides = ACTION_BOARDS[action]
+            open_sides = list(sides)
+            if action in HEAD_ACTIONS and "left" not in open_sides:
+                open_sides.append("left")
             try:
-                for side in sides:
-                    self._bus(side).open()
+                if not self.sim:
+                    for side in open_sides:
+                        self._bus(side).open()
                 opened = True
             except PortError as e:
                 return {"status": "error_port", "message": str(e)}
 
             # Wheels must never drive during gestures
-            if self.right.fd is not None:
+            if self._board_open("right") and ("right" in open_sides or self.right.fd is not None):
                 self.right.stop_wheel(9)
                 self.right.stop_wheel(10)
 
             try:
-                volts = self.check_power(sides)
+                volts = self.check_power(tuple(open_sides))
             except PowerError as e:
                 print(f"[ET-Bridge] Power check failed: {e}", flush=True)
                 return {"status": "error_power", "message": str(e)}
             print(f"[ET-Bridge] Voltage OK: {volts}", flush=True)
 
+            self._last_choice = None
+            self._action_message = None
             start = None
             if action != "park":
                 try:
@@ -880,28 +1225,57 @@ class ETRobotController:
                     return {"status": "error_position", "message": str(e)}
                 print(f"[ET-Bridge] Start positions: {start}", flush=True)
 
+            if action == "park":
+                # Parken gibt ein gehaltenes Objekt frei und stellt die volle Greiferkraft wieder her.
+                for side in ("left", "right"):
+                    self._bus(side).set_torque_limit(6, GRIP_FULL_LIMIT)
+                self._holding = False
+
             returned = None
             try:
-                self._run_gesture(action, start or {})
+                if action in (
+                    "hold_object", "release_object", "high_five", "fist_bump",
+                    "rock_paper_scissors", "shrug", "bow", "clap", "point_left", "point_right",
+                ):
+                    self._run_new_action(action, start or {})
+                else:
+                    self._run_gesture(action, start or {})
             finally:
-                # Always go back to the exact start pose BEFORE finally: switches torque off
+                # Always go back to the exact start pose BEFORE finally: switches torque off.
+                # hold_object returns joints 1-5 itself and leaves gripper ID 6 softly closed.
                 if start:
                     try:
-                        returned = self._return_to_start(start)
+                        if action == "hold_object":
+                            arm_start = {k: v for k, v in start.items() if k != ("right", 6)}
+                            returned = self._return_to_start(arm_start)
+                        else:
+                            returned = self._return_to_start(start)
                     except Exception as e:
                         returned = False
                         print(f"[ET-Bridge] Return-to-start error: {e!r}", flush=True)
-            res = {"status": "ok", "message": f"{action} ausgefuehrt", "volts": volts}
+            if action == "release_object":
+                self.right.set_torque_limit(6, GRIP_FULL_LIMIT)
+                self._holding = False
+            msg = self._action_message or f"{action} ausgefuehrt"
+            if self.sim:
+                msg = f"Simulation: {msg}"
+            res = {"status": "ok", "message": msg, "volts": volts}
+            if self.sim:
+                res["sim"] = True
             if returned is not None:
                 res["returned_to_start"] = returned
+            if action == "rock_paper_scissors":
+                res["choice"] = self._last_choice
+            if action == "hold_object":
+                res["holding"] = True
             return res
         except Exception as e:  # never crash the server
             print(f"[ET-Bridge] Error during {action}: {e!r}", flush=True)
             return {"status": "error", "message": f"Fehler bei {action}: {e}"}
         finally:
             try:
-                if not self.sim and opened:
-                    self._safe_shutdown()
+                if opened:
+                    self._safe_shutdown(keep_soft_grip=self._holding)
                 elif not self.sim:
                     self._close_all()
             finally:
