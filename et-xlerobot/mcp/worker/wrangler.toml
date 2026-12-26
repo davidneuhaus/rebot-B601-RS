@@ -3,6 +3,9 @@ main = "src/index.js"
 compatibility_date = "2026-01-01"
 account_id = "5fbb1ba888364e85d5c7367a28ce9f29"
 
+[ai]
+binding = "AI"
+
 [[durable_objects.bindings]]
 name = "ET_BRIDGE"
 class_name = "EtBridgeRelay"

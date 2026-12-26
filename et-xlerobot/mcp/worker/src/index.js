@@ -3,8 +3,17 @@
 // compatible with ElevenLabs Agents native Streamable HTTP MCP.
 
 const SERVICE_NAME = "et-mcp";
-const SERVICE_VERSION = "1.0.0";
+const SERVICE_VERSION = "1.1.0";
 const TOOL_CALL_TIMEOUT_MS = 25000;
+const TOOL_TIMEOUTS_MS = {
+  et_grasp_object: 60000,
+  et_locate_object: 30000,
+};
+const VISION_LOCATE_MODELS = [
+  "@cf/meta/llama-4-scout-17b-16e-instruct",
+  "@cf/mistralai/mistral-small-3.1-24b-instruct",
+  "@cf/google/gemma-4-26b-a4b-it",
+];
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
 const SERVER_INSTRUCTIONS = [
@@ -232,14 +241,134 @@ const ET_TOOLS = [
   {
     name: "et_snap",
     description:
-      "Capture a snapshot from one of E.T.'s USB cameras (head, left_wrist, right_wrist). Returns image metadata (and image payload when wired to live hardware cameras).",
+      "Capture a snapshot from one of E.T.'s 4 auto-discovered cameras: head, wrist_left, wrist_right, or room (external room webcam or MacBook built-in). Returns image payload and camera UID metadata.",
     inputSchema: {
       type: "object",
       properties: {
         camera: {
           type: "string",
-          enum: ["head", "left_wrist", "right_wrist"],
+          enum: ["head", "wrist_left", "wrist_right", "room"],
           description: "Camera to capture from (default 'head').",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "et_locate_object",
+    description:
+      "Capture a photo from one of E.T.'s cameras and locate a target object using 2D Vision Grounding. Returns normalized coordinates cx, cy in [0.0, 1.0], bounding box [x1, y1, x2, y2], confidence, and (for the head camera) projected table-plane coordinates [x_m, y_m] in meters.",
+    inputSchema: {
+      type: "object",
+      required: ["target"],
+      properties: {
+        target: {
+          type: "string",
+          description: "Name or description of the object to locate (e.g. 'red pen', 'cup', 'Stift').",
+        },
+        camera: {
+          type: "string",
+          enum: ["head", "wrist_left", "wrist_right", "room"],
+          description: "Which camera to inspect (default 'head').",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "et_grasp_object",
+    description:
+      "Closed-loop two-stage autonomous grasp: (1) locate target with head camera and map to coarse table (x, y), (2) move chosen arm to pre-grasp hover with open gripper, (3) run eye-in-hand wrist camera visual servoing to center over the object, (4) descend, soft-grip with reg 48=380 and current-sense verification (reg 69), lift and hold, (5) optionally capture a room-camera verification photo and save telemetry.",
+    inputSchema: {
+      type: "object",
+      required: ["target"],
+      properties: {
+        target: {
+          type: "string",
+          description: "Object to grasp (e.g. 'red marker', 'Stift', 'kleine Tasse').",
+        },
+        arm: {
+          type: "string",
+          enum: ["auto", "left", "right"],
+          description: "Arm to use ('auto' picks left for y>=0, right for y<0; default 'auto').",
+        },
+        z_table_m: {
+          type: "number",
+          minimum: -0.08,
+          maximum: 0.15,
+          description: "Table grasp height z in meters in robot frame (default -0.02).",
+        },
+        max_servo_steps: {
+          type: "integer",
+          minimum: 0,
+          maximum: 6,
+          description: "Maximum wrist-camera visual servoing iterations (default 4).",
+        },
+        verify_with_room_cam: {
+          type: "boolean",
+          description: "Capture a room camera verification photo after lifting (default true).",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "et_calibration_status",
+    description:
+      "Inspect E.T.'s head-camera hand-eye calibration state (calibrated flag, point count, RMS error in mm, z_table_m/z_hover_m defaults) and all 4 auto-discovered camera UIDs.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "et_calibrate_point",
+    description:
+      "Add a head-camera hand-eye calibration correspondence (cx, cy) -> robot table (x_m, y_m), update table/hover heights, or reset calibration. Automatically solves the 2D projective homography once 4+ points are stored in ~/.et_hand_eye_cal.json.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["add", "reset", "set_heights"],
+          description: "Calibration action (default 'add').",
+        },
+        cx: {
+          type: "number",
+          minimum: 0,
+          maximum: 1,
+          description: "Normalized head-camera x coordinate in [0, 1].",
+        },
+        cy: {
+          type: "number",
+          minimum: 0,
+          maximum: 1,
+          description: "Normalized head-camera y coordinate in [0, 1].",
+        },
+        x_m: {
+          type: "number",
+          description: "Known robot table x coordinate in meters.",
+        },
+        y_m: {
+          type: "number",
+          description: "Known robot table y coordinate in meters.",
+        },
+        z_table_m: {
+          type: "number",
+          minimum: -0.08,
+          maximum: 0.15,
+          description: "Optional table height z in meters.",
+        },
+        z_hover_m: {
+          type: "number",
+          minimum: 0.0,
+          maximum: 0.22,
+          description: "Optional pre-grasp hover height z in meters.",
+        },
+        label: {
+          type: "string",
+          description: "Optional point label.",
         },
       },
       additionalProperties: false,
@@ -458,15 +587,16 @@ export class EtBridgeRelay {
     }
 
     const callId = crypto.randomUUID();
+    const timeoutMs = TOOL_TIMEOUTS_MS[name] || TOOL_CALL_TIMEOUT_MS;
     const resultPromise = new Promise((resolve) => {
       const timer = setTimeout(() => {
         this.pending.delete(callId);
         resolve({
           ok: false,
-          error: `Tool call '${name}' timed out after ${TOOL_CALL_TIMEOUT_MS / 1000}s`,
+          error: `Tool call '${name}' timed out after ${timeoutMs / 1000}s`,
           code: "BRIDGE_TIMEOUT",
         });
-      }, TOOL_CALL_TIMEOUT_MS);
+      }, timeoutMs);
       this.pending.set(callId, { resolve, timer });
     });
 
@@ -678,10 +808,159 @@ export class EtBridgeRelay {
   }
 }
 
+
+function clamp01(v, fallback = 0.5) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(0.0, Math.min(1.0, n));
+}
+
+function stripDataUrl(s) {
+  const str = String(s || "").trim();
+  const idx = str.indexOf("base64,");
+  return idx !== -1 ? str.slice(idx + 7).trim() : str;
+}
+
+function extractFirstJsonObject(rawText) {
+  const cleaned = String(rawText || "")
+    .replace(/```(?:json)?/gi, "")
+    .replace(/```/g, "")
+    .trim();
+  const start = cleaned.indexOf("{");
+  const end = cleaned.lastIndexOf("}");
+  if (start === -1 || end === -1 || end <= start) {
+    return null;
+  }
+  try {
+    return JSON.parse(cleaned.slice(start, end + 1));
+  } catch (_) {
+    return null;
+  }
+}
+
+async function handleVisionLocate(request, env) {
+  if (request.method !== "POST") {
+    return jsonResponse({ ok: false, error: "Method not allowed" }, 405);
+  }
+
+  const provided = extractBearer(request);
+  const validBridge = env.BRIDGE_AUTH_TOKEN && provided && timingSafeEqual(provided, env.BRIDGE_AUTH_TOKEN);
+  const validMcp = env.MCP_AUTH_TOKEN && provided && timingSafeEqual(provided, env.MCP_AUTH_TOKEN);
+  if (!validBridge && !validMcp) {
+    return jsonResponse({ ok: false, error: "Unauthorized" }, 401);
+  }
+
+  if (!env.AI) {
+    return jsonResponse({ ok: false, error: "Workers AI binding not configured" }, 500);
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch (_) {
+    return jsonResponse({ ok: false, error: "Invalid JSON body" }, 400);
+  }
+
+  const target = String(body?.target || "").trim();
+  const camera = String(body?.camera || "head").trim();
+  const b64 = stripDataUrl(body?.image_base64 || body?.image || "");
+  if (!target) {
+    return jsonResponse({ ok: false, error: "Missing required field 'target'" }, 400);
+  }
+  if (b64.length < 32) {
+    return jsonResponse({ ok: false, error: "Missing or invalid 'image_base64'" }, 400);
+  }
+
+  const prompt = [
+    `You are a precise 2D robotic vision grounding system viewing an image from camera '${camera}'.`,
+    `Locate the object: "${target}".`,
+    "Return ONLY a single valid JSON object (no markdown, no extra text) with these exact keys:",
+    '{"found": boolean, "label": string, "cx": number, "cy": number, "bbox": [x1, y1, x2, y2], "confidence": number, "note": string}',
+    "Coordinate convention: normalized image coordinates in [0.0, 1.0], where cx=0.0 is left edge, cx=1.0 is right edge, cy=0.0 is top edge, cy=1.0 is bottom edge.",
+    "bbox must be [x1, y1, x2, y2] with 0.0 <= x1 < x2 <= 1.0 and 0.0 <= y1 < y2 <= 1.0, and cx=(x1+x2)/2, cy=(y1+y2)/2.",
+    "If the target object is NOT clearly visible, set found=false, confidence=0.0, cx=0.5, cy=0.5, bbox=[0,0,0,0], and explain briefly in note.",
+  ].join(" ");
+
+  const errors = [];
+  for (const model of VISION_LOCATE_MODELS) {
+    try {
+      const resp = await env.AI.run(model, {
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: prompt },
+              { type: "image_url", image_url: { url: "data:image/jpeg;base64," + b64 } },
+            ],
+          },
+        ],
+        max_tokens: 220,
+        temperature: 0.1,
+      });
+      const raw = resp?.response ?? resp?.choices?.[0]?.message?.content ?? "";
+      let parsed = null;
+      if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+        parsed = raw;
+      } else {
+        const text = (Array.isArray(raw) ? raw.map((p) => p?.text || "").join(" ") : String(raw)).trim();
+        parsed = extractFirstJsonObject(text);
+        if (!parsed || typeof parsed !== "object") {
+          errors.push(`${model}: unparseable JSON (${text.slice(0, 120)})`);
+          continue;
+        }
+      }
+
+      const found = Boolean(parsed.found);
+      let bbox = Array.isArray(parsed.bbox) && parsed.bbox.length === 4
+        ? parsed.bbox.map((v) => clamp01(v, 0.0))
+        : null;
+      let cx = Number.isFinite(Number(parsed.cx)) ? clamp01(parsed.cx, 0.5) : null;
+      let cy = Number.isFinite(Number(parsed.cy)) ? clamp01(parsed.cy, 0.5) : null;
+
+      if (found) {
+        if (bbox && bbox[2] > bbox[0] && bbox[3] > bbox[1]) {
+          if (cx === null) cx = (bbox[0] + bbox[2]) / 2;
+          if (cy === null) cy = (bbox[1] + bbox[3]) / 2;
+        } else if (cx !== null && cy !== null) {
+          bbox = [clamp01(cx - 0.08), clamp01(cy - 0.08), clamp01(cx + 0.08), clamp01(cy + 0.08)];
+        } else {
+          cx = 0.5;
+          cy = 0.5;
+          bbox = [0.42, 0.42, 0.58, 0.58];
+        }
+      } else {
+        cx = 0.5;
+        cy = 0.5;
+        bbox = [0.0, 0.0, 0.0, 0.0];
+      }
+
+      return jsonResponse({
+        ok: true,
+        found,
+        label: String(parsed.label || target).slice(0, 80),
+        cx: Number(cx.toFixed(4)),
+        cy: Number(cy.toFixed(4)),
+        bbox: bbox.map((v) => Number(v.toFixed(4))),
+        confidence: Number(clamp01(parsed.confidence, found ? 0.6 : 0.0).toFixed(3)),
+        note: String(parsed.note || "").slice(0, 200),
+        model,
+      });
+    } catch (err) {
+      errors.push(`${model}: ${err?.message || String(err)}`);
+    }
+  }
+
+  return jsonResponse({ ok: false, error: "vision_locate_failed", details: errors }, 502);
+}
+
 export default {
   async fetch(request, env) {
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+    const url = new URL(request.url);
+    if (url.pathname === "/api/vision-locate") {
+      return handleVisionLocate(request, env);
     }
     const id = env.ET_BRIDGE.idFromName("et-primary");
     const stub = env.ET_BRIDGE.get(id);

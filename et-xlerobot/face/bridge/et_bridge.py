@@ -45,6 +45,8 @@ import struct
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.request
 import termios
 import threading
 import time
@@ -190,6 +192,131 @@ CAM_HELPER_VERSION = "v4-hd-1024px-q88"
 
 # Built-in E.T. head USB camera (port 1.1.3 on USB hub; 0x1111... and 0x1112... are the two wrist cameras)
 DEFAULT_CAMERA_UID = "0x11100005a39230"  # HEAD camera (visually verified 24.12.2026: looks into the room; 0x1130... and 0x1112... are wrist cameras looking down)
+BUILTIN_MACBOOK_CAM_UID = "6C707041-05AC-0011-0002-000000000001"
+CAMERA_ROLES = ("head", "wrist_left", "wrist_right", "room")
+
+
+def parse_system_profiler_cameras(text: str) -> list:
+    """Parse `system_profiler SPCameraDataType` output into a list of camera dicts.
+
+    Supports both English and German macOS labels (Model ID / Modell-ID, Unique ID / Eindeutige ID).
+    """
+    cameras = []
+    cur = None
+    for raw_line in (text or "").splitlines():
+        line = raw_line.rstrip()
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        stripped = line.strip()
+        # Top-level section header like "Camera:" or "Kamera:"
+        if indent == 0 and stripped.endswith(":"):
+            continue
+        # Camera name header (typically indent 4, ends with ":")
+        if indent <= 6 and stripped.endswith(":") and ":" not in stripped[:-1]:
+            if cur and cur.get("uid"):
+                cameras.append(cur)
+            cur = {"name": stripped[:-1].strip(), "model_id": "", "uid": ""}
+            continue
+        if cur is None:
+            continue
+        if ":" in stripped:
+            k, v = stripped.split(":", 1)
+            key = k.strip().lower()
+            val = v.strip()
+            if key in ("model id", "modell-id"):
+                cur["model_id"] = val
+            elif key in ("unique id", "eindeutige id"):
+                cur["uid"] = val
+    if cur and cur.get("uid"):
+        cameras.append(cur)
+    return cameras
+
+
+def _is_et_usb_cam(cam: dict) -> bool:
+    name = (cam.get("name") or "").lower()
+    model = (cam.get("model_id") or "").lower()
+    return ("usb2.0_cam1" in name) or ("vendorid_1443" in model and "productid_37424" in model)
+
+
+def _is_builtin_or_virtual_cam(cam: dict) -> bool:
+    name = (cam.get("name") or "").lower()
+    model = (cam.get("model_id") or "").lower()
+    uid = (cam.get("uid") or "").upper()
+    if uid == BUILTIN_MACBOOK_CAM_UID or uid.startswith("6C707041-05AC-"):
+        return True
+    for kw in ("macbook", "facetime", "appleh13", "continuity", "iphone", "ipad", "desk view", "schreibtischansicht", "obs ", "virtual"):
+        if kw in name or kw in model:
+            return True
+    return False
+
+
+def _uid_sort_key(cam: dict):
+    uid = (cam.get("uid") or "").strip().lower()
+    try:
+        return (0, int(uid, 16), uid)
+    except ValueError:
+        return (1, 0, uid)
+
+
+def discover_cameras(profiler_output: str = None, overrides: dict = None) -> dict:
+    """Auto-discover E.T.'s 4 cameras (head, wrist_left, wrist_right, room).
+
+    Returns {"uids": {role: uid_or_None}, "details": {role: cam_dict}, "all": [...]}.
+    """
+    if profiler_output is None:
+        try:
+            res = subprocess.run(
+                ["/usr/sbin/system_profiler", "SPCameraDataType"],
+                capture_output=True, text=True, timeout=8,
+            )
+            profiler_output = res.stdout or ""
+        except Exception:
+            profiler_output = ""
+
+    cams = parse_system_profiler_cameras(profiler_output)
+    et_cams = sorted([c for c in cams if _is_et_usb_cam(c)], key=_uid_sort_key)
+    other_cams = [c for c in cams if not _is_et_usb_cam(c)]
+
+    uids = {role: None for role in CAMERA_ROLES}
+    details = {}
+
+    # 3x USB2.0_CAM1 sorted by Unique ID: lowest=head, middle=wrist_left, highest=wrist_right
+    if len(et_cams) >= 1:
+        uids["head"] = et_cams[0]["uid"]
+        details["head"] = et_cams[0]
+    if len(et_cams) >= 2:
+        uids["wrist_left"] = et_cams[1]["uid"]
+        details["wrist_left"] = et_cams[1]
+    if len(et_cams) >= 3:
+        uids["wrist_right"] = et_cams[2]["uid"]
+        details["wrist_right"] = et_cams[2]
+
+    # Room camera: prefer dedicated external USB webcam, fall back to built-in MacBook camera
+    external_cams = [c for c in other_cams if not _is_builtin_or_virtual_cam(c)]
+    builtin_cams = [
+        c for c in other_cams
+        if (c.get("uid", "").upper() == BUILTIN_MACBOOK_CAM_UID)
+        or ("macbook" in (c.get("name") or "").lower())
+        or ("facetime" in (c.get("name") or "").lower())
+    ]
+    if external_cams:
+        uids["room"] = external_cams[0]["uid"]
+        details["room"] = {**external_cams[0], "source": "external_usb"}
+    elif builtin_cams:
+        uids["room"] = builtin_cams[0]["uid"]
+        details["room"] = {**builtin_cams[0], "source": "builtin_macbook"}
+    elif other_cams:
+        uids["room"] = other_cams[0]["uid"]
+        details["room"] = {**other_cams[0], "source": "other"}
+
+    # Apply explicit CLI overrides when provided (ignore empty or "auto")
+    for role, val in (overrides or {}).items():
+        if role in CAMERA_ROLES and val and str(val).strip().lower() != "auto":
+            uids[role] = str(val).strip()
+            details[role] = {"name": f"override:{role}", "model_id": "", "uid": uids[role], "source": "override"}
+
+    return {"uids": uids, "details": details, "all": cams}
 CAM_SNAP_BIN = "/tmp/et_cam_snap"
 
 # Tiny 1x1 JPEG for --sim mode
@@ -518,9 +645,21 @@ class FeetechBus:
 
 
 class ETRobotController:
-    def __init__(self, sim: bool = False, camera_uid: str = DEFAULT_CAMERA_UID):
+    def __init__(
+        self,
+        sim: bool = False,
+        camera_uid: str = "auto",
+        camera_overrides: dict = None,
+    ):
         self.sim = sim
-        self.camera_uid = camera_uid or DEFAULT_CAMERA_UID
+        self.camera_overrides = dict(camera_overrides or {})
+        if camera_uid and str(camera_uid).strip().lower() != "auto" and "head" not in self.camera_overrides:
+            self.camera_overrides["head"] = str(camera_uid).strip()
+        self._cam_lock = threading.Lock()
+        self.camera_uids = {role: None for role in CAMERA_ROLES}
+        self.camera_details = {}
+        self.camera_uid = DEFAULT_CAMERA_UID
+        self.refresh_cameras()
         self.left = FeetechBus(LEFT_PORT, "Linkes Board", sim=sim)
         self.right = FeetechBus(RIGHT_PORT, "Rechtes Board", sim=sim)
         self._busy = False
@@ -1119,37 +1258,83 @@ class ETRobotController:
             print(f"[ET-Bridge] swiftc unavailable ({e}), will use swift interpreter", flush=True)
         return None
 
-    def _capture_jpeg_base64(self) -> str:
+    def refresh_cameras(self, profiler_output: str = None) -> dict:
+        with self._cam_lock:
+            if self.sim and profiler_output is None:
+                self.camera_uids = {
+                    "head": self.camera_overrides.get("head") or "sim-head",
+                    "wrist_left": self.camera_overrides.get("wrist_left") or "sim-wrist_left",
+                    "wrist_right": self.camera_overrides.get("wrist_right") or "sim-wrist_right",
+                    "room": self.camera_overrides.get("room") or "sim-room",
+                }
+                self.camera_details = {
+                    r: {"name": f"sim:{r}", "uid": u, "source": "sim"}
+                    for r, u in self.camera_uids.items()
+                }
+            else:
+                disc = discover_cameras(profiler_output=profiler_output, overrides=self.camera_overrides)
+                self.camera_uids = disc["uids"]
+                self.camera_details = disc["details"]
+            self.camera_uid = self.camera_uids.get("head") or DEFAULT_CAMERA_UID
+            return {"uids": dict(self.camera_uids), "details": dict(self.camera_details)}
+
+    def get_camera_uid(self, camera: str = "head") -> str:
+        role = {"left_wrist": "wrist_left", "right_wrist": "wrist_right"}.get(camera, camera)
+        with self._cam_lock:
+            uid = self.camera_uids.get(role)
+        if not uid and not self.sim:
+            self.refresh_cameras()
+            with self._cam_lock:
+                uid = self.camera_uids.get(role)
+        return uid or ""
+
+    def _run_cam_snap(self, uid: str, out_path: str):
+        helper = self._ensure_cam_helper()
+        if helper:
+            return subprocess.run(
+                [helper, uid, out_path],
+                capture_output=True, text=True, timeout=10,
+            )
+        src_path = "/tmp/et_cam_snap.swift"
+        with open(src_path, "w", encoding="utf-8") as f:
+            f.write(SWIFT_CAM_SOURCE)
+        return subprocess.run(
+            ["/usr/bin/swift", src_path, uid, out_path],
+            capture_output=True, text=True, timeout=15,
+        )
+
+    def _capture_jpeg_base64(self, camera: str = "head") -> str:
         if self.sim:
             return SIM_DUMMY_JPEG_B64
-        fd, out_path = tempfile.mkstemp(prefix="et_see_", suffix=".jpg")
+        role = {"left_wrist": "wrist_left", "right_wrist": "wrist_right"}.get(camera, camera)
+        uid = self.get_camera_uid(role)
+        if not uid:
+            raise RuntimeError(f"Kamera '{role}' nicht gefunden (keine UID erkannt).")
+        fd, out_path = tempfile.mkstemp(prefix=f"et_see_{role}_", suffix=".jpg")
         os.close(fd)
         try:
-            helper = self._ensure_cam_helper()
-            if helper:
-                res = subprocess.run(
-                    [helper, self.camera_uid, out_path],
-                    capture_output=True, text=True, timeout=10,
-                )
-            else:
-                src_path = "/tmp/et_cam_snap.swift"
-                with open(src_path, "w", encoding="utf-8") as f:
-                    f.write(SWIFT_CAM_SOURCE)
-                res = subprocess.run(
-                    ["/usr/bin/swift", src_path, self.camera_uid, out_path],
-                    capture_output=True, text=True, timeout=15,
-                )
+            res = self._run_cam_snap(uid, out_path)
+            if res.returncode != 0:
+                err = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+                # Auto-refresh camera discovery once if USB topology shifted!
+                if "CAMERA_NOT_FOUND" in err:
+                    self.refresh_cameras()
+                    new_uid = self.get_camera_uid(role)
+                    if new_uid and new_uid != uid:
+                        uid = new_uid
+                        res = self._run_cam_snap(uid, out_path)
+                        err = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
             if res.returncode != 0:
                 err = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
                 if "CAMERA_AUTH_DENIED" in err:
                     raise RuntimeError("macOS Kamera-Berechtigung fehlt fuer diesen Prozess.")
                 if "CAMERA_NOT_FOUND" in err:
-                    raise RuntimeError("E.T.-Kopf-Kamera (USB2.0_CAM1) nicht gefunden.")
-                raise RuntimeError(f"Kamera-Aufnahme fehlgeschlagen: {err[:160]}")
+                    raise RuntimeError(f"Kamera '{role}' (UID {uid}) nicht gefunden.")
+                raise RuntimeError(f"Kamera-Aufnahme ({role}) fehlgeschlagen: {err[:160]}")
             with open(out_path, "rb") as f:
                 raw = f.read()
             if len(raw) < 100:
-                raise RuntimeError("Kamerabild war leer.")
+                raise RuntimeError(f"Kamerabild ({role}) war leer.")
             return base64.b64encode(raw).decode("ascii")
         finally:
             try:
@@ -1595,27 +1780,116 @@ def _build_mcp_client(controller: ETRobotController, mcp_url: str, token: str):
                 self.ctrl.right.stop_wheel(9)
                 self.ctrl.right.stop_wheel(10)
 
+        def _vision_locate_url(self) -> str:
+            base = mcp_url.strip()
+            if base.startswith("wss://"):
+                base = "https://" + base[6:]
+            elif base.startswith("ws://"):
+                base = "http://" + base[5:]
+            # Strip /ws/bridge suffix if present
+            if "/ws/" in base:
+                base = base.split("/ws/", 1)[0]
+            return base.rstrip("/") + "/api/vision-locate"
+
+        def list_cameras(self):
+            if not self.ctrl.sim:
+                self.ctrl.refresh_cameras()
+            return {
+                "uids": dict(self.ctrl.camera_uids),
+                "details": dict(self.ctrl.camera_details),
+            }
+
         def snap(self, camera: str):
-            if camera != "head":
-                raise et_mcp_client.SafetyViolation(
-                    f"Camera '{camera}' is not wired into et_cam_snap yet; use camera='head'."
-                )
+            role = et_mcp_client.normalize_camera_name(camera)
             if self.ctrl.sim:
                 b64 = SIM_DUMMY_JPEG_B64
+                uid = self.ctrl.camera_uids.get(role) or f"sim-{role}"
+                name = f"sim:{role}"
             else:
-                b64 = self.ctrl._capture_jpeg_base64()
+                b64 = self.ctrl._capture_jpeg_base64(role)
+                uid = self.ctrl.get_camera_uid(role)
+                name = (self.ctrl.camera_details.get(role) or {}).get("name", role)
             return {
-                "camera": "head",
+                "camera": role,
+                "camera_uid": uid,
+                "camera_name": name,
                 "mime": "image/jpeg",
                 "image_base64": b64,
                 "bytes": len(base64.b64decode(b64)),
-                "camera_uid": self.ctrl.camera_uid,
             }
+
+        def locate_object(self, image_b64: str, target: str, camera: str):
+            if self.ctrl.sim:
+                return {
+                    "ok": True,
+                    "found": True,
+                    "label": target,
+                    "cx": 0.48,
+                    "cy": 0.52,
+                    "bbox": [0.40, 0.44, 0.56, 0.60],
+                    "confidence": 0.92,
+                    "note": f"Simulated vision grounding for '{target}' on '{camera}'.",
+                    "model": "sim-mock-vision",
+                }
+            url = self._vision_locate_url()
+            payload = json.dumps({
+                "image_base64": image_b64,
+                "target": target,
+                "camera": camera,
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                url,
+                data=payload,
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {token}",
+                    "User-Agent": "et-bridge/1.1",
+                },
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=25) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as he:
+                err_txt = he.read().decode("utf-8", errors="replace")[:200]
+                raise RuntimeError(f"Vision locate HTTP {he.code}: {err_txt}")
+            except Exception as exc:
+                raise RuntimeError(f"Vision locate request failed: {exc}")
+            if not body.get("ok"):
+                raise RuntimeError(f"Vision locate error: {body.get('error') or body}")
+            return body
 
     class BridgeMcpExecutor(et_mcp_client.EtMcpExecutor):
         def __init__(self, adapter: BridgeHardwareAdapter, ctrl: ETRobotController):
             super().__init__(adapter=adapter)
             self.ctrl = ctrl
+
+        def _watchdog_guard(self):
+            """Serialize MCP auto-park with face-app gestures; retry if the robot is busy."""
+            import contextlib
+
+            @contextlib.contextmanager
+            def guard():
+                if self.ctrl._busy:
+                    yield False
+                    return
+                with self.ctrl._serial_lock:
+                    if self.ctrl._busy:
+                        yield False
+                        return
+                    self.ctrl._busy = True
+                    try:
+                        yield True
+                    finally:
+                        try:
+                            self.adapter.zero_wheels()
+                        except Exception:
+                            pass
+                        try:
+                            self.adapter.close_all()
+                        finally:
+                            self.ctrl._busy = False
+            return guard()
 
         def _tool_run_action(self, args):
             action = args.get("action")
@@ -1658,7 +1932,7 @@ def _build_mcp_client(controller: ETRobotController, mcp_url: str, token: str):
                     finally:
                         self.adapter.close_all()
 
-            if name == "et_snap":
+            if name in ("et_snap", "et_locate_object", "et_calibration_status", "et_calibrate_point"):
                 return super().execute_tool(name, args)
 
             # Motion tools (et_look, et_move_arm, et_set_gripper, et_run_sequence, et_park)
@@ -1701,7 +1975,10 @@ async def main():
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--sim", action="store_true", help="Run in simulation mode without serial hardware")
     parser.add_argument("--check-voltage", action="store_true", help="Read-only: print ports and servo voltages, never moves a servo")
-    parser.add_argument("--camera-uid", default=DEFAULT_CAMERA_UID, help="AVFoundation uniqueID of E.T.'s head USB camera (or 'auto')")
+    parser.add_argument("--camera-uid", default="auto", help="Override head camera UID (default: auto-discover)")
+    parser.add_argument("--wrist-left-uid", default="auto", help="Override left wrist camera UID (default: auto-discover)")
+    parser.add_argument("--wrist-right-uid", default="auto", help="Override right wrist camera UID (default: auto-discover)")
+    parser.add_argument("--room-camera-uid", default="auto", help="Override room camera UID (default: auto-discover)")
     parser.add_argument("--mcp-url", default=DEFAULT_MCP_URL, help="Cloudflare Worker WebSocket URL for E.T. MCP v1")
     parser.add_argument("--mcp-token-file", default=DEFAULT_MCP_TOKEN_FILE, help="Path to file containing BRIDGE_AUTH_TOKEN")
     parser.add_argument("--no-mcp", action="store_true", help="Disable outbound E.T. MCP v1 bridge client")
@@ -1711,7 +1988,14 @@ async def main():
         print(json.dumps(ETRobotController(sim=False).voltage_report(), indent=2, ensure_ascii=False))
         return
 
-    controller = ETRobotController(sim=args.sim, camera_uid=args.camera_uid)
+    cam_overrides = {
+        "head": args.camera_uid,
+        "wrist_left": args.wrist_left_uid,
+        "wrist_right": args.wrist_right_uid,
+        "room": args.room_camera_uid,
+    }
+    controller = ETRobotController(sim=args.sim, camera_overrides=cam_overrides)
+    print(f"[ET-Bridge] Discovered cameras: {json.dumps(controller.camera_uids)}", flush=True)
     if not args.sim:
         t_cam = time.time()
         helper = controller._ensure_cam_helper()
