@@ -43,8 +43,10 @@ import random
 import select
 import struct
 import subprocess
+import sys
 import tempfile
 import termios
+import threading
 import time
 
 # Verified XLeRobot 0.4.0 ports & constants
@@ -60,6 +62,10 @@ POS_MIN = 200
 POS_MAX = 3900
 
 MIN_VOLTAGE = 9.0  # Volts; below -> refuse to move
+RPS_HOLD_TORQUE_LIMIT = 650  # Gentle holding torque while E.T. holds RPS hand up
+RPS_HOLD_TIMEOUT_SEC = 30.0  # Auto-park safety watchdog timeout
+DEFAULT_MCP_URL = "wss://et-mcp.david-neuhaus.workers.dev/ws/bridge"
+DEFAULT_MCP_TOKEN_FILE = os.path.expanduser("~/.et_mcp_bridge_token")
 
 # Verified safe folded rest poses
 ARM_REST = {1: 2048, 2: 1526, 3: 3051, 4: 2209, 5: 2001, 6: 2053}
@@ -518,8 +524,14 @@ class ETRobotController:
         self.left = FeetechBus(LEFT_PORT, "Linkes Board", sim=sim)
         self.right = FeetechBus(RIGHT_PORT, "Rechtes Board", sim=sim)
         self._busy = False
+        self._serial_lock = threading.RLock()
         self._moved = {"left": set(), "right": set()}
         self._holding = False          # right gripper softly holding an object
+        self._rps_holding = False      # right arm holding rock-paper-scissors pose
+        self._rps_start = None         # pre-RPS right arm positions for clean return
+        self._rps_timer = None         # 30s safety auto-park timer
+        self._rps_timer_lock = threading.Lock()
+        self._rps_timeout_sec = RPS_HOLD_TIMEOUT_SEC
         self._last_choice = None
         self._action_message = None
 
@@ -573,25 +585,97 @@ class ETRobotController:
         bus = self._bus(side)
         return bus.sim or bus.fd is not None
 
-    def _safe_shutdown(self, keep_soft_grip: bool = False):
+    def _cancel_rps_watchdog(self):
+        with self._rps_timer_lock:
+            if self._rps_timer is not None:
+                try:
+                    self._rps_timer.cancel()
+                except Exception:
+                    pass
+                self._rps_timer = None
+
+    def _start_rps_watchdog(self, timeout_sec: float = None):
+        timeout = self._rps_timeout_sec if timeout_sec is None else float(timeout_sec)
+        self._cancel_rps_watchdog()
+        t = threading.Timer(timeout, self._rps_auto_park)
+        t.daemon = True
+        with self._rps_timer_lock:
+            self._rps_timer = t
+        t.start()
+
+    def _rps_auto_park(self):
+        """Safety watchdog: if E.T. is still holding RPS pose after timeout, return right arm to start & torque off."""
+        with self._rps_timer_lock:
+            self._rps_timer = None
+        if not self._rps_holding:
+            return
+        if self._busy:
+            # Another command (e.g. execute_see) is active right now; retry shortly
+            self._start_rps_watchdog(2.0)
+            return
+        with self._serial_lock:
+            if not self._rps_holding or self._busy:
+                return
+            self._busy = True
+            rps_start = dict(self._rps_start) if self._rps_start else {("right", sid): pos for sid, pos in ARM_REST.items()}
+            self._rps_holding = False
+            self._rps_start = None
+            opened = False
+            print("[ET-Bridge] RPS safety watchdog fired -> returning right arm to start & torque off", flush=True)
+            try:
+                if not self.sim:
+                    self.right.open()
+                opened = True
+                self.right.stop_wheel(9)
+                self.right.stop_wheel(10)
+                try:
+                    self.check_power(("right",))
+                except PowerError as e:
+                    print(f"[ET-Bridge] RPS auto-park power check failed: {e}", flush=True)
+                    return
+                for sid in range(1, 7):
+                    self.right.set_torque_limit(sid, GRIP_FULL_LIMIT)
+                self._return_to_start({k: v for k, v in rps_start.items() if k[0] == "right"})
+            except Exception as e:
+                print(f"[ET-Bridge] RPS auto-park error: {e!r}", flush=True)
+            finally:
+                try:
+                    if opened:
+                        self._safe_shutdown(keep_soft_grip=self._holding, keep_rps_hold=False, sides=("right",))
+                    elif not self.sim:
+                        self.right.close()
+                finally:
+                    self._busy = False
+
+    def _safe_shutdown(self, keep_soft_grip: bool = False, keep_rps_hold: bool = False, sides=None):
         """Guaranteed wheel stop + torque off on all servos of opened boards.
-        While an object is softly held, ONLY the right gripper (ID 6) keeps torque on
-        at the soft limit (reg 48 = 380)."""
+        - While an object is softly held, ONLY the right gripper (ID 6) keeps torque on at soft limit.
+        - While holding a Rock-Paper-Scissors pose, right arm (IDs 1..6) keeps gentle holding torque on.
+        - When sides is specified (e.g. ('left',) during execute_see), untouched boards are left alone."""
+        target_sides = set(sides) if sides is not None else {"left", "right"}
         try:
-            if self._board_open("right"):
+            if "right" in target_sides and self._board_open("right"):
                 for wid in (9, 10):
                     self.right.stop_wheel(wid)
                 for sid in range(1, 7):
+                    if keep_rps_hold:
+                        self.right.set_torque_limit(sid, RPS_HOLD_TORQUE_LIMIT)
+                        self.right.set_torque(sid, True)
+                        continue
                     if keep_soft_grip and sid == 6:
                         self.right.set_torque_limit(6, GRIP_SOFT_LIMIT)
                         self.right.set_torque(6, True)
                         continue
+                    self.right.set_torque_limit(sid, GRIP_FULL_LIMIT)
                     self.right.set_torque(sid, False)
-            if self._board_open("left"):
+            if "left" in target_sides and self._board_open("left"):
                 for sid in range(1, 9):
                     self.left.set_torque(sid, False)
         finally:
-            self._close_all()
+            if "left" in target_sides:
+                self.left.close()
+            if "right" in target_sides:
+                self.right.close()
 
     def _enable(self, side: str, ids):
         bus = self._bus(side)
@@ -923,8 +1007,15 @@ class ETRobotController:
             else:
                 self._move("right", 5, PRESENT_ID5, 320)
                 self._move("right", 6, GRIP_OPEN, 340)
-            self._pause(3.0)
-            self._action_message = f"Schere, Stein, Papier: E.T. hat {choice} gezeigt!"
+            self._pause(0.6)
+            # Hold the chosen RPS pose so Lina & David see it and E.T. can look with the camera first.
+            # Gentle holding torque + 30s safety auto-park watchdog protect the servos.
+            for sid in range(1, 7):
+                self.right.set_torque_limit(sid, RPS_HOLD_TORQUE_LIMIT)
+            self._rps_holding = True
+            self._rps_start = {k: v for k, v in start.items() if k[0] == "right"}
+            self._start_rps_watchdog()
+            self._action_message = f"Schere, Stein, Papier: E.T. zeigt {choice} und haelt die Hand oben!"
 
         elif action == "shrug":
             for side in ("left", "right"):
@@ -1172,9 +1263,9 @@ class ETRobotController:
         finally:
             try:
                 if not self.sim and opened:
-                    self._safe_shutdown()
+                    self._safe_shutdown(keep_soft_grip=self._holding, keep_rps_hold=self._rps_holding, sides=("left",))
                 elif not self.sim:
-                    self._close_all()
+                    self.left.close()
             finally:
                 self._busy = False
 
@@ -1187,13 +1278,21 @@ class ETRobotController:
             return {"status": "busy", "message": "E.T. fuehrt gerade noch eine Geste aus."}
         self._busy = True
         self._moved = {"left": set(), "right": set()}
-        print(f"[ET-Bridge] Executing action={action!r} (sim={self.sim})", flush=True)
+        self._cancel_rps_watchdog()
+        was_rps_holding = self._rps_holding
+        saved_rps_start = dict(self._rps_start) if self._rps_start else None
+        if action != "rock_paper_scissors":
+            self._rps_holding = False
+            self._rps_start = None
+        print(f"[ET-Bridge] Executing action={action!r} (sim={self.sim}, was_rps={was_rps_holding})", flush=True)
         opened = False
         try:
             sides = ACTION_BOARDS[action]
             open_sides = list(sides)
             if action in HEAD_ACTIONS and "left" not in open_sides:
                 open_sides.append("left")
+            if was_rps_holding and "right" not in open_sides:
+                open_sides.append("right")
             try:
                 if not self.sim:
                     for side in open_sides:
@@ -1231,6 +1330,15 @@ class ETRobotController:
                     self._bus(side).set_torque_limit(6, GRIP_FULL_LIMIT)
                 self._holding = False
 
+            # If we were holding an RPS pose and now run another round or a follow-up action,
+            # restore full torque limit on right arm and anchor return-to-start to the original pre-RPS pose.
+            if was_rps_holding:
+                for sid in range(1, 7):
+                    self.right.set_torque_limit(sid, GRIP_FULL_LIMIT)
+                if start is not None and saved_rps_start:
+                    for k, v in saved_rps_start.items():
+                        start[k] = v
+
             returned = None
             try:
                 if action in (
@@ -1242,8 +1350,11 @@ class ETRobotController:
                     self._run_gesture(action, start or {})
             finally:
                 # Always go back to the exact start pose BEFORE finally: switches torque off.
-                # hold_object returns joints 1-5 itself and leaves gripper ID 6 softly closed.
-                if start:
+                # - rock_paper_scissors holds its pose until the follow-up reaction / park / 30s watchdog.
+                # - hold_object returns joints 1-5 itself and leaves gripper ID 6 softly closed.
+                if action == "rock_paper_scissors" and self._rps_holding:
+                    returned = False
+                elif start:
                     try:
                         if action == "hold_object":
                             arm_start = {k: v for k, v in start.items() if k != ("right", 6)}
@@ -1266,6 +1377,7 @@ class ETRobotController:
                 res["returned_to_start"] = returned
             if action == "rock_paper_scissors":
                 res["choice"] = self._last_choice
+                res["holding_rps"] = self._rps_holding
             if action == "hold_object":
                 res["holding"] = True
             return res
@@ -1275,7 +1387,7 @@ class ETRobotController:
         finally:
             try:
                 if opened:
-                    self._safe_shutdown(keep_soft_grip=self._holding)
+                    self._safe_shutdown(keep_soft_grip=self._holding, keep_rps_hold=self._rps_holding)
                 elif not self.sim:
                     self._close_all()
             finally:
@@ -1392,6 +1504,197 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
             pass
 
 
+
+# ---------------------------------------------------------------------------
+# E.T. MCP v1 Bridge Adapter (System 0/1 integration with real serial buses)
+# ---------------------------------------------------------------------------
+
+def _build_mcp_client(controller: ETRobotController, mcp_url: str, token: str):
+    """Build BridgeHardwareAdapter + BridgeMcpExecutor + EtMcpBridgeClient using et_mcp_client.py."""
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    import et_mcp_client  # pure-stdlib sibling module
+
+    class BridgeHardwareAdapter(et_mcp_client.HardwareAdapter):
+        def __init__(self, ctrl: ETRobotController):
+            self.ctrl = ctrl
+            self.mode = "sim" if ctrl.sim else "hardware"
+            self.tick_sleep = 0.0 if ctrl.sim else et_mcp_client.TICK_INTERVAL_SEC
+
+        def _ensure_open(self, side: str):
+            bus = self.ctrl._bus(side)
+            if not self.ctrl.sim and bus.fd is None:
+                bus.open()
+            return bus
+
+        def close_all(self):
+            if not self.ctrl.sim:
+                self.ctrl._close_all()
+
+        def read_voltage(self, side: str) -> float:
+            bus = self._ensure_open(side)
+            ids = (1, 7) if side == "left" else (1, 9)
+            for sid in ids:
+                v = bus.read_voltage(sid)
+                if v is not None:
+                    return float(v)
+            raise RuntimeError(f"{bus.name}: kein Servo antwortet. {POWER_HINT}")
+
+        def read_arm_positions(self, arm: str):
+            bus = self._ensure_open(arm)
+            out = {}
+            for sid in range(1, 7):
+                p = bus.read_position(sid)
+                if p is None:
+                    raise RuntimeError(f"{bus.name} Servo {sid}: keine Position lesbar.")
+                out[sid] = int(p)
+            return out
+
+        def read_head_positions(self):
+            bus = self._ensure_open("left")
+            out = {}
+            for sid in (7, 8):
+                p = bus.read_position(sid)
+                if p is None:
+                    raise RuntimeError(f"Linkes Board Kopf-Servo {sid}: keine Position lesbar.")
+                out[sid] = int(p)
+            return out
+
+        def write_arm_positions(self, arm: str, targets):
+            bus = self._ensure_open(arm)
+            for sid, pos in targets.items():
+                bus.move_to(int(sid), int(pos), speed=450)
+
+        def write_head_positions(self, targets):
+            bus = self._ensure_open("left")
+            for sid, pos in targets.items():
+                bus.move_to(int(sid), int(pos), speed=380)
+
+        def set_torque_enable(self, side: str, servo_ids, enabled: bool) -> None:
+            bus = self._ensure_open(side)
+            for sid in servo_ids:
+                if enabled:
+                    bus.prepare_position_servo(int(sid))
+                else:
+                    bus.set_torque(int(sid), False)
+
+        def set_torque_limit(self, arm: str, servo_id: int, limit: int) -> None:
+            bus = self._ensure_open(arm)
+            bus.set_torque_limit(int(servo_id), int(limit))
+
+        def read_current_units(self, arm: str, servo_id: int) -> int:
+            bus = self._ensure_open(arm)
+            ma = bus.read_current_ma(int(servo_id))
+            if ma is None:
+                return 0
+            return int(round(ma / CURRENT_UNIT_MA))
+
+        def zero_wheels(self) -> None:
+            if self.ctrl._board_open("right"):
+                self.ctrl.right.stop_wheel(9)
+                self.ctrl.right.stop_wheel(10)
+
+        def snap(self, camera: str):
+            if camera != "head":
+                raise et_mcp_client.SafetyViolation(
+                    f"Camera '{camera}' is not wired into et_cam_snap yet; use camera='head'."
+                )
+            if self.ctrl.sim:
+                b64 = SIM_DUMMY_JPEG_B64
+            else:
+                b64 = self.ctrl._capture_jpeg_base64()
+            return {
+                "camera": "head",
+                "mime": "image/jpeg",
+                "image_base64": b64,
+                "bytes": len(base64.b64decode(b64)),
+                "camera_uid": self.ctrl.camera_uid,
+            }
+
+    class BridgeMcpExecutor(et_mcp_client.EtMcpExecutor):
+        def __init__(self, adapter: BridgeHardwareAdapter, ctrl: ETRobotController):
+            super().__init__(adapter=adapter)
+            self.ctrl = ctrl
+
+        def _tool_run_action(self, args):
+            action = args.get("action")
+            if action not in ACTION_BOARDS:
+                raise et_mcp_client.SafetyViolation(
+                    f"Refused action={action!r}: must be one of {sorted(ACTION_BOARDS.keys())}."
+                )
+            res = self.ctrl.execute_action(action)
+            if res.get("status") != "ok":
+                raise RuntimeError(res.get("message") or f"Action {action} failed: {res.get('status')}")
+            return {"ok": True, "action": action, **res}
+
+        def execute_tool(self, name: str, args=None):
+            args = args if isinstance(args, dict) else {}
+            if name == "et_stop":
+                self.ctrl._cancel_rps_watchdog()
+                self.ctrl._rps_holding = False
+                self.ctrl._rps_start = None
+                return super().execute_tool(name, args)
+
+            if name == "et_run_action":
+                # Route directly through ETRobotController (manages its own busy lock, ports & safe shutdown)
+                with self._motion_lock:
+                    self.abort_event.clear()
+                    t0 = time.monotonic()
+                    try:
+                        res = self._tool_run_action(args)
+                        self._audit(name, args, True, None, (time.monotonic() - t0) * 1000.0)
+                        return {"ok": True, "result": res}
+                    except Exception as exc:
+                        self._audit(name, args, False, str(exc), (time.monotonic() - t0) * 1000.0)
+                        return {"ok": False, "error": str(exc)}
+
+            if name == "et_status":
+                with self.ctrl._serial_lock:
+                    if self.ctrl._busy:
+                        return {"ok": False, "error": "E.T. fuehrt gerade noch eine Bewegung aus."}
+                    try:
+                        return super().execute_tool(name, args)
+                    finally:
+                        self.adapter.close_all()
+
+            if name == "et_snap":
+                return super().execute_tool(name, args)
+
+            # Motion tools (et_look, et_move_arm, et_set_gripper, et_run_sequence, et_park)
+            with self.ctrl._serial_lock:
+                if self.ctrl._busy:
+                    return {"ok": False, "error": "E.T. fuehrt gerade noch eine Bewegung aus."}
+                self.ctrl._cancel_rps_watchdog()
+                self.ctrl._rps_holding = False
+                self.ctrl._rps_start = None
+                self.ctrl._busy = True
+                try:
+                    return super().execute_tool(name, args)
+                finally:
+                    try:
+                        self.adapter.zero_wheels()
+                    except Exception:
+                        pass
+                    self.adapter.close_all()
+                    self.ctrl._busy = False
+
+    adapter = BridgeHardwareAdapter(controller)
+    executor = BridgeMcpExecutor(adapter, controller)
+    client = et_mcp_client.EtMcpBridgeClient(ws_url=mcp_url, bridge_token=token, executor=executor)
+    return adapter, executor, client
+
+
+def _load_mcp_token(token_file: str) -> str:
+    env_tok = os.environ.get("BRIDGE_AUTH_TOKEN")
+    if env_tok and env_tok.strip():
+        return env_tok.strip()
+    if token_file and os.path.isfile(token_file):
+        with open(token_file, "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+    return ""
+
+
 async def main():
     parser = argparse.ArgumentParser(description="E.T. (XLeRobot) WebSocket Bridge")
     parser.add_argument("--host", default="0.0.0.0")
@@ -1399,6 +1702,9 @@ async def main():
     parser.add_argument("--sim", action="store_true", help="Run in simulation mode without serial hardware")
     parser.add_argument("--check-voltage", action="store_true", help="Read-only: print ports and servo voltages, never moves a servo")
     parser.add_argument("--camera-uid", default=DEFAULT_CAMERA_UID, help="AVFoundation uniqueID of E.T.'s head USB camera (or 'auto')")
+    parser.add_argument("--mcp-url", default=DEFAULT_MCP_URL, help="Cloudflare Worker WebSocket URL for E.T. MCP v1")
+    parser.add_argument("--mcp-token-file", default=DEFAULT_MCP_TOKEN_FILE, help="Path to file containing BRIDGE_AUTH_TOKEN")
+    parser.add_argument("--no-mcp", action="store_true", help="Disable outbound E.T. MCP v1 bridge client")
     args = parser.parse_args()
 
     if args.check_voltage:
@@ -1418,10 +1724,29 @@ async def main():
         args.host,
         args.port,
     )
+    mcp_client = None
+    if not args.no_mcp and args.mcp_url:
+        token = _load_mcp_token(args.mcp_token_file)
+        if token:
+            try:
+                _, _, mcp_client = _build_mcp_client(controller, args.mcp_url, token)
+                mcp_thread = threading.Thread(target=mcp_client.run_forever, name="et-mcp-client", daemon=True)
+                mcp_thread.start()
+                print(f"[ET-Bridge] E.T. MCP v1 client started -> {args.mcp_url}", flush=True)
+            except Exception as e:
+                print(f"[ET-Bridge] Failed to start E.T. MCP v1 client: {e!r}", flush=True)
+        else:
+            print(f"[ET-Bridge] E.T. MCP v1 skipped (no token at {args.mcp_token_file})", flush=True)
+
     mode = "SIMULATION" if args.sim else "HARDWARE"
     print(f"[ET-Bridge] Listening on ws://{args.host}:{args.port} ({mode})", flush=True)
-    async with server:
-        await server.serve_forever()
+    try:
+        async with server:
+            await server.serve_forever()
+    finally:
+        controller._cancel_rps_watchdog()
+        if mcp_client is not None:
+            mcp_client.stop()
 
 
 if __name__ == "__main__":
