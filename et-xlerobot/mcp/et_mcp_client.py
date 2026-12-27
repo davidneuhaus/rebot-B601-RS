@@ -388,6 +388,20 @@ CUP_V21_TRANSIT_RAISE_M = 0.018
 # et_body_model: 0 hard collisions with the held cup.
 CUP_V23_TRANSIT_TICKS = {1: 1677, 2: 1719, 3: 2242, 4: 2885, 5: 930}
 CUP_V23_TRANSIT_RAISE_M = 0.036
+# cup_v25: seamless cupholder placement straight after the post-lift check.
+# cup_v24 video: after the transit lift the cup already hung centred over the white bowl
+# (transit wrist FK (0.1637, -0.1047, 0.0722), elevation -90 deg). The separate place.py
+# then moved to (0.072, -0.090): 9.2 cm back toward the centre column and 1.5 cm to the
+# left, which pulled the cup into the rear bowl rim. Place at the transit (x, y) instead.
+# et_body_model: 0 hard collisions with the held cup for transit -> above -> set-down,
+# and 0 hard collisions for the vertical retreat and the park (cup released).
+CUP_V25_PLACE_X_M = 0.1637
+CUP_V25_PLACE_Y_M = -0.1047
+CUP_V25_ABOVE_Z_M = 0.084
+CUP_V25_SET_DOWN_Z_M = 0.028
+CUP_V25_RETREAT_Z_M = 0.105
+CUP_V25_PLACE_ELEV_DEG = -90.0
+CUP_V25_PLACE_TARGETS = ("cupholder",)
 RIM_WRIST_SERVO_TOL = 0.045
 RIM_WRIST_MIN_CONFIDENCE = 0.45
 # cup_v13: minimum wrist-camera confidence for a post-lift "held" to override the head camera.
@@ -2420,6 +2434,12 @@ class EtMcpExecutor:
             f"is still standing firmly on the cardboard or table, and write 'still on table' in the note."
         )
         out: Dict[str, Any] = {"checked": False, "held": None, "views": {}}
+        # cup_v25: the head and wrist_right checks are independent OpenAI calls. In cup_v24
+        # they ran one after the other and the arm hovered ~20-40 s over the bowl.
+        # Capture + prepare both images first (sequential, camera/CPU work), then run the
+        # two vision requests in parallel (stdlib ThreadPoolExecutor). The evaluation of
+        # each answer and the combination rules are unchanged.
+        prepared: Dict[str, Dict[str, Any]] = {}
         for cam in ("head", wrist_cam):
             try:
                 snap = self.adapter.snap(cam)
@@ -2457,7 +2477,38 @@ class EtMcpExecutor:
                             "Only if it is completely GONE from its spot on the tray/table (lifted high away), "
                             "write 'gone from tray' and set found=true."
                         )
-                loc = self.adapter.locate_object(b64, cam_question, cam)
+                prepared[cam] = {"b64": b64, "question": cam_question, "compared": compared, "pink_still": pink_still}
+            except Exception as exc:
+                out["views"][cam] = {"error": str(exc)[:200]}
+
+        answers: Dict[str, Any] = {}
+        errors: Dict[str, Exception] = {}
+        if prepared:
+            import concurrent.futures
+            _t_par = time.monotonic()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                futures = {
+                    cam: pool.submit(self.adapter.locate_object, p["b64"], p["question"], cam)
+                    for cam, p in prepared.items()
+                }
+                for cam, fut in futures.items():
+                    try:
+                        answers[cam] = fut.result()
+                    except Exception as exc:
+                        errors[cam] = exc
+            out["parallel_vision"] = True
+            out["vision_wall_sec"] = round(time.monotonic() - _t_par, 3)
+
+        for cam in ("head", wrist_cam):
+            if cam not in prepared:
+                continue
+            if cam in errors:
+                out["views"][cam] = {"error": str(errors[cam])[:200]}
+                continue
+            try:
+                compared = prepared[cam]["compared"]
+                pink_still = prepared[cam]["pink_still"]
+                loc = answers[cam]
                 view_found = bool(loc.get("found"))
                 note_verdict = None
                 if compared:
@@ -2998,6 +3049,130 @@ class EtMcpExecutor:
         scale = new_rh / rh
         return round(x * scale, 4), round(y * scale, 4)
 
+    def _cupholder_place_ticks(self, arm: str, z: float) -> Dict[int, int]:
+        """IK ticks for the cupholder place column at wrist height z, gripper straight down."""
+        pitch = rim_pitch_for_elevation(
+            arm, CUP_V25_PLACE_X_M, CUP_V25_PLACE_Y_M, float(z),
+            elbow_branch=1, elev_deg=CUP_V25_PLACE_ELEV_DEG,
+        )
+        ticks = compute_so101_ik(
+            arm, CUP_V25_PLACE_X_M, CUP_V25_PLACE_Y_M, float(z),
+            wrist_pitch_deg=pitch,
+            wrist_roll_deg=GRASP_RIM_ROLL_DEG,
+            elbow_branch=1,
+        )
+        return {int(k): int(v) for k, v in ticks.items()}
+
+    def _move_arm_synchronized_soft(
+        self,
+        arm: str,
+        targets: Dict[int, int],
+        speed: float,
+        soft_grip: bool = True,
+    ) -> Dict[int, int]:
+        """One continuous joint-synchronised move (all joints start and arrive together).
+
+        cup_v25: _move_arm_interpolated rate-limits every joint separately, so on a long
+        vertical move J2/J3 finish early while J4 still turns and the straight-down cup
+        swings back (place.py split the descent into 14 stops to avoid that). Moving all
+        joints proportionally keeps the elevation within ~0.3 deg of -90 deg and x/y
+        within ~3 mm over the whole descent, in one uninterrupted 50 Hz motion.
+        soft_grip keeps the gripper torque limit (reg 48) low while the cup is held.
+        """
+        targets = {int(k): int(v) for k, v in targets.items()}
+        validate_arm_ticks(arm, targets)
+        current = {int(k): int(v) for k, v in self.adapter.read_arm_positions(arm).items()}
+        servo_ids = sorted(targets.keys())
+        start = {sid: int(current.get(sid, targets[sid])) for sid in servo_ids}
+        max_delta = max(abs(targets[sid] - start[sid]) for sid in servo_ids)
+        max_step = max(2, int(round(MAX_STEP_PER_TICK * speed)))
+        n = max(1, int(math.ceil(max_delta / float(max_step))))
+        ok = False
+        self._motion_started = True
+        self.adapter.set_torque_enable(arm, servo_ids, True)
+        try:
+            if soft_grip:
+                # Enabling torque (reg 40) resets the STS3215 torque limit (reg 48) to 1000.
+                self.adapter.set_torque_limit(arm, 6, SOFT_GRIP_TORQUE)
+            for i in range(1, n + 1):
+                if self.abort_event.is_set():
+                    raise InterruptedError("Motion aborted by et_stop")
+                frac = i / float(n)
+                cmd = {sid: int(round(start[sid] + (targets[sid] - start[sid]) * frac)) for sid in servo_ids}
+                self.adapter.write_arm_positions(arm, cmd)
+                if i < n:
+                    sleep_s = self._tick_sleep_sec()
+                    if sleep_s > 0:
+                        if self.abort_event.wait(sleep_s):
+                            raise InterruptedError("Motion aborted by et_stop")
+            ok = True
+            return self.adapter.read_arm_positions(arm)
+        finally:
+            if soft_grip:
+                self._finish_move(arm, servo_ids, ok, True, True, soft_grip=True)
+            else:
+                self._finish_move(arm, servo_ids, ok, True, True)
+
+    def _place_in_cupholder(self, arm: str) -> Dict[str, Any]:
+        """cup_v25: straight-down cupholder placement from the transit pose, then park.
+
+        transit (x, y) -> above z=0.084 -> set down z=0.028 (one smooth synchronised
+        descent) -> open gripper (reg 48 = 1000) -> vertical retreat z=0.105 -> park
+        (torque off on every servo, wheels zeroed).
+        """
+        out: Dict[str, Any] = {"ok": False, "target": "cupholder", "arm": arm, "steps": []}
+        released = False
+        try:
+            self._check_voltage([arm])
+            self.adapter.set_torque_limit(arm, 6, SOFT_GRIP_TORQUE)
+            above = self._cupholder_place_ticks(arm, CUP_V25_ABOVE_Z_M)
+            seat = self._cupholder_place_ticks(arm, CUP_V25_SET_DOWN_Z_M)
+            retreat = self._cupholder_place_ticks(arm, CUP_V25_RETREAT_Z_M)
+            out["waypoints"] = {
+                "xy_m": [CUP_V25_PLACE_X_M, CUP_V25_PLACE_Y_M],
+                "above": {"z_m": CUP_V25_ABOVE_Z_M, "ticks": above},
+                "set_down": {"z_m": CUP_V25_SET_DOWN_Z_M, "ticks": seat},
+                "retreat": {"z_m": CUP_V25_RETREAT_Z_M, "ticks": retreat},
+            }
+            fin = self._move_arm_synchronized_soft(arm, above, speed=0.3, soft_grip=True)
+            out["steps"].append({"step": "above_holder", "final_ticks": fin})
+            fin = self._move_arm_synchronized_soft(arm, seat, speed=0.25, soft_grip=True)
+            out["steps"].append({"step": "set_down", "final_ticks": fin})
+            # Release: restore full gripper torque limit (reg 48 = 1000) and open.
+            self.adapter.set_torque_limit(arm, 6, FULL_TORQUE)
+            opened = self._tool_set_gripper({"arm": arm, "mode": "open"})
+            released = True
+            out["steps"].append({"step": "open_gripper", "final_tick": opened.get("final_tick"),
+                                 "torque_limit_reg48": opened.get("torque_limit_reg48")})
+            self._interruptible_pause(0.3)
+            fin = self._move_arm_synchronized_soft(arm, retreat, speed=0.3, soft_grip=False)
+            out["steps"].append({"step": "retreat", "final_ticks": fin})
+            out["released"] = True
+            out["ok"] = True
+            return out
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            out["error"] = str(exc)[:300]
+            out["released"] = released
+            return out
+        finally:
+            # Always park and switch torque off so nothing twitches or holds afterwards.
+            try:
+                park = self._tool_park({"speed": 0.3})
+                out["park"] = {"parked": bool(park.get("parked")), "torque_disabled": bool(park.get("torque_disabled"))}
+            except Exception as exc:
+                out["park"] = {"parked": False, "error": str(exc)[:200]}
+                try:
+                    self._cancel_watchdog()
+                    self._all_torque_off()
+                except Exception:
+                    pass
+            try:
+                self.adapter.zero_wheels()
+            except Exception:
+                pass
+
     def _tool_grasp_object(self, args: Dict[str, Any]) -> Dict[str, Any]:
         _t_grasp_start = time.monotonic()
         _timings: Dict[str, float] = {}
@@ -3022,6 +3197,15 @@ class EtMcpExecutor:
         grasp_style = str(args.get("grasp_style", "auto")).strip().lower()
         if grasp_style not in ("auto", "side", "rim"):
             raise SafetyViolation(f"Refused grasp_style={grasp_style!r}: must be 'auto', 'side', or 'rim'.")
+        # cup_v25: optional seamless placement after a confirmed grasp (default None = cup_v24 behaviour).
+        place_target_raw = args.get("place_target", None)
+        place_target = None if place_target_raw is None else str(place_target_raw).strip().lower()
+        if place_target in ("", "none", "null"):
+            place_target = None
+        if place_target is not None and place_target not in CUP_V25_PLACE_TARGETS:
+            raise SafetyViolation(
+                f"Refused place_target={place_target_raw!r}: must be one of {list(CUP_V25_PLACE_TARGETS)} or omitted."
+            )
 
         # Prepare run directory for images & telemetry
         ts_slug = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d_%H%M%S")
@@ -3835,6 +4019,20 @@ class EtMcpExecutor:
             else:
                 retry_reasons.append(f"attempt {attempt}: {grasp_reason}")
 
+        # cup_v25: place into the cupholder inside this call (no second MCP roundtrip,
+        # no separate place.py), then park with torque off.
+        placement = None
+        if (
+            place_target == "cupholder"
+            and summary is not None
+            and summary.get("grasp_detected")
+            and not stop_reason
+        ):
+            _t_place = time.monotonic()
+            placement = self._place_in_cupholder(chosen_arm)
+            placement["place_sec"] = round(time.monotonic() - _t_place, 3)
+            summary["placement"] = placement
+
         parked_after_failure = False
         if summary is None or not summary.get("grasp_detected") or stop_reason:
             # Nothing held: park safely (arms folded, torque off) and report why.
@@ -3859,6 +4057,14 @@ class EtMcpExecutor:
         _timings["room_cam_sec"] = round(time.monotonic() - _t_room, 3)
         _timings["total_sec"] = round(time.monotonic() - _t_grasp_start, 3)
 
+        if summary is not None and placement is not None:
+            summary["place_target"] = place_target
+            if placement.get("ok"):
+                summary["stage"] = "placed"
+            else:
+                summary["stage"] = "place_failed"
+        elif summary is not None:
+            summary["place_target"] = place_target
         if summary is None:
             summary = {
                 "ok": False,
