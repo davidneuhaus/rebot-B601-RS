@@ -37,7 +37,7 @@ class TestEtMcpSafetyAndExecutor(unittest.TestCase):
         # 1. Reach too far (r = 0.35 > 0.235)
         r1 = self.executor.execute_tool("et_move_arm", {"arm": "left", "x": 0.35, "y": 0.0, "z": 0.0})
         self.assertFalse(r1["ok"])
-        self.assertIn("0.235", r1["error"])
+        self.assertIn("0.2505", r1["error"])
 
         # 2. Reach too close (r = 0.04 < 0.08)
         r2 = self.executor.execute_tool("et_move_arm", {"arm": "right", "x": 0.04, "y": 0.0, "z": 0.0})
@@ -171,8 +171,8 @@ class TestEtMcpSafetyAndExecutor(unittest.TestCase):
     def test_soft_grip_torque_limit_and_restore(self) -> None:
         sg = self.executor.execute_tool("et_set_gripper", {"arm": "right", "mode": "soft_grip"})
         self.assertTrue(sg["ok"])
-        self.assertEqual(sg["result"]["torque_limit_reg48"], 380)
-        self.assertEqual(self.adapter.torque_limits["right"][6], 380)
+        self.assertEqual(sg["result"]["torque_limit_reg48"], 500)
+        self.assertEqual(self.adapter.torque_limits["right"][6], 500)
         self.assertGreater(sg["result"]["current_ma"], 0.0)
 
         op = self.executor.execute_tool("et_set_gripper", {"arm": "right", "mode": "open"})
@@ -181,7 +181,7 @@ class TestEtMcpSafetyAndExecutor(unittest.TestCase):
         self.assertEqual(self.adapter.torque_limits["right"][6], 1000)
         self.assertEqual(
             self.adapter.torque_limit_history[-2:],
-            [("right", 6, 380), ("right", 6, 1000)],
+            [("right", 6, 500), ("right", 6, 1000)],
         )
 
     def test_actions_park_snap_and_audit_log(self) -> None:

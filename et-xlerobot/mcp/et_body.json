@@ -1,0 +1,253 @@
+{
+  "schema_version": 1,
+  "robot": "E.T. WowRobo XLeRobot 0.4.0 (dual SO-101 on IKEA RASKOG)",
+  "frame": {
+    "name": "robot_body",
+    "origin": "Midpoint between the left and right SO-101 shoulder-lift axes (J2), at shoulder-axis height. This is the same height/zero as the et_mcp_client.py IK frame.",
+    "axes": "+X forward (toward the front basket rim and the work area), +Y left, +Z up",
+    "units": "meters",
+    "arm_frame_note": "et_mcp_client.py commands (x, y, z) are in each arm's own shoulder frame: x forward, y left, z up relative to that arm's shoulder-lift axis. robot = arm + arm_bases[arm].translation_m"
+  },
+  "sources": {
+    "xlerobot_urdf": "Vector-Wangel/XLeRobot simulation/Maniskill/assets/xlerobot/xlerobot.urdf (+ raskogbody.stl, topbase meshes)",
+    "urdf_findings": {
+      "arm_base_mount_xyz_base_link": [
+        [
+          -0.135,
+          -0.133,
+          0.76
+        ],
+        [
+          -0.135,
+          0.133,
+          0.76
+        ]
+      ],
+      "shoulder_lift_axis_xyz_base_link": [
+        -0.0592,
+        0.879
+      ],
+      "shoulder_axis_above_mount_plate_m": 0.119,
+      "top_basket_outer_base_link": {
+        "x": [
+          -0.164,
+          0.161
+        ],
+        "y": [
+          -0.233,
+          0.234
+        ],
+        "z": [
+          0.685,
+          0.775
+        ]
+      },
+      "basket_wall_collision_boxes_center_z": 0.73,
+      "basket_wall_collision_height": 0.09
+    },
+    "ikea": "RASKOG trolley large 35x45x78 cm (matches URDF top basket outer ~0.325 x 0.467 m, wall ~9 cm)",
+    "photos": "David's side/front photos 2026-12-27: arms on rear mounting bridge, basket extends forward of the arm bases, rim roughly level with the mounting plane, phone mast centered between the arm bases."
+  },
+  "calibration_notes": {
+    "_comment": "Tape-measure these 4 numbers and edit them here. All basket/rim/mast boxes below are DERIVED from them when derive_boxes_from_measurements=true. Arm-base reference = shoulder-lift axis (J2) of either arm.",
+    "derive_boxes_from_measurements": true,
+    "arm_base_to_front_rim_m": 0.2,
+    "arm_base_to_front_rim_help": "Horizontal distance from the shoulder-lift axis (J2) forward to the OUTER face of the front top rim. Measured 0.20 m (URDF had 0.220).",
+    "rim_top_z_rel_arm_base_m": -0.1,
+    "rim_top_z_rel_arm_base_help": "Height of the top edge of the front rim relative to the shoulder-lift axis (negative = below). Measured -0.10 m.",
+    "basket_depth_m": 0.09,
+    "basket_depth_help": "Vertical distance from the top of the rim down to the basket floor (mesh). URDF: 0.090 m.",
+    "arm_base_spacing_m": 0.285,
+    "arm_base_spacing_help": "Distance between left and right arm bases, center to center. Measured 0.285 m -> left y=+0.1425, right y=-0.1425.",
+    "shoulder_axis_above_mount_plate_m": 0.119,
+    "measured_by": "David Neuhaus, tape measure, 2026-12-27: arm_base_to_front_rim 20 cm, rim top 10 cm below shoulder axis, arm base spacing 28.5 cm. basket_depth 9 cm from XLeRobot URDF (not re-measured)."
+  },
+  "arm_bases": {
+    "left": {
+      "translation_m": [
+        0.0,
+        0.1425,
+        0.0
+      ],
+      "yaw_deg": 0
+    },
+    "right": {
+      "translation_m": [
+        0.0,
+        -0.1425,
+        0.0
+      ],
+      "yaw_deg": 0
+    }
+  },
+  "kinematics": {
+    "model": "SO-101 planar 2-link + wrist, identical mapping to et_mcp_client.compute_so101_ik",
+    "L1_upper_arm_m": 0.1159,
+    "L2_forearm_to_wrist_pitch_m": 0.135,
+    "wrist_pitch_to_grasp_point_m": 0.12,
+    "wrist_pitch_to_jaw_tip_m": 0.157,
+    "gripper_elevation_rule": "gripper_elevation = forearm_pitch - wrist_pitch_deg (positive wrist_pitch_deg points the gripper DOWN, verified on hardware 2026-12-26)",
+    "link_radius_m": {
+      "upper_arm": 0.036,
+      "forearm": 0.034,
+      "gripper": 0.032
+    },
+    "ticks_per_rev": 4096,
+    "j1_center": 2048,
+    "j2_home": 840,
+    "j3_home": 3052,
+    "theta1_home_deg": 135,
+    "theta2_home_deg": 140,
+    "j4_center": 2048
+  },
+  "safety": {
+    "rim_margin_m": 0.015,
+    "body_margin_m": 0.01,
+    "rim_crossing_clearance_m": 0.04,
+    "path_samples_min": 24,
+    "default_attached_half_extents_m": [
+      0.045,
+      0.045,
+      0.045
+    ]
+  },
+  "static_boxes": [
+    {
+      "name": "raskog_front_rim",
+      "kind": "rim",
+      "min": [
+        0.203,
+        -0.233,
+        -0.194
+      ],
+      "max": [
+        0.226,
+        0.233,
+        -0.104
+      ],
+      "margin_m": 0.015,
+      "hard": false,
+      "note": "Top front metal rim of the RASKOG top basket"
+    },
+    {
+      "name": "raskog_rear_rim",
+      "kind": "rim",
+      "min": [
+        -0.111,
+        -0.233,
+        -0.194
+      ],
+      "max": [
+        -0.093,
+        0.233,
+        -0.104
+      ],
+      "margin_m": 0.01,
+      "hard": false
+    },
+    {
+      "name": "raskog_left_rim",
+      "kind": "wall",
+      "min": [
+        -0.105,
+        0.222,
+        -0.194
+      ],
+      "max": [
+        0.22,
+        0.234,
+        -0.104
+      ],
+      "margin_m": 0.01,
+      "hard": false
+    },
+    {
+      "name": "raskog_right_rim",
+      "kind": "wall",
+      "min": [
+        -0.105,
+        -0.234,
+        -0.194
+      ],
+      "max": [
+        0.22,
+        -0.222,
+        -0.104
+      ],
+      "margin_m": 0.01,
+      "hard": false
+    },
+    {
+      "name": "raskog_basket_floor",
+      "kind": "floor",
+      "min": [
+        -0.105,
+        -0.233,
+        -0.204
+      ],
+      "max": [
+        0.22,
+        0.233,
+        -0.194
+      ],
+      "margin_m": 0.005,
+      "hard": true
+    },
+    {
+      "name": "arm_mounting_bridge",
+      "kind": "body",
+      "min": [
+        -0.17,
+        -0.195,
+        -0.19
+      ],
+      "max": [
+        -0.004,
+        0.195,
+        -0.036
+      ],
+      "margin_m": 0.01,
+      "hard": true
+    },
+    {
+      "name": "head_mast_and_phone",
+      "kind": "nogo",
+      "min": [
+        -0.175,
+        -0.06,
+        -0.12
+      ],
+      "max": [
+        -0.015,
+        0.06,
+        0.36
+      ],
+      "margin_m": 0.015,
+      "hard": true,
+      "note": "Central mast + Samsung Galaxy A15 face phone between the arm bases. Strict no-go."
+    }
+  ],
+  "zones": {
+    "basket_drop_zone": {
+      "center_m": [
+        0.075,
+        0,
+        -0.15
+      ],
+      "min_m": [
+        0.02,
+        -0.15,
+        -0.185
+      ],
+      "max_m": [
+        0.14,
+        0.15,
+        -0.11
+      ],
+      "note": "Safe region inside the top basket. Enter vertically from above rim_clearance_z_m, then lower."
+    },
+    "rim_clearance_z_m": -0.06,
+    "rim_clearance_note": "rim top (-0.10) + rim_crossing_clearance_m (0.040). Lowest point of gripper/attached object must stay above this while crossing the front rim."
+  },
+  "dynamic_obstacles": []
+}

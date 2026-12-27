@@ -34,6 +34,11 @@ import time
 import urllib.parse
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+try:
+    import et_body_model as _et_body_model
+except Exception:  # pragma: no cover - body model is optional at import time
+    _et_body_model = None
+
 # ---------------------------------------------------------------------------
 # System 0 — Exact E.T. (XLeRobot / SO-101) Hardware & Safety Constants
 # ---------------------------------------------------------------------------
@@ -43,12 +48,12 @@ VERSION = "1.0.0"
 # SO-101 2-link analytical IK geometry (meters)
 L1 = 0.1159
 L2 = 0.1350
-D_MAX = 0.2409
+D_MAX = 0.2508
 
 # Safe 3D workspace bounds (refuse-not-clip)
 WORKSPACE_R_MIN = 0.08
-WORKSPACE_R_MAX = 0.235
-WORKSPACE_Z_MIN = -0.08
+WORKSPACE_R_MAX = 0.2505
+WORKSPACE_Z_MIN = -0.24
 WORKSPACE_Z_MAX = 0.24
 WORKSPACE_YAW_MIN_DEG = -75.0
 WORKSPACE_YAW_MAX_DEG = 75.0
@@ -74,7 +79,7 @@ JOINT_LIMITS: Dict[int, Tuple[int, int]] = {
     3: (700, 3400),   # Elbow flex
     4: (700, 3400),   # Wrist pitch
     5: (600, 3500),   # Wrist roll
-    6: (1900, 2900),  # Gripper
+    6: (1900, 3200),  # Gripper
 }
 
 ARM_START_POSE: Dict[int, int] = {
@@ -120,9 +125,9 @@ HEAD_PRESETS: Dict[str, Tuple[int, int]] = {
     "down": (2048, 2050),
 }
 
-GRIP_OPEN_POS = 2720
+GRIP_OPEN_POS = 3000
 GRIP_CLOSED_POS = 2000
-SOFT_GRIP_TORQUE = 380
+SOFT_GRIP_TORQUE = 500
 FULL_TORQUE = 1000
 CURRENT_MA_PER_UNIT = 6.5
 
@@ -177,11 +182,33 @@ CAMERA_ALIASES: Dict[str, str] = {
 
 DEFAULT_CALIBRATION_PATH = os.path.expanduser("~/.et_hand_eye_cal.json")
 DEFAULT_GRASP_RUNS_DIR = "/tmp/et_grasp_runs"
-DEFAULT_Z_TABLE_M = -0.02
-DEFAULT_Z_HOVER_M = 0.08
-WRIST_SERVO_CENTER_TOL = 0.08
+DEFAULT_Z_TABLE_M = -0.217
+DEFAULT_Z_HOVER_M = 0.02
+WRIST_SERVO_CENTER_TOL = 0.04
 WRIST_SERVO_MAX_STEP_M = 0.03
 WRIST_SERVO_DEFAULT_GAIN = 0.14
+# Upright wrist-camera (J5=1024) target point where the open horizontal jaws close.
+WRIST_SERVO_TARGET_CX = 0.59
+WRIST_SERVO_TARGET_CY = 0.68
+# Grasp wrist pitch: POSITIVE wrist_pitch_deg raises J4 and points the gripper + wrist
+# camera DOWN toward table objects (verified on hardware 2026-12-26). Gentler +25/+20 deg
+# preserves forward reach while keeping the box in the wrist camera FOV.
+# Test #9: table pitch 25 deg projects the jaw tips ~1-2 cm further forward than 40 deg.
+GRASP_HOVER_PITCH_DEG = 35.0
+GRASP_TABLE_PITCH_DEG = 16.0
+# Grasp wrist roll: -90 deg maps J5 -> 1024 (matching ARM_START_POSE=1022), keeping the
+# wrist camera upright (horizontal horizon) and jaws opening horizontally (left-right).
+GRASP_WRIST_ROLL_DEG = -90.0
+# Head pose used during the 2026-12-26 4-point hand-eye calibration (fallback for old files).
+CAL_HEAD_PAN_FALLBACK = 2048
+CAL_HEAD_TILT_FALLBACK = 1958
+HEAD_SETTLE_SEC = 0.6
+HEAD_LOCK_TOL_TICKS = 12
+WRIST_LOCATE_RETRIES = 2
+GRIPPER_SETTLE_SEC = 0.5
+# Real grasp = gripper motor draws holding current against the object.
+# Empty soft-close measured 26 mA with the jaw stalled at tick 2178 (false positive via tick).
+GRASP_CURRENT_MIN_MA = 80.0
 
 
 def normalize_camera_name(camera: Any) -> str:
@@ -275,9 +302,12 @@ class HandEyeCalibration:
         self.rms_error_mm: Optional[float] = None
         self.z_table_m: float = DEFAULT_Z_TABLE_M
         self.z_hover_m: float = DEFAULT_Z_HOVER_M
+        self.head_pan: int = CAL_HEAD_PAN_FALLBACK
+        self.head_tilt: int = CAL_HEAD_TILT_FALLBACK
+        self.head_pose_source: str = "fallback"
         self.wrist_servo: Dict[str, Dict[str, float]] = {
-            "left": {"gain_x": WRIST_SERVO_DEFAULT_GAIN, "gain_y": WRIST_SERVO_DEFAULT_GAIN, "sign_x": 1.0, "sign_y": 1.0},
-            "right": {"gain_x": WRIST_SERVO_DEFAULT_GAIN, "gain_y": WRIST_SERVO_DEFAULT_GAIN, "sign_x": 1.0, "sign_y": 1.0},
+            "left": {"gain_x": WRIST_SERVO_DEFAULT_GAIN, "gain_y": WRIST_SERVO_DEFAULT_GAIN, "sign_x": -1.0, "sign_y": 1.0},
+            "right": {"gain_x": WRIST_SERVO_DEFAULT_GAIN, "gain_y": WRIST_SERVO_DEFAULT_GAIN, "sign_x": -1.0, "sign_y": 1.0},
         }
         self.load()
 
@@ -302,6 +332,10 @@ class HandEyeCalibration:
                 for side in ("left", "right"):
                     if isinstance(data["wrist_servo"].get(side), dict):
                         self.wrist_servo[side].update(data["wrist_servo"][side])
+            if _is_finite_number(data.get("head_pan")) and _is_finite_number(data.get("head_tilt")):
+                self.head_pan = int(data["head_pan"])
+                self.head_tilt = int(data["head_tilt"])
+                self.head_pose_source = "calibration_file"
             self._recompute()
         except Exception:
             pass
@@ -317,6 +351,9 @@ class HandEyeCalibration:
             "rms_error_mm": self.rms_error_mm,
             "homography": self.homography,
             "wrist_servo": self.wrist_servo,
+            "head_pan": self.head_pan,
+            "head_tilt": self.head_tilt,
+            "head_pose_source": self.head_pose_source,
             "points": self.points,
             "updated_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
@@ -344,6 +381,11 @@ class HandEyeCalibration:
         except Exception:
             self.homography = None
             self.rms_error_mm = None
+
+    def set_head_pose(self, pan: int, tilt: int) -> None:
+        self.head_pan = int(pan)
+        self.head_tilt = int(tilt)
+        self.head_pose_source = "recorded_at_calibration"
 
     def add_point(self, cx: float, cy: float, x_m: float, y_m: float, label: str = "") -> Dict[str, Any]:
         self.points.append({
@@ -394,6 +436,9 @@ class HandEyeCalibration:
             "z_table_m": self.z_table_m,
             "z_hover_m": self.z_hover_m,
             "wrist_servo": self.wrist_servo,
+            "head_pan": self.head_pan,
+            "head_tilt": self.head_tilt,
+            "head_pose_source": self.head_pose_source,
             "cal_path": self.path,
             "points": list(self.points),
         }
@@ -905,6 +950,77 @@ class EtMcpExecutor:
         else:
             self.adapter.set_torque_enable(side, list(servo_ids), False)
 
+    def _body_model(self) -> Any:
+        if _et_body_model is None:
+            return None
+        if getattr(self, "_body_model_obj", None) is None:
+            try:
+                self._body_model_obj = _et_body_model.get_body_model()
+            except Exception:
+                self._body_model_obj = False
+        return self._body_model_obj or None
+
+    def _log_collision(self, arm: str, info: Dict[str, Any]) -> None:
+        self._last_collision = info
+        try:
+            self._audit("body_collision", {"arm": arm, **info}, True, None, 0.0)
+        except Exception:
+            pass
+
+    def _planned_arm_waypoints(
+        self,
+        arm: str,
+        targets: Dict[int, int],
+    ) -> List[Dict[int, int]]:
+        """Return intermediate joint waypoints if the body model can reroute a collision.
+
+        Existing tool signatures stay unchanged. If the model is missing, the direct
+        path is clear, or no safe reroute exists, the original target is used and the
+        collision result is logged.
+        """
+        model = self._body_model()
+        if model is None or arm not in ("left", "right"):
+            return []
+        if not any(j in targets for j in (1, 2, 3, 4)):
+            return []
+        try:
+            current = self.adapter.read_arm_positions(arm)
+            start = {int(k): int(v) for k, v in current.items()}
+            goal = dict(start)
+            goal.update({int(k): int(v) for k, v in targets.items()})
+            holding = self._gripper_state.get(arm) == "soft_grip"
+            if not holding:
+                return []
+            aco = _et_body_model.AttachedObject()
+            other = "left" if arm == "right" else "right"
+            try:
+                other_joints = self.adapter.read_arm_positions(other)
+            except Exception:
+                other_joints = None
+            plan = model.plan_safe_waypoints(
+                arm, start, goal, attached_object=aco, other_arm_joints=other_joints
+            )
+        except Exception as exc:
+            self._log_collision(arm, {"error": str(exc)})
+            return []
+        direct = plan.get("direct_path") or {}
+        if direct.get("collision") or plan.get("rerouted") or not plan.get("ok", True):
+            self._log_collision(arm, {
+                "ok": bool(plan.get("ok")),
+                "rerouted": bool(plan.get("rerouted")),
+                "obstacles": direct.get("collision") and direct.get("obstacles") or [],
+                "message": plan.get("message"),
+                "waypoints_added": plan.get("waypoints_added", 0),
+                "attached_object": bool(aco),
+            })
+        if plan.get("ok") and plan.get("rerouted"):
+            wps = []
+            for wp in plan.get("waypoints", [])[1:-1]:
+                item = {int(k): int(v) for k, v in wp.items() if int(k) != 6}
+                wps.append(item)
+            return wps
+        return []
+
     def _move_arm_interpolated(
         self,
         arm: str,
@@ -912,9 +1028,16 @@ class EtMcpExecutor:
         speed: float,
         hold_after: bool = True,
         apply_hold_limit: bool = True,
+        _planned: bool = False,
     ) -> Dict[int, int]:
         """Interruptible 50 Hz rate-limited interpolation for arm servos."""
         validate_arm_ticks(arm, targets)
+        if not _planned:
+            vias = self._planned_arm_waypoints(arm, targets)
+            for via in vias:
+                self._move_arm_interpolated(
+                    arm, via, speed, hold_after=True, apply_hold_limit=apply_hold_limit, _planned=True
+                )
         current = self.adapter.read_arm_positions(arm)
         max_step = max(2, int(round(MAX_STEP_PER_TICK * speed)))
         servo_ids = sorted(targets.keys())
@@ -1371,7 +1494,7 @@ class EtMcpExecutor:
             z_t = args.get("z_table_m")
             z_h = args.get("z_hover_m")
             if z_t is not None:
-                z_t = _validate_range("z_table_m", z_t, -0.08, 0.15, " m")
+                z_t = _validate_range("z_table_m", z_t, WORKSPACE_Z_MIN, 0.15, " m")
             if z_h is not None:
                 z_h = _validate_range("z_hover_m", z_h, 0.0, 0.22, " m")
             return {"ok": True, "action": "set_heights", **self.calibration.set_heights(z_t, z_h)}
@@ -1381,9 +1504,15 @@ class EtMcpExecutor:
             x_m = _validate_range("x_m", args.get("x_m"), 0.04, 0.25, " m")
             y_m = _validate_range("y_m", args.get("y_m"), -0.22, 0.22, " m")
             if args.get("z_table_m") is not None or args.get("z_hover_m") is not None:
-                z_t = _validate_range("z_table_m", args["z_table_m"], -0.08, 0.15, " m") if args.get("z_table_m") is not None else None
+                z_t = _validate_range("z_table_m", args["z_table_m"], WORKSPACE_Z_MIN, 0.15, " m") if args.get("z_table_m") is not None else None
                 z_h = _validate_range("z_hover_m", args["z_hover_m"], 0.0, 0.22, " m") if args.get("z_hover_m") is not None else None
                 self.calibration.set_heights(z_t, z_h)
+            try:
+                hp = self.adapter.read_head_positions()
+                if 7 in hp and 8 in hp:
+                    self.calibration.set_head_pose(hp[7], hp[8])
+            except Exception:
+                pass
             status = self.calibration.add_point(cx, cy, x_m, y_m, label=str(args.get("label") or ""))
             return {"ok": True, "action": "add", **status}
         raise SafetyViolation(f"Refused action={action!r}: must be 'add', 'reset', or 'set_heights'.")
@@ -1400,7 +1529,49 @@ class EtMcpExecutor:
         except Exception:
             return None
 
+    def _compute_table_ticks(
+        self, arm: str, x: float, y: float, z_table_m: float
+    ) -> Tuple[Dict[int, int], float]:
+        """Compute table-descent IK ticks strictly preserving z_table_m within WORKSPACE_R_MAX
+        so visual servoing never trades away grasp depth for horizontal overshoot."""
+        ticks = compute_so101_ik(
+            arm, x, y, z_table_m,
+            wrist_pitch_deg=GRASP_TABLE_PITCH_DEG,
+            wrist_roll_deg=GRASP_WRIST_ROLL_DEG,
+        )
+        validate_arm_ticks(arm, ticks)
+        return ticks, round(z_table_m, 4)
+
+    def _compute_hover_ticks(
+        self, arm: str, x: float, y: float, z_hover_m: float, z_floor_m: float
+    ) -> Tuple[Dict[int, int], float, Optional[float]]:
+        """Compute hover IK ticks, stepping hover z downward if needed to stay inside [R_MIN, R_MAX]."""
+        try:
+            ticks = compute_so101_ik(
+                arm, x, y, z_hover_m,
+                wrist_pitch_deg=GRASP_HOVER_PITCH_DEG,
+                wrist_roll_deg=GRASP_WRIST_ROLL_DEG,
+            )
+            validate_arm_ticks(arm, ticks)
+            return ticks, round(z_hover_m, 4), None
+        except SafetyViolation:
+            z_try = z_hover_m - 0.01
+            while z_try >= z_floor_m + 0.03 - 1e-9:
+                try:
+                    ticks = compute_so101_ik(
+                        arm, x, y, z_try,
+                        wrist_pitch_deg=GRASP_HOVER_PITCH_DEG,
+                        wrist_roll_deg=GRASP_WRIST_ROLL_DEG,
+                    )
+                    validate_arm_ticks(arm, ticks)
+                    return ticks, round(z_try, 4), round(z_try, 4)
+                except SafetyViolation:
+                    z_try -= 0.01
+            raise
+
     def _tool_grasp_object(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        _t_grasp_start = time.monotonic()
+        _timings: Dict[str, float] = {}
         target = str(args.get("target") or "").strip()
         if not target:
             raise SafetyViolation("Refused grasp_object: 'target' must be a non-empty string.")
@@ -1411,13 +1582,13 @@ class EtMcpExecutor:
         z_table_m = _validate_range(
             "z_table_m",
             args.get("z_table_m", self.calibration.z_table_m),
-            -0.08,
+            WORKSPACE_Z_MIN,
             0.15,
             " m",
         )
         max_servo_steps = int(_validate_range("max_servo_steps", args.get("max_servo_steps", 4), 0, 6))
         verify_with_room_cam = bool(args.get("verify_with_room_cam", True))
-        z_hover_m = max(z_table_m + 0.05, min(WORKSPACE_Z_MAX - 0.01, self.calibration.z_hover_m))
+        z_hover_m = max(z_table_m + 0.04, min(WORKSPACE_Z_MAX - 0.01, self.calibration.z_hover_m))
 
         # Prepare run directory for images & telemetry
         ts_slug = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d_%H%M%S")
@@ -1426,13 +1597,43 @@ class EtMcpExecutor:
         os.makedirs(run_dir, exist_ok=True)
         saved_images: Dict[str, Optional[str]] = {}
 
+        # Step 0: Lock the head to the exact pose used during hand-eye calibration so the
+        # head-camera geometry matches the saved homography 1:1.
+        self._check_voltage(["left"])
+        cal_head = {7: int(self.calibration.head_pan), 8: int(self.calibration.head_tilt)}
+        for sid, val in cal_head.items():
+            lo, hi = HEAD_LIMITS[sid]
+            cal_head[sid] = max(lo, min(hi, val))
+        head_before = self.adapter.read_head_positions()
+        head_locked = self._move_head_interpolated(cal_head, speed=0.35, hold_after=True)
+        # Grasp Test #2: the tilt servo stopped ~64 ticks short (1894 vs 1958) because the
+        # interpolated goal stream outran the gentle servo speed. Re-command the goal and
+        # wait (closed loop) until the head really sits at the calibration pose.
+        head_lock_attempts = 0
+        for head_lock_attempts in range(1, 7):
+            self._interruptible_pause(0.35)
+            head_locked = self.adapter.read_head_positions()
+            if all(abs(int(head_locked.get(sid, -9999)) - cal_head[sid]) <= HEAD_LOCK_TOL_TICKS for sid in (7, 8)):
+                break
+            self.adapter.set_torque_enable("left", [7, 8], True)
+            self.adapter.write_head_positions(dict(cal_head))
+        self._interruptible_pause(HEAD_SETTLE_SEC)
+        head_locked = self.adapter.read_head_positions()
+        head_lock_ok = all(abs(int(head_locked.get(sid, -9999)) - cal_head[sid]) <= HEAD_LOCK_TOL_TICKS for sid in (7, 8))
+
+        _timings["head_lock_sec"] = round(time.monotonic() - _t_grasp_start, 3)
+
         # Step 1: Coarse head-camera localization
+        _t0 = time.monotonic()
         head_snap = self.adapter.snap("head")
+        _timings["head_snap_sec"] = round(time.monotonic() - _t0, 3)
         saved_images["head"] = self._save_run_image(run_dir, "head.jpg", head_snap)
         head_b64 = head_snap.get("image_base64") or ""
         if not head_b64:
             raise RuntimeError("Head camera returned no image_base64 payload.")
+        _t0 = time.monotonic()
         head_loc = self.adapter.locate_object(head_b64, target, "head")
+        _timings["head_vision_sec"] = round(time.monotonic() - _t0, 3)
         if not head_loc.get("found"):
             telemetry = {
                 "ok": False,
@@ -1459,16 +1660,30 @@ class EtMcpExecutor:
 
         # Pre-flight voltage & workspace validation (refuse-not-clip BEFORE moving!)
         self._check_voltage([chosen_arm])
-        hover_ticks = compute_so101_ik(chosen_arm, coarse_x, coarse_y, z_hover_m, wrist_pitch_deg=-35.0)
-        validate_arm_ticks(chosen_arm, hover_ticks)
-        table_ticks = compute_so101_ik(chosen_arm, coarse_x, coarse_y, z_table_m, wrist_pitch_deg=-45.0)
-        validate_arm_ticks(chosen_arm, table_ticks)
+        # If coarse homography (calibrated at a shallower plane) projects beyond the
+        # spherical reach envelope at z_table_m, radially pull onto the reachable z_table_m disk
+        # (preserving yaw) so visual servoing starts directly over the reachable grasp zone.
+        r3_table = math.sqrt(coarse_x * coarse_x + coarse_y * coarse_y + z_table_m * z_table_m)
+        if r3_table > WORKSPACE_R_MAX and abs(z_table_m) < WORKSPACE_R_MAX - 0.01:
+            r_horiz_cur = math.hypot(coarse_x, coarse_y)
+            r_horiz_lim = math.sqrt(max(0.0, WORKSPACE_R_MAX * WORKSPACE_R_MAX - z_table_m * z_table_m)) * 0.92
+            if r_horiz_cur > 1e-6 and r_horiz_lim > 0.04 and r_horiz_cur <= 0.25:
+                scale = r_horiz_lim / r_horiz_cur
+                coarse_x = round(coarse_x * scale, 4)
+                coarse_y = round(coarse_y * scale, 4)
+        table_ticks, z_descend_m = self._compute_table_ticks(chosen_arm, coarse_x, coarse_y, z_table_m)
+        hover_ticks, z_hover_m, _ = self._compute_hover_ticks(chosen_arm, coarse_x, coarse_y, z_hover_m, z_descend_m)
 
         # Step 2: Open gripper & move to pre-grasp hover
+        _timings["first_arm_motion_from_start_sec"] = round(time.monotonic() - _t_grasp_start, 3)
+        _t_hover = time.monotonic()
         self.adapter.set_torque_limit(chosen_arm, 6, FULL_TORQUE)
         self._move_arm_interpolated(chosen_arm, {6: GRIP_OPEN_POS}, speed=0.55, hold_after=True, apply_hold_limit=False)
         self._gripper_state[chosen_arm] = "open"
         self._move_arm_interpolated(chosen_arm, hover_ticks, speed=0.45, hold_after=True)
+        _timings["hover_move_sec"] = round(time.monotonic() - _t_hover, 3)
+        _t_servo = time.monotonic()
+        _wrist_vision_sec = 0.0
 
         # Step 3: Fine eye-in-hand wrist-camera visual servoing
         wrist_cam = "wrist_left" if chosen_arm == "left" else "wrist_right"
@@ -1476,8 +1691,10 @@ class EtMcpExecutor:
         servo_cfg = self.calibration.wrist_servo.get(chosen_arm, {})
         gain_x = float(servo_cfg.get("gain_x", WRIST_SERVO_DEFAULT_GAIN))
         gain_y = float(servo_cfg.get("gain_y", WRIST_SERVO_DEFAULT_GAIN))
-        sign_x = float(servo_cfg.get("sign_x", 1.0))
+        sign_x = float(servo_cfg.get("sign_x", -1.0))
         sign_y = float(servo_cfg.get("sign_y", 1.0))
+        target_cx = float(servo_cfg.get("target_cx", WRIST_SERVO_TARGET_CX))
+        target_cy = float(servo_cfg.get("target_cy", WRIST_SERVO_TARGET_CY))
 
         servo_log: List[Dict[str, Any]] = []
         centered = False
@@ -1488,7 +1705,21 @@ class EtMcpExecutor:
             w_img_path = self._save_run_image(run_dir, f"wrist_step_{step}.jpg", w_snap)
             saved_images[f"wrist_step_{step}"] = w_img_path
             w_b64 = w_snap.get("image_base64") or ""
+            _twv = time.monotonic()
             w_loc = self.adapter.locate_object(w_b64, target, wrist_cam) if w_b64 else {"found": False}
+            _wrist_vision_sec += time.monotonic() - _twv
+            # Grasp Test #2: gpt-4.1 once reported the visible white box as "not visible" in the
+            # wrist view; re-snap and re-ask before giving up on visual servoing.
+            retries = 0
+            while not w_loc.get("found") and retries < WRIST_LOCATE_RETRIES:
+                retries += 1
+                self._interruptible_pause(0.2)
+                w_snap = self.adapter.snap(wrist_cam)
+                w_img_path = self._save_run_image(run_dir, f"wrist_step_{step}_retry_{retries}.jpg", w_snap)
+                saved_images[f"wrist_step_{step}_retry_{retries}"] = w_img_path
+                w_b64 = w_snap.get("image_base64") or ""
+                if w_b64:
+                    w_loc = self.adapter.locate_object(w_b64, target, wrist_cam)
             if not w_loc.get("found"):
                 servo_log.append({
                     "step": step,
@@ -1498,10 +1729,10 @@ class EtMcpExecutor:
                 })
                 break
 
-            w_cx = float(w_loc.get("cx", 0.5))
-            w_cy = float(w_loc.get("cy", 0.5))
-            err_x = w_cx - 0.5
-            err_y = w_cy - 0.5
+            w_cx = float(w_loc.get("cx", target_cx))
+            w_cy = float(w_loc.get("cy", target_cy))
+            err_x = w_cx - target_cx
+            err_y = w_cy - target_cy
             if abs(err_x) < WRIST_SERVO_CENTER_TOL and abs(err_y) < WRIST_SERVO_CENTER_TOL:
                 centered = True
                 servo_log.append({
@@ -1520,27 +1751,57 @@ class EtMcpExecutor:
             dy = max(-WRIST_SERVO_MAX_STEP_M, min(WRIST_SERVO_MAX_STEP_M, -gain_x * err_x * sign_x))
             cand_x = round(cur_x + dx, 4)
             cand_y = round(cur_y + dy, 4)
+            hover_lowered_to = None
             try:
-                cand_hover = compute_so101_ik(chosen_arm, cand_x, cand_y, z_hover_m, wrist_pitch_deg=-35.0)
-                validate_arm_ticks(chosen_arm, cand_hover)
-                cand_table = compute_so101_ik(chosen_arm, cand_x, cand_y, z_table_m, wrist_pitch_deg=-45.0)
-                validate_arm_ticks(chosen_arm, cand_table)
+                cand_table, cand_z_descend = self._compute_table_ticks(chosen_arm, cand_x, cand_y, z_table_m)
+                cand_hover, cand_z_hover, hover_lowered_to = self._compute_hover_ticks(
+                    chosen_arm, cand_x, cand_y, z_hover_m, cand_z_descend
+                )
             except SafetyViolation as exc:
-                servo_log.append({
-                    "step": step,
-                    "found": True,
-                    "cx": round(w_cx, 4),
-                    "cy": round(w_cy, 4),
-                    "err_x": round(err_x, 4),
-                    "err_y": round(err_y, 4),
-                    "bounds_clamped": str(exc),
-                    "xy_m": [round(cur_x, 4), round(cur_y, 4)],
-                })
-                break
+                scaled = None
+                scaled_hover_lowered = None
+                for frac_i in range(9, 0, -1):
+                    frac = frac_i / 10.0
+                    sx = round(cur_x + dx * frac, 4)
+                    sy = round(cur_y + dy * frac, 4)
+                    if abs(sx - cur_x) < 0.002 and abs(sy - cur_y) < 0.002:
+                        continue
+                    try:
+                        st_table, st_z_descend = self._compute_table_ticks(chosen_arm, sx, sy, z_table_m)
+                        st_hover, st_z_hover, st_lowered = self._compute_hover_ticks(
+                            chosen_arm, sx, sy, z_hover_m, st_z_descend
+                        )
+                        scaled = (frac, sx, sy, st_table, st_z_descend, st_hover, st_z_hover)
+                        scaled_hover_lowered = st_lowered
+                        break
+                    except SafetyViolation:
+                        continue
+                if scaled is None:
+                    servo_log.append({
+                        "step": step,
+                        "found": True,
+                        "cx": round(w_cx, 4),
+                        "cy": round(w_cy, 4),
+                        "err_x": round(err_x, 4),
+                        "err_y": round(err_y, 4),
+                        "bounds_clamped": str(exc),
+                        "xy_m": [round(cur_x, 4), round(cur_y, 4)],
+                    })
+                    break
+                frac, cand_x, cand_y, cand_table, cand_z_descend, cand_hover, cand_z_hover = scaled
+                hover_lowered_to = scaled_hover_lowered
+                dx = round(cand_x - cur_x, 4)
+                dy = round(cand_y - cur_y, 4)
+                reach_scaled = frac
+            else:
+                reach_scaled = None
 
             cur_x, cur_y = cand_x, cand_y
             table_ticks = cand_table
+            z_descend_m = cand_z_descend
             hover_ticks = cand_hover
+            if hover_lowered_to is not None:
+                z_hover_m = hover_lowered_to
             self._move_arm_interpolated(chosen_arm, hover_ticks, speed=0.35, hold_after=True)
             servo_log.append({
                 "step": step,
@@ -1551,26 +1812,64 @@ class EtMcpExecutor:
                 "err_y": round(err_y, 4),
                 "delta_xy_m": [round(dx, 4), round(dy, 4)],
                 "xy_m": [round(cur_x, 4), round(cur_y, 4)],
+                "hover_lowered_to": hover_lowered_to,
+                "reach_scaled": reach_scaled,
             })
 
         if self.abort_event.is_set():
             raise InterruptedError("Grasp aborted by et_stop before descent.")
 
-        # Step 4: Descend, soft-grip (reg 48 = 380), current-sense (reg 69), and lift
-        self._move_arm_interpolated(chosen_arm, table_ticks, speed=0.35, hold_after=True)
+        _timings["wrist_servo_sec"] = round(time.monotonic() - _t_servo, 3)
+        _timings["wrist_vision_total_sec"] = round(_wrist_vision_sec, 3)
+        _t_desc = time.monotonic()
+
+        # Step 4: Clean 2-step vertical descent (hover -> mid -> z_descend), soft-grip, current-sense, lift
+        z_mid = round((z_hover_m + z_descend_m) / 2.0, 4)
+        pitch_mid = round((GRASP_HOVER_PITCH_DEG + GRASP_TABLE_PITCH_DEG) / 2.0, 1)
+        try:
+            mid_ticks = compute_so101_ik(
+                chosen_arm, cur_x, cur_y, z_mid,
+                wrist_pitch_deg=pitch_mid,
+                wrist_roll_deg=GRASP_WRIST_ROLL_DEG,
+            )
+            validate_arm_ticks(chosen_arm, mid_ticks)
+            self._move_arm_interpolated(chosen_arm, mid_ticks, speed=0.35, hold_after=True)
+        except SafetyViolation:
+            pass
+        self._move_arm_interpolated(chosen_arm, table_ticks, speed=0.30, hold_after=True)
+        try:
+            d_snap = self.adapter.snap(wrist_cam)
+            saved_images["wrist_at_descent"] = self._save_run_image(run_dir, "wrist_at_descent.jpg", d_snap)
+        except Exception:
+            pass
         self.adapter.set_torque_limit(chosen_arm, 6, SOFT_GRIP_TORQUE)
         grip_final = self._move_arm_interpolated(
             chosen_arm, {6: GRIP_CLOSED_POS}, speed=0.45, hold_after=True, apply_hold_limit=False
         )
         self._gripper_state[chosen_arm] = "soft_grip"
-        raw_current = self.adapter.read_current_units(chosen_arm, 6)
-        current_ma = round(raw_current * CURRENT_MA_PER_UNIT, 1)
-        grip_tick = int(grip_final[6])
-        grasp_detected = (current_ma >= 120.0) or (grip_tick > GRIP_CLOSED_POS + 60)
+        self._interruptible_pause(GRIPPER_SETTLE_SEC)
+        current_samples = []
+        for _ in range(5):
+            current_samples.append(round(self.adapter.read_current_units(chosen_arm, 6) * CURRENT_MA_PER_UNIT, 1))
+            self._interruptible_pause(0.06)
+        current_ma = max(current_samples) if current_samples else 0.0
+        grip_tick = int(self.adapter.read_arm_positions(chosen_arm).get(6, grip_final[6]))
+        # Tick alone is NOT reliable: an empty soft-close stalls near tick 2178 (> 2060).
+        grasp_detected = current_ma >= GRASP_CURRENT_MIN_MA
+        if grasp_detected:
+            grasp_reason = f"gripper holding current {current_ma} mA >= {GRASP_CURRENT_MIN_MA} mA"
+        else:
+            grasp_reason = (
+                f"no gripper resistance: holding current {current_ma} mA < {GRASP_CURRENT_MIN_MA} mA "
+                f"(final tick {grip_tick} ignored)"
+            )
 
         # Lift back to hover while keeping soft-grip torque limit on servo 6
         self._move_arm_interpolated(chosen_arm, hover_ticks, speed=0.4, hold_after=True)
         self.adapter.set_torque_limit(chosen_arm, 6, SOFT_GRIP_TORQUE)
+
+        _timings["descent_grip_lift_sec"] = round(time.monotonic() - _t_desc, 3)
+        _t_room = time.monotonic()
 
         # Step 5: Optional room-camera verification & telemetry log
         room_cam_used = False
@@ -1585,6 +1884,9 @@ class EtMcpExecutor:
             except Exception as exc:
                 room_error = str(exc)
 
+        _timings["room_cam_sec"] = round(time.monotonic() - _t_room, 3)
+        _timings["total_sec"] = round(time.monotonic() - _t_grasp_start, 3)
+
         summary = {
             "ok": True,
             "stage": "completed",
@@ -1594,13 +1896,27 @@ class EtMcpExecutor:
             "coarse_xy": [round(coarse_x, 4), round(coarse_y, 4)],
             "final_xy": [round(cur_x, 4), round(cur_y, 4)],
             "z_table_m": z_table_m,
+            "z_descend_m": z_descend_m,
             "z_hover_m": round(z_hover_m, 4),
+            "timings_sec": _timings,
             "centered": centered,
             "servo_steps": len(servo_log),
             "servo_log": servo_log,
             "grasp_detected": grasp_detected,
+            "grasp_reason": grasp_reason,
             "gripper_final_tick": grip_tick,
             "gripper_current_ma": current_ma,
+            "gripper_current_samples_ma": current_samples,
+            "head_calibration_pose": cal_head,
+            "head_before": {str(k): v for k, v in head_before.items()},
+            "head_locked": {str(k): v for k, v in head_locked.items()},
+            "head_pose_source": self.calibration.head_pose_source,
+            "head_lock_ok": head_lock_ok,
+            "head_lock_attempts": head_lock_attempts,
+            "wrist_pitch_deg": {"hover": GRASP_HOVER_PITCH_DEG, "table": GRASP_TABLE_PITCH_DEG},
+            "wrist_roll_deg": GRASP_WRIST_ROLL_DEG,
+            "hover_ticks": hover_ticks,
+            "table_ticks": table_ticks,
             "room_cam_used": room_cam_used,
             "room_camera_uid": room_camera_uid,
             "room_error": room_error,
