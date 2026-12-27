@@ -402,6 +402,34 @@ CUP_V25_SET_DOWN_Z_M = 0.028
 CUP_V25_RETREAT_Z_M = 0.105
 CUP_V25_PLACE_ELEV_DEG = -90.0
 CUP_V25_PLACE_TARGETS = ("cupholder",)
+# cup_v26: hardware-verified lateral sign (cup_v18): positive arm y / J1>2048 moves
+# toward E.T.'s RIGHT on both arms. et_body_model.py still labels positive arm y as
+# left, so its literal transform puts the successful right-arm placement outside the
+# basket. Physical robot frame below: +X forward, +Y left; right base y=-0.1425,
+# left base y=+0.1425; physical y = base y - arm y.
+CUP_V26_ARM_BASE_Y_M = {"left": 0.1425, "right": -0.1425}
+# Right placement (0.110, -0.095) -> physical (0.110, -0.0475). The same point would
+# need left y=+0.190: that hits the central mast and the retreat exceeds J4 limits.
+# Left arm therefore places on the robot centre line, 4.75 cm closer to that point
+# than a plain mirror (+0.095), while keeping clearance from the mast.
+CUP_V26_LEFT_PLACE_Y_M = 0.1425
+# Mirror J1 only. Both arms use the same demonstrated J5 roll (~928-930).
+CUP_V23_TRANSIT_TICKS_LEFT = dict(CUP_V23_TRANSIT_TICKS)
+CUP_V23_TRANSIT_TICKS_LEFT[1] = 4096 - CUP_V23_TRANSIT_TICKS[1]
+
+
+def cupholder_physical_xy(arm: str, x: float, y: float) -> Tuple[float, float]:
+    if arm not in CUP_V26_ARM_BASE_Y_M:
+        raise SafetyViolation(f"Refused cupholder arm={arm!r}: must be 'left' or 'right'.")
+    return (round(float(x), 5), round(CUP_V26_ARM_BASE_Y_M[arm] - float(y), 5))
+
+
+def cupholder_place_xy(arm: str) -> Tuple[float, float]:
+    if arm == "right":
+        return (CUP_V25_PLACE_X_M, CUP_V25_PLACE_Y_M)
+    if arm == "left":
+        return (CUP_V25_PLACE_X_M, CUP_V26_LEFT_PLACE_Y_M)
+    raise SafetyViolation(f"Refused cupholder arm={arm!r}: must be 'left' or 'right'.")
 RIM_WRIST_SERVO_TOL = 0.045
 RIM_WRIST_MIN_CONFIDENCE = 0.45
 # cup_v13: minimum wrist-camera confidence for a post-lift "held" to override the head camera.
@@ -1894,18 +1922,39 @@ class EtMcpExecutor:
             "results": completed,
         }
 
-    def _park_moves(self, speed: float) -> Tuple[Dict[int, int], Dict[int, int], Dict[int, int]]:
-        left_pos = self._move_arm_interpolated("left", ARM_START_POSE, speed, hold_after=False)
-        right_pos = self._move_arm_interpolated("right", ARM_START_POSE, speed, hold_after=False)
+    def _park_moves(
+        self, speed: float, active_arm: Optional[str] = None
+    ) -> Tuple[Dict[int, int], Dict[int, int], Dict[int, int]]:
+        positions: Dict[str, Dict[int, int]] = {}
+        for side in ("left", "right"):
+            # cup_v26: after a single-arm grasp, leave the unused arm alone if it is
+            # already folded near the park pose. If it is elsewhere (or unreadable),
+            # park it as before. Torque is still disabled on every servo afterwards.
+            if active_arm in ("left", "right") and side != active_arm:
+                try:
+                    current = {int(k): int(v) for k, v in self.adapter.read_arm_positions(side).items()}
+                except Exception:
+                    current = {}
+                if current and all(
+                    k in current and abs(current[k] - int(v)) <= 120
+                    for k, v in ARM_START_POSE.items()
+                ):
+                    positions[side] = current
+                    continue
+            positions[side] = self._move_arm_interpolated(side, ARM_START_POSE, speed, hold_after=False)
         head_pos = self._move_head_interpolated(HEAD_NEUTRAL, speed, hold_after=False)
-        return left_pos, right_pos, head_pos
+        return positions["left"], positions["right"], head_pos
 
     def _tool_park(self, args: Dict[str, Any]) -> Dict[str, Any]:
         speed = _validate_range("speed", args.get("speed", 0.4), SPEED_MIN, SPEED_MAX)
         self._cancel_watchdog()
         self._check_voltage(["left", "right"])
         try:
-            left_pos, right_pos, head_pos = self._park_moves(speed)
+            active_arm = args.get("arm")
+            if active_arm in ("left", "right"):
+                left_pos, right_pos, head_pos = self._park_moves(speed, active_arm=active_arm)
+            else:
+                left_pos, right_pos, head_pos = self._park_moves(speed)
         finally:
             self._cancel_watchdog()
             self._all_torque_off()
@@ -3051,12 +3100,13 @@ class EtMcpExecutor:
 
     def _cupholder_place_ticks(self, arm: str, z: float) -> Dict[int, int]:
         """IK ticks for the cupholder place column at wrist height z, gripper straight down."""
+        x, y = cupholder_place_xy(arm)
         pitch = rim_pitch_for_elevation(
-            arm, CUP_V25_PLACE_X_M, CUP_V25_PLACE_Y_M, float(z),
+            arm, x, y, float(z),
             elbow_branch=1, elev_deg=CUP_V25_PLACE_ELEV_DEG,
         )
         ticks = compute_so101_ik(
-            arm, CUP_V25_PLACE_X_M, CUP_V25_PLACE_Y_M, float(z),
+            arm, x, y, float(z),
             wrist_pitch_deg=pitch,
             wrist_roll_deg=GRASP_RIM_ROLL_DEG,
             elbow_branch=1,
@@ -3120,16 +3170,21 @@ class EtMcpExecutor:
         descent) -> open gripper (reg 48 = 1000) -> vertical retreat z=0.105 -> park
         (torque off on every servo, wheels zeroed).
         """
+        if arm == "auto":
+            arm = getattr(self, "_last_grasp_arm", None)
         out: Dict[str, Any] = {"ok": False, "target": "cupholder", "arm": arm, "steps": []}
         released = False
         try:
+            place_x, place_y = cupholder_place_xy(arm)
             self._check_voltage([arm])
             self.adapter.set_torque_limit(arm, 6, SOFT_GRIP_TORQUE)
             above = self._cupholder_place_ticks(arm, CUP_V25_ABOVE_Z_M)
             seat = self._cupholder_place_ticks(arm, CUP_V25_SET_DOWN_Z_M)
             retreat = self._cupholder_place_ticks(arm, CUP_V25_RETREAT_Z_M)
             out["waypoints"] = {
-                "xy_m": [CUP_V25_PLACE_X_M, CUP_V25_PLACE_Y_M],
+                "xy_m": [place_x, place_y],
+                "robot_xy_m": list(cupholder_physical_xy(arm, place_x, place_y)),
+                "robot_frame": "+X forward, +Y left (hardware-verified lateral sign)",
                 "above": {"z_m": CUP_V25_ABOVE_Z_M, "ticks": above},
                 "set_down": {"z_m": CUP_V25_SET_DOWN_Z_M, "ticks": seat},
                 "retreat": {"z_m": CUP_V25_RETREAT_Z_M, "ticks": retreat},
@@ -3159,7 +3214,10 @@ class EtMcpExecutor:
         finally:
             # Always park and switch torque off so nothing twitches or holds afterwards.
             try:
-                park = self._tool_park({"speed": 0.3})
+                park_args: Dict[str, Any] = {"speed": 0.3}
+                if arm in ("left", "right"):
+                    park_args["arm"] = arm
+                park = self._tool_park(park_args)
                 out["park"] = {"parked": bool(park.get("parked")), "torque_disabled": bool(park.get("torque_disabled"))}
             except Exception as exc:
                 out["park"] = {"parked": False, "error": str(exc)[:200]}
@@ -3806,7 +3864,10 @@ class EtMcpExecutor:
             if style == "rim" and grasp_detected:
                 try:
                     self.adapter.set_torque_limit(chosen_arm, 6, SOFT_GRIP_TORQUE)
-                    transit_ticks = dict(CUP_V23_TRANSIT_TICKS)
+                    transit_ticks = dict(
+                        CUP_V23_TRANSIT_TICKS_LEFT if chosen_arm == "left" else CUP_V23_TRANSIT_TICKS
+                    )
+                    self._last_grasp_arm = chosen_arm
                     self._move_arm_interpolated(
                         chosen_arm, transit_ticks, speed=0.35, hold_after=True, soft_grip=True
                     )
@@ -4029,7 +4090,10 @@ class EtMcpExecutor:
             and not stop_reason
         ):
             _t_place = time.monotonic()
-            placement = self._place_in_cupholder(chosen_arm)
+            # auto: place with the arm that actually executed the successful grasp.
+            placing_arm = summary.get("arm") or chosen_arm
+            self._last_grasp_arm = placing_arm
+            placement = self._place_in_cupholder(placing_arm)
             placement["place_sec"] = round(time.monotonic() - _t_place, 3)
             summary["placement"] = placement
 
@@ -4037,7 +4101,10 @@ class EtMcpExecutor:
         if summary is None or not summary.get("grasp_detected") or stop_reason:
             # Nothing held: park safely (arms folded, torque off) and report why.
             try:
-                self._tool_park({"speed": 0.35})
+                park_args_failed: Dict[str, Any] = {"speed": 0.35}
+                if chosen_arm in ("left", "right"):
+                    park_args_failed["arm"] = chosen_arm
+                self._tool_park(park_args_failed)
                 parked_after_failure = True
             except Exception:
                 self._all_torque_off()
