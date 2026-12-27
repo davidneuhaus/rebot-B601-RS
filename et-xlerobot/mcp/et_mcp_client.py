@@ -1317,30 +1317,47 @@ class EtMcpExecutor:
             else:
                 self._finish_move(arm, servo_ids, ok, hold_after, apply_hold_limit)
 
-    def _wait_gripper_settled(self, arm: str, target_tick: int, max_wait_s: float = 2.8) -> int:
-        """Poll servo 6 until the physical gripper reaches its target or stops moving."""
+    def _wait_gripper_settled(self, arm: str, target_tick: int, max_wait_s: float = 3.0) -> int:
+        """Poll servo 6 until the physical gripper reaches its target or stops moving.
+
+        cup_v11: the close goal is re-written just before this wait, because enabling
+        torque at the end of the interpolated close overwrites the goal with the
+        mid-move position. Servo 6 can therefore still be standing still for a moment
+        before it starts toward close_target. Do not treat that pause as settled
+        until at least ~0.25 s (or 4 polls) have passed.
+        """
         instant = self._tick_sleep_sec() == 0
         start = time.monotonic()
         prev: Optional[int] = None
         stable = 0
         polls = 0
+        min_settle_s = 0.25
+        start_pos: Optional[int] = None
+        moved = False
         while True:
             raw = self.adapter.read_arm_positions(arm).get(6)
             polls += 1
+            elapsed = polls * 0.08 if instant else time.monotonic() - start
             if raw is not None:
                 pos = int(raw)
                 if self.abort_event.is_set() or pos <= target_tick + 10:
                     return pos
+                if start_pos is None:
+                    start_pos = pos
+                elif abs(pos - start_pos) > 3:
+                    moved = True
                 if prev is not None and abs(pos - prev) <= 3:
                     stable += 1
                 else:
                     stable = 0
                 prev = pos
-                if stable >= 3:
+                # A servo that has not moved since the re-commanded goal may still be
+                # about to start, so a standstill only counts as settled after motion.
+                if moved and stable >= 3 and (elapsed >= min_settle_s or polls >= 4):
                     return pos
             else:
                 stable = 0
-            elapsed = polls * 0.08 if instant else time.monotonic() - start
+                elapsed = polls * 0.08 if instant else time.monotonic() - start
             if self.abort_event.is_set() or elapsed >= max_wait_s:
                 if prev is None:
                     raise RuntimeError(f"No gripper position feedback from {arm} arm")
@@ -1534,6 +1551,13 @@ class EtMcpExecutor:
         self.adapter.set_torque_limit(arm, 6, torque_limit)
         # Keep the gripper's own torque limit (e.g. soft grip 380) and never drop arm torque.
         final_pos = self._move_arm_interpolated(arm, {6: target_pos}, speed=0.5, hold_after=True, apply_hold_limit=False)
+        if mode in ("close", "soft_grip"):
+            # Same hold-time goal overwrite as the grasp close (cup_v11).
+            self.adapter.set_torque_limit(arm, 6, torque_limit)
+            self.adapter.write_arm_positions(arm, {6: target_pos})
+            settled = self._wait_gripper_settled(arm, target_pos)
+            final_pos = dict(final_pos)
+            final_pos[6] = int(settled)
         raw_current = self.adapter.read_current_units(arm, 6)
         current_ma = round(raw_current * CURRENT_MA_PER_UNIT, 1)
         self._gripper_state[arm] = mode
@@ -2978,6 +3002,12 @@ class EtMcpExecutor:
                 soft_grip=True,
             )
             self._gripper_state[chosen_arm] = "soft_grip"
+            # cup_v11: _finish_move -> _hold_servos enables torque on servo 6, and
+            # et_bridge.prepare_position_servo() rewrites REG_GOAL_POSITION to the
+            # present mid-close position (~2180). Re-command close_target afterwards
+            # so the jaws keep closing under SOFT_GRIP_TORQUE.
+            self.adapter.set_torque_limit(chosen_arm, 6, SOFT_GRIP_TORQUE)
+            self.adapter.write_arm_positions(chosen_arm, {6: close_target})
             self._wait_gripper_settled(chosen_arm, close_target)
             if self.abort_event.is_set():
                 raise InterruptedError("Grasp aborted by et_stop while closing gripper.")
