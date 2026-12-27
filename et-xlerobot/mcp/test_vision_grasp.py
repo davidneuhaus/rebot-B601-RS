@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit & --sim tests for E.T. Vision & Grasp v1."""
 
+import math
 import base64
 import json
 import os
@@ -612,8 +613,11 @@ class TestClosedLoopRetryAndRimGrasp(unittest.TestCase):
         self.assertAlmostEqual(r["z_hover_m"], r["z_table_m"] + et_mcp_client.RIM_HOVER_ABOVE_TABLE_M, places=3)
         self.assertAlmostEqual(r["z_descend_m"], r["z_table_m"] + et_mcp_client.RIM_HEIGHT_ABOVE_TABLE_M, places=3)
         self.assertGreater(r["z_hover_m"], r["z_descend_m"])
-        self.assertIn(et_mcp_client.GRIPPER_OPEN_TICK, opens)
-        self.assertEqual(r["servo_steps"], 0)
+        self.assertIn(et_mcp_client.RIM_GRIPPER_OPEN_TICK, opens)
+        self.assertNotIn(et_mcp_client.GRIPPER_OPEN_TICK, opens)
+        self.assertEqual(r["gripper_open_target_tick"], et_mcp_client.RIM_GRIPPER_OPEN_TICK)
+        # Wrist view is not found in this fixture, so top-down servoing falls back without moving.
+        self.assertTrue(all(not step.get("moved") for step in r.get("servo_log", [])))
 
     def test_post_lift_vision_rejects_false_positive_and_retries(self):
         calls = {"verify": 0}
@@ -746,7 +750,7 @@ class TestTaughtTopDownIkAndRoomObserver(unittest.TestCase):
         import math
         self.assertAlmostEqual(x, 0.2191, delta=0.03)
         self.assertGreaterEqual(math.hypot(x, y), 0.205)
-        self.assertLessEqual(math.hypot(x, y), 0.2385)
+        self.assertLessEqual(math.hypot(x, y), 0.2445)
         center = cal.image_to_table(0.5135, 0.8735)
         self.assertLess(center[0], 0.15)
 
@@ -804,8 +808,8 @@ class TestCupV4RimReachRefusal(unittest.TestCase):
         et_mcp_client.validate_arm_ticks("right", hov)
         self.assertEqual(rim[5], 216)
         rh = math.hypot(x, y)
-        self.assertLessEqual(math.sqrt(rh * rh + self.z_rim ** 2), 0.245 + 1e-6)
-        self.assertLessEqual(math.sqrt(rh * rh + self.z_hover ** 2), 0.245 + 1e-6)
+        self.assertLessEqual(math.sqrt(rh * rh + self.z_rim ** 2), 0.250 + 1e-6)
+        self.assertLessEqual(math.sqrt(rh * rh + self.z_hover ** 2), 0.250 + 1e-6)
         return rim, hov
 
     def test_taught_pose_round_trip_within_two_ticks(self):
@@ -826,7 +830,7 @@ class TestCupV4RimReachRefusal(unittest.TestCase):
         self.assertAlmostEqual(reach["r_horiz_m"], 0.2648, delta=0.001)
         rh = math.hypot(x, y)
         self.assertGreaterEqual(rh, 0.21)
-        self.assertLessEqual(rh, 0.238)
+        self.assertLessEqual(rh, 0.244)
         # Yaw preserved.
         self.assertAlmostEqual(y / x, -0.098 / 0.246, delta=1e-3)
         self._assert_rim_ik_ok(x, y)
@@ -841,7 +845,7 @@ class TestCupV4RimReachRefusal(unittest.TestCase):
         ):
             x, y, reach, rh = self._ground(bbox, cx)
             self.assertGreaterEqual(rh, 0.205, (name, x, y, rh))
-            self.assertLessEqual(rh, 0.2385, (name, x, y, rh))
+            self.assertLessEqual(rh, 0.2445, (name, x, y, rh))
             self.assertLess(y, 0.0, name)
             self._assert_rim_ik_ok(x, y)
 
@@ -869,14 +873,14 @@ class TestCupV4RimReachRefusal(unittest.TestCase):
         self.assertAlmostEqual(info["cy_ground"], 0.67, places=4)
         x, y, reach = self.ex._clamp_rim_reach_xy(x, y, self.z_rim, self.z_hover)
         self.assertFalse(reach.get("refused", False), reach)
-        self.assertLessEqual(math.hypot(x, y), 0.2385, (x, y, reach))
+        self.assertLessEqual(math.hypot(x, y), 0.2445, (x, y, reach))
         self.assertLess(y, 0.0)
         self._assert_rim_ik_ok(x, y)
 
         # The actual point refused during cup_v5 is now pulled onto the same envelope.
         x, y, reach = self.ex._clamp_rim_reach_xy(0.301, -0.107, self.z_rim, self.z_hover)
         self.assertTrue(reach["pulled"], reach)
-        self.assertLessEqual(math.hypot(x, y), 0.2385)
+        self.assertLessEqual(math.hypot(x, y), 0.2445)
         self._assert_rim_ik_ok(x, y)
 
     def test_lateral_and_far_image_rim_targets_are_still_refused(self):
@@ -924,10 +928,182 @@ class TestCupV4RimReachRefusal(unittest.TestCase):
             self.assertEqual(r["grasp_style_used"], "rim")
             rh = math.hypot(*r["coarse_xy"])
             self.assertGreaterEqual(rh, 0.205, r["coarse_xy"])
-            self.assertLessEqual(rh, 0.2385, r["coarse_xy"])
+            self.assertLessEqual(rh, 0.2445, r["coarse_xy"])
             self.assertAlmostEqual(r["z_descend_m"], self.z_rim, places=3)
             shift = r["attempt_logs"][0]["rim_shift"]
             self.assertNotIn("fallback", shift, shift)
+
+
+
+class TestCupV6TopDownRimUpgrades(unittest.TestCase):
+    """cup_v6: top-down wrist servoing, rim reach 0.250 m, narrow rim opening."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="et_cupv6_")
+        self.cal_path = os.path.join(self.tmpdir, "cal.json")
+        for src in (
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), ".et_hand_eye_cal.json"),
+            os.path.expanduser("~/.et_hand_eye_cal.json"),
+        ):
+            if os.path.isfile(src):
+                shutil.copy(src, self.cal_path)
+                break
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_topdown_wrist_step_on_cup_v6_moves_forward(self):
+        self.assertEqual(et_mcp_client.RIM_WRIST_TARGET_CX, 0.42)
+        self.assertEqual(et_mcp_client.RIM_WRIST_TARGET_CY, 0.52)
+        # cup_v6 attempt-1 hover wrist image: cup opening centre ~(0.27, 0.30),
+        # up-left of the white jaw at the bottom of the frame.
+        dx, dy = et_mcp_client.rim_topdown_wrist_delta(0.27, 0.30)
+        self.assertGreater(dx, 0.012, (dx, dy))
+        self.assertLessEqual(math.hypot(dx, dy), et_mcp_client.RIM_WRIST_SERVO_MAX_STEP_M + 1e-9)
+        # Attempt 3 cup sits farther left in the wrist image and is still corrected forward.
+        dx3, dy3 = et_mcp_client.rim_topdown_wrist_delta(0.11, 0.32)
+        self.assertGreater(dx3, 0.012, (dx3, dy3))
+        self.assertLessEqual(math.hypot(dx3, dy3), et_mcp_client.RIM_WRIST_SERVO_MAX_STEP_M + 1e-9)
+        dx0, dy0 = et_mcp_client.rim_topdown_wrist_delta(
+            et_mcp_client.RIM_WRIST_TARGET_CX, et_mcp_client.RIM_WRIST_TARGET_CY
+        )
+        self.assertAlmostEqual(dx0, 0.0, places=6)
+        self.assertAlmostEqual(dy0, 0.0, places=6)
+
+    def test_rim_reach_limit_0250_ik_round_trip(self):
+        self.assertAlmostEqual(et_mcp_client.RIM_REACH_R3D_MAX_M, 0.250)
+        z_rim = -0.055
+        z_hover = 0.05
+        for rh in (0.243, 0.2433, 0.244):
+            for base in ((0.2185, -0.0937), (0.2191, -0.1057)):
+                scale = rh / math.hypot(*base)
+                x, y = base[0] * scale, base[1] * scale
+                rim = et_mcp_client.compute_so101_ik(
+                    "right", x, y, z_rim,
+                    wrist_pitch_deg=et_mcp_client.GRASP_RIM_PITCH_DEG,
+                    wrist_roll_deg=et_mcp_client.GRASP_RIM_ROLL_DEG,
+                    elbow_branch=-1,
+                )
+                hov = et_mcp_client.compute_so101_ik(
+                    "right", x, y, z_hover,
+                    wrist_pitch_deg=et_mcp_client.GRASP_RIM_HOVER_PITCH_DEG,
+                    wrist_roll_deg=et_mcp_client.GRASP_RIM_ROLL_DEG,
+                    elbow_branch=1,
+                )
+                et_mcp_client.validate_arm_ticks("right", rim)
+                et_mcp_client.validate_arm_ticks("right", hov)
+                self.assertEqual(rim[5], 216)
+                self.assertEqual(hov[5], 216)
+                self.assertLessEqual(math.sqrt(rh * rh + z_rim * z_rim), 0.2508)
+                self.assertLessEqual(math.sqrt(x * x + y * y + z_hover * z_hover), et_mcp_client.WORKSPACE_R_MAX + 1e-6)
+
+    def _run(self, locate, stall, target="pinker Becher", args=None):
+        adapter = et_mcp_client.SimHardwareAdapter(tick_sleep=0.0, locate_callback=locate)
+        ex = et_mcp_client.EtMcpExecutor(
+            adapter=adapter,
+            audit_log_path=os.path.join(self.tmpdir, "audit.jsonl"),
+            calibration_path=self.cal_path,
+            grasp_runs_dir=os.path.join(self.tmpdir, "runs"),
+        )
+        ex.hold_timeout_sec = 10.0
+        adapter.read_current_units = lambda arm, sid: 1
+        opens = []
+        orig = adapter.write_arm_positions
+        closes = {"n": 0}
+
+        def wrapped(arm, targets):
+            t = dict(targets)
+            if 6 in t and t[6] >= 2500:
+                opens.append(int(t[6]))
+            if 6 in t and t[6] <= et_mcp_client.GRIP_CLOSED_POS + 5 and adapter.torque_limits[arm][6] <= et_mcp_client.SOFT_GRIP_TORQUE:
+                closes["n"] += 1
+                st = stall(closes["n"])
+                if st is not None:
+                    t[6] = st
+            orig(arm, t)
+        adapter.write_arm_positions = wrapped
+        gargs = {"target": target, "arm": "right", "verify_with_room_cam": False}
+        gargs.update(args or {})
+        try:
+            res = ex.execute_tool("et_grasp_object", gargs)
+        finally:
+            ex._cancel_watchdog()
+        return res, opens
+
+    def test_narrow_rim_open_tick_vs_side(self):
+        self.assertEqual(et_mcp_client.RIM_GRIPPER_OPEN_TICK, 2650)
+        self.assertEqual(et_mcp_client.GRIPPER_OPEN_TICK, 3180)
+
+        def locate_rim(img, target, camera):
+            if str(target).startswith("VERIFICATION QUESTION"):
+                return {"ok": True, "found": True, "note": "held", "cx": 0.5, "cy": 0.5, "confidence": 0.9}
+            if camera == "head":
+                return {"ok": True, "found": True, "label": target, "cx": 0.52, "cy": 0.785,
+                        "bbox": [0.47, 0.67, 0.57, 0.90], "confidence": 0.99}
+            return {"ok": True, "found": True, "cx": 0.27, "cy": 0.30, "confidence": 0.95}
+
+        res, opens = self._run(locate_rim, lambda n: 2360, args={"grasp_style": "rim", "max_retries": 0})
+        self.assertTrue(res["ok"], res)
+        r = res["result"]
+        self.assertEqual(r["grasp_style_used"], "rim")
+        self.assertEqual(r["gripper_open_target_tick"], 2650)
+        self.assertIn(2650, opens)
+        self.assertNotIn(3180, opens)
+        moved = [s for s in r.get("servo_log", []) if s.get("moved")]
+        self.assertTrue(moved, r.get("servo_log"))
+        self.assertGreater(moved[0]["delta_xy_m"][0], 0.0, moved[0])
+        self.assertLessEqual(math.hypot(*moved[0]["delta_xy_m"]), 0.045 + 1e-6)
+
+        def locate_side(img, target, camera):
+            if camera == "head":
+                return {"ok": True, "found": True, "label": target, "cx": 0.476, "cy": 0.844, "confidence": 0.9}
+            return {"ok": True, "found": False, "note": "wrist lost"}
+
+        res, opens = self._run(locate_side, lambda n: 2360, target="box", args={"grasp_style": "side", "max_retries": 0})
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["result"]["grasp_style_used"], "side")
+        self.assertEqual(res["result"]["gripper_open_target_tick"], 3180)
+        self.assertIn(3180, opens)
+
+    def test_retry_does_not_pull_inward_after_short_rim_miss(self):
+        heads = {"n": 0}
+
+        def locate(img, target, camera):
+            if str(target).startswith("VERIFICATION QUESTION"):
+                return {"ok": True, "found": False, "note": "still on table", "confidence": 0.98}
+            if camera == "head":
+                heads["n"] += 1
+                if heads["n"] == 1:
+                    return {"ok": True, "found": True, "cx": 0.52, "cy": 0.785,
+                            "bbox": [0.47, 0.67, 0.57, 0.90], "confidence": 0.99}
+                return {"ok": True, "found": True, "cx": 0.554, "cy": 0.867,
+                        "bbox": [0.507, 0.771, 0.601, 0.963], "confidence": 0.99}
+            return {"ok": True, "found": False, "note": "wrist lost"}
+
+        res, _opens = self._run(locate, lambda n: 2229, args={"grasp_style": "rim", "max_retries": 1})
+        self.assertTrue(res["ok"], res)
+        logs = res["result"]["attempt_logs"]
+        self.assertGreaterEqual(len(logs), 2, logs)
+        r1 = math.hypot(*logs[0]["final_xy"])
+        r2 = math.hypot(*logs[1]["coarse_xy"])
+        self.assertGreaterEqual(r2 + 1e-4, r1 - 0.003, (logs[0]["final_xy"], logs[1]["coarse_xy"], logs[1].get("rim_shift")))
+        kept = ((logs[1].get("rim_shift") or {}).get("reach") or {}).get("retry_kept_previous")
+        self.assertTrue(kept, logs[1].get("rim_shift"))
+
+    def test_wrist_not_found_falls_back(self):
+        def locate(img, target, camera):
+            if str(target).startswith("VERIFICATION QUESTION"):
+                return {"ok": True, "found": True, "note": "held", "confidence": 0.9}
+            if camera == "head":
+                return {"ok": True, "found": True, "cx": 0.52, "cy": 0.785,
+                        "bbox": [0.47, 0.67, 0.57, 0.90], "confidence": 0.99}
+            return {"ok": True, "found": False, "note": "not visible", "confidence": 0.2}
+
+        res, _ = self._run(locate, lambda n: 2360, args={"grasp_style": "rim", "max_retries": 0})
+        self.assertTrue(res["ok"], res)
+        r = res["result"]
+        self.assertEqual(r["coarse_xy"], r["final_xy"])
+        self.assertTrue(any(s.get("fallback") for s in r.get("servo_log", [])), r.get("servo_log"))
 
 
 if __name__ == "__main__":

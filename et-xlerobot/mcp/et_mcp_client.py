@@ -129,6 +129,8 @@ GRIP_OPEN_POS = 3000
 # Wider safe opening used for grasp approaches (SO-101 jaw; JOINT_LIMITS[6] max is 3200).
 # 3000 opened only ~1/2-2/3 of the green cup diameter (cup test 2026-12-27).
 GRIPPER_OPEN_TICK = 3180
+# Rim grasp only needs to straddle a thin cup rim: ~2.5-3 cm opening instead of ~9 cm.
+RIM_GRIPPER_OPEN_TICK = 2650
 GRIP_CLOSED_POS = 2000
 SOFT_GRIP_TORQUE = 500
 FULL_TORQUE = 1000
@@ -254,13 +256,41 @@ RIM_HOVER_ABOVE_TABLE_M = 0.267
 RIM_PARALLAX_ABOVE_TOP_FRAC = 0.40
 # cup_v5: limit the upward parallax shift when the detected bbox sits too high.
 RIM_PARALLAX_MIN_CY = 0.67
-# Rim reach envelope: 3D reach of the wrist at z_rim and z_hover must stay <= 0.245 m.
-RIM_REACH_R3D_MAX_M = 0.245
+# Rim reach envelope: 3D reach of the wrist at z_rim and z_hover must stay <= 0.250 m.
+# cup_v6: 0.245 pulled attempt 1 to r_horiz 0.2377 m, ~0.5 cm short of David's taught
+# top-down pose (r_horiz 0.2433 m, r_3d 0.2494 m). 0.250 keeps r_horiz limit ~= 0.2429 m,
+# still strictly inside D_MAX 0.2508 m and WORKSPACE_R_MAX 0.2505 m.
+RIM_REACH_R3D_MAX_M = 0.250
 # Mild overshoot (parallax / homography) up to this horizontal radius is pulled inward;
 # anything farther is genuinely out of reach and stays refused.
 RIM_PULL_IN_MAX_HORIZ_M = 0.36
 GRIPPER_OPEN_SETTLE_SEC = 1.2
 RIM_RADIAL_OFFSET_M = 0.028
+# Top-down rim wrist servoing (wrist_right, pitch ~94-106 deg, ID5=216).
+# The top-down wrist image is rotated vs the upright side-grasp view, so these
+# constants are separate from WRIST_SERVO_*.
+# cup_v6 hover wrist frames (cup opening centre) vs commanded wrist xy:
+#   attempt 1: cup ~(0.27, 0.30) at (0.2185, -0.0937)
+#   attempt 2: cup ~(0.285, 0.27) at (0.2174, -0.0961)
+#   attempt 3: cup ~(0.11, 0.32) at (0.2095, -0.0758)
+# A fixed cup moves opposite the camera. Fitting those three frames gives
+# object-pixel motion dp = M @ d_robot, inverted below:
+#   dx =  0.061674*dcx + 0.057860*dcy
+#   dy = -0.109860*dcx + 0.021488*dcy
+# where (dcx, dcy) = target - observed. +cy (cup lower / toward the jaw at the
+# bottom of the image) and the cup sitting up-left of the jaw both produce +dx.
+# Target is the hover pixel where the cup centre sits when the near rim is at the
+# jaws: down-right of the cup_v6 hover centre, short of the jaw tip itself.
+RIM_WRIST_TARGET_CX = 0.42
+RIM_WRIST_TARGET_CY = 0.52
+RIM_WRIST_DX_DCX = 0.06167442
+RIM_WRIST_DX_DCY = 0.05786047
+RIM_WRIST_DY_DCX = -0.10986047
+RIM_WRIST_DY_DCY = 0.02148837
+RIM_WRIST_SERVO_MAX_STEPS = 2
+RIM_WRIST_SERVO_MAX_STEP_M = 0.045
+RIM_WRIST_SERVO_TOL = 0.045
+RIM_WRIST_MIN_CONFIDENCE = 0.45
 
 
 def normalize_camera_name(camera: Any) -> str:
@@ -702,6 +732,29 @@ class SimHardwareAdapter(HardwareAdapter):
 # ---------------------------------------------------------------------------
 # System 0 & System 1 — Analytical IK, Safety Validation, and Tool Executor
 # ---------------------------------------------------------------------------
+
+def rim_topdown_wrist_delta(
+    cx: float,
+    cy: float,
+    target_cx: float = RIM_WRIST_TARGET_CX,
+    target_cy: float = RIM_WRIST_TARGET_CY,
+) -> Tuple[float, float]:
+    """Map a top-down rim wrist observation to a bounded (dx, dy) correction.
+
+    cup_v6: the pink cup sits up and left of the white jaw in the hover wrist image,
+    about 3-4 cm ahead of the gripper. The calibrated mapping steps +x toward the cup.
+    """
+    dcx = float(target_cx) - float(cx)
+    dcy = float(target_cy) - float(cy)
+    dx = RIM_WRIST_DX_DCX * dcx + RIM_WRIST_DX_DCY * dcy
+    dy = RIM_WRIST_DY_DCX * dcx + RIM_WRIST_DY_DCY * dcy
+    step = math.hypot(dx, dy)
+    if step > RIM_WRIST_SERVO_MAX_STEP_M and step > 1e-9:
+        scale = RIM_WRIST_SERVO_MAX_STEP_M / step
+        dx *= scale
+        dy *= scale
+    return dx, dy
+
 
 def compute_so101_ik(
     arm: str,
@@ -1688,22 +1741,23 @@ class EtMcpExecutor:
                     z_try -= 0.01
             raise
 
-    def _open_gripper_wide(self, arm: str) -> int:
-        """Open gripper to GRIPPER_OPEN_TICK and wait until it actually gets there.
+    def _open_gripper_wide(self, arm: str, open_tick: Optional[int] = None) -> int:
+        """Open gripper to open_tick (default GRIPPER_OPEN_TICK) and wait until it gets there.
 
         cup_v2 read the position immediately after the last interpolated goal, while the
         servo (speed 450, gentle accel) was still moving, and reported 2687 of 3180.
         """
+        target_open = int(GRIPPER_OPEN_TICK if open_tick is None else open_tick)
         self.adapter.set_torque_limit(arm, 6, FULL_TORQUE)
-        self._move_arm_interpolated(arm, {6: GRIPPER_OPEN_TICK}, speed=0.55, hold_after=True, apply_hold_limit=False)
+        self._move_arm_interpolated(arm, {6: target_open}, speed=0.55, hold_after=True, apply_hold_limit=False)
         deadline = time.monotonic() + GRIPPER_OPEN_SETTLE_SEC
         pos = int(self.adapter.read_arm_positions(arm).get(6, 0))
         recommands = 0
-        while abs(pos - GRIPPER_OPEN_TICK) > 25 and time.monotonic() < deadline:
+        while abs(pos - target_open) > 25 and time.monotonic() < deadline:
             if self.abort_event.is_set():
                 raise InterruptedError("Grasp aborted by et_stop while opening gripper.")
             if recommands < 2:
-                self.adapter.write_arm_positions(arm, {6: GRIPPER_OPEN_TICK})
+                self.adapter.write_arm_positions(arm, {6: target_open})
                 recommands += 1
             self._interruptible_pause(0.12)
             pos = int(self.adapter.read_arm_positions(arm).get(6, pos))
@@ -1760,6 +1814,181 @@ class EtMcpExecutor:
         if attempt > 1:
             return "rim"
         return "side"
+
+
+    def _rim_reach_limit_horiz(self, z_rim: float, z_hover: float) -> float:
+        lim = RIM_REACH_R3D_MAX_M
+        return min(
+            math.sqrt(max(0.0, lim * lim - z_rim * z_rim)),
+            math.sqrt(max(0.0, lim * lim - z_hover * z_hover)),
+        ) - 0.001
+
+    def _clip_rim_servo_xy(
+        self, cur_x: float, cur_y: float, cand_x: float, cand_y: float, z_rim: float, z_hover: float
+    ) -> Tuple[float, float, bool]:
+        """Keep a rim servo candidate inside the rim reach envelope along the step."""
+        rh_lim = self._rim_reach_limit_horiz(z_rim, z_hover)
+        if math.hypot(cand_x, cand_y) <= rh_lim + 1e-9:
+            return cand_x, cand_y, False
+        # Walk back along the step until the candidate is inside the envelope.
+        for i in range(20, -1, -1):
+            frac = i / 20.0
+            sx = cur_x + (cand_x - cur_x) * frac
+            sy = cur_y + (cand_y - cur_y) * frac
+            if math.hypot(sx, sy) <= rh_lim + 1e-9:
+                return round(sx, 4), round(sy, 4), True
+        return cur_x, cur_y, True
+
+    def _rim_body_violation(self, arm: str, ticks: Dict[int, int]) -> Optional[str]:
+        model = self._body_model()
+        if model is None:
+            return None
+        try:
+            return model.target_violation(arm, ticks)
+        except Exception:
+            return None
+
+    def _rim_topdown_wrist_servo(
+        self,
+        arm: str,
+        wrist_cam: str,
+        target: str,
+        cur_x: float,
+        cur_y: float,
+        z_hover_m: float,
+        z_descend_m: float,
+        hover_pitch: float,
+        max_steps: int,
+        run_dir: str,
+        prefix: str,
+        saved_images: Dict[str, Optional[str]],
+    ) -> Tuple[float, float, bool, List[Dict[str, Any]]]:
+        """Bounded top-down wrist alignment for rim grasps. Falls back if the cup is not seen."""
+        log: List[Dict[str, Any]] = []
+        centered = False
+        try:
+            w_snap = self.adapter.snap(wrist_cam)
+            saved_images[prefix + "wrist_topdown"] = self._save_run_image(
+                run_dir, prefix + "wrist_topdown.jpg", w_snap
+            )
+        except Exception as exc:
+            log.append({"step": 0, "found": False, "fallback": "wrist snap failed", "note": str(exc)[:160],
+                        "xy_m": [round(cur_x, 4), round(cur_y, 4)], "moved": False})
+            return cur_x, cur_y, False, log
+
+        steps = max(0, int(max_steps))
+        for step in range(1, steps + 1):
+            if self.abort_event.is_set():
+                raise InterruptedError("Grasp aborted by et_stop during rim wrist servoing.")
+            if step > 1:
+                try:
+                    w_snap = self.adapter.snap(wrist_cam)
+                    saved_images[f"{prefix}wrist_rim_step_{step}"] = self._save_run_image(
+                        run_dir, f"{prefix}wrist_rim_step_{step}.jpg", w_snap
+                    )
+                except Exception as exc:
+                    log.append({"step": step, "found": False, "fallback": "wrist snap failed",
+                                "note": str(exc)[:160], "xy_m": [round(cur_x, 4), round(cur_y, 4)], "moved": False})
+                    break
+            w_b64 = (w_snap or {}).get("image_base64") or ""
+            try:
+                w_loc = self.adapter.locate_object(w_b64, target, wrist_cam) if w_b64 else {"found": False}
+            except Exception as exc:
+                w_loc = {"found": False, "note": str(exc)[:160]}
+            retries = 0
+            while not w_loc.get("found") and retries < WRIST_LOCATE_RETRIES:
+                retries += 1
+                try:
+                    self._interruptible_pause(0.15)
+                    w_snap = self.adapter.snap(wrist_cam)
+                    w_b64 = (w_snap or {}).get("image_base64") or ""
+                    if w_b64:
+                        w_loc = self.adapter.locate_object(w_b64, target, wrist_cam)
+                except Exception as exc:
+                    w_loc = {"found": False, "note": str(exc)[:160]}
+                    break
+            conf = w_loc.get("confidence")
+            low_conf = conf is not None and float(conf) < RIM_WRIST_MIN_CONFIDENCE
+            if not w_loc.get("found") or low_conf:
+                log.append({
+                    "step": step,
+                    "found": bool(w_loc.get("found")),
+                    "confidence": conf,
+                    "fallback": "wrist_right did not see the rim target clearly",
+                    "note": str(w_loc.get("note", "wrist_lost"))[:160],
+                    "xy_m": [round(cur_x, 4), round(cur_y, 4)],
+                    "moved": False,
+                    "mode": "rim_topdown",
+                })
+                break
+            try:
+                w_cx = float(w_loc.get("cx"))
+                w_cy = float(w_loc.get("cy"))
+            except Exception:
+                log.append({"step": step, "found": True, "fallback": "wrist pixel missing",
+                            "xy_m": [round(cur_x, 4), round(cur_y, 4)], "moved": False, "mode": "rim_topdown"})
+                break
+            err_x = w_cx - RIM_WRIST_TARGET_CX
+            err_y = w_cy - RIM_WRIST_TARGET_CY
+            if abs(err_x) < RIM_WRIST_SERVO_TOL and abs(err_y) < RIM_WRIST_SERVO_TOL:
+                centered = True
+                log.append({
+                    "step": step, "found": True, "cx": round(w_cx, 4), "cy": round(w_cy, 4),
+                    "centered": True, "xy_m": [round(cur_x, 4), round(cur_y, 4)],
+                    "moved": False, "mode": "rim_topdown",
+                })
+                break
+            dx, dy = rim_topdown_wrist_delta(w_cx, w_cy)
+            cand_x = round(cur_x + dx, 4)
+            cand_y = round(cur_y + dy, 4)
+            cand_x, cand_y, reach_clipped = self._clip_rim_servo_xy(
+                cur_x, cur_y, cand_x, cand_y, z_descend_m, z_hover_m
+            )
+            dx = round(cand_x - cur_x, 4)
+            dy = round(cand_y - cur_y, 4)
+            if math.hypot(dx, dy) < 0.0015:
+                log.append({
+                    "step": step, "found": True, "cx": round(w_cx, 4), "cy": round(w_cy, 4),
+                    "reach_clipped": reach_clipped, "delta_xy_m": [dx, dy],
+                    "xy_m": [round(cur_x, 4), round(cur_y, 4)], "moved": False,
+                    "mode": "rim_topdown", "note": "step clipped to rim reach limit",
+                })
+                break
+            try:
+                cand_table, cand_z_descend = self._compute_table_ticks(arm, cand_x, cand_y, z_descend_m)
+                cand_hover, cand_z_hover, _hover_lowered = self._compute_hover_ticks(
+                    arm, cand_x, cand_y, z_hover_m, cand_z_descend
+                )
+            except SafetyViolation as exc:
+                log.append({
+                    "step": step, "found": True, "cx": round(w_cx, 4), "cy": round(w_cy, 4),
+                    "bounds_clamped": str(exc)[:180], "xy_m": [round(cur_x, 4), round(cur_y, 4)],
+                    "moved": False, "mode": "rim_topdown",
+                })
+                break
+            # Rim descent intentionally lowers the vertical gripper into the basket/box.
+            # The body model flags that taught rim pose as the basket floor, so only
+            # the hover pose is checked here. Reach is already clamped above.
+            viol = self._rim_body_violation(arm, cand_hover)
+            if viol:
+                log.append({
+                    "step": step, "found": True, "cx": round(w_cx, 4), "cy": round(w_cy, 4),
+                    "body_blocked": str(viol)[:180], "xy_m": [round(cur_x, 4), round(cur_y, 4)],
+                    "moved": False, "mode": "rim_topdown",
+                })
+                break
+            self._move_arm_interpolated(arm, cand_hover, speed=0.30, hold_after=True)
+            cur_x, cur_y = cand_x, cand_y
+            log.append({
+                "step": step, "found": True, "cx": round(w_cx, 4), "cy": round(w_cy, 4),
+                "err_x": round(err_x, 4), "err_y": round(err_y, 4),
+                "delta_xy_m": [round(dx, 4), round(dy, 4)],
+                "xy_m": [round(cur_x, 4), round(cur_y, 4)],
+                "reach_clipped": reach_clipped, "moved": True, "mode": "rim_topdown",
+                "target_cx": RIM_WRIST_TARGET_CX, "target_cy": RIM_WRIST_TARGET_CY,
+                "hover_pitch_deg": hover_pitch,
+            })
+        return cur_x, cur_y, centered, log
 
     def _clamp_rim_reach_xy(
         self, x: float, y: float, z_rim: float, z_hover: float
@@ -1882,6 +2111,8 @@ class EtMcpExecutor:
         head_loc: Dict[str, Any] = {}
         chosen_arm: Optional[str] = None
         attempts_used = 0
+        prev_rim_xy: Optional[Tuple[float, float]] = None
+        prev_rim_failed = False
 
         for attempt in range(1, max_retries + 2):
             attempts_used = attempt
@@ -2008,6 +2239,22 @@ class EtMcpExecutor:
                 coarse_x, coarse_y, rim_reach = self._clamp_rim_reach_xy(
                     coarse_x, coarse_y, _z_rim_pre, z_hover_m
                 )
+                # cup_v6 attempt 3: a tighter head bbox (top 0.771 vs 0.67) grounded the
+                # cup closer to the base (r_horiz 0.2228 vs 0.2377) although the cup had
+                # not moved. Do not let a retry pull inward after a short rim miss.
+                if (
+                    attempt > 1
+                    and prev_rim_failed
+                    and prev_rim_xy is not None
+                    and math.hypot(coarse_x, coarse_y) + 0.003 < math.hypot(prev_rim_xy[0], prev_rim_xy[1])
+                ):
+                    rim_reach = dict(rim_reach or {})
+                    rim_reach["retry_kept_previous"] = {
+                        "detected_xy": [round(coarse_x, 4), round(coarse_y, 4)],
+                        "kept_xy": [round(prev_rim_xy[0], 4), round(prev_rim_xy[1], 4)],
+                        "reason": "retry detection moved inward after a short rim miss",
+                    }
+                    coarse_x, coarse_y = float(prev_rim_xy[0]), float(prev_rim_xy[1])
             elif r3_table > WORKSPACE_R_MAX and abs(reach_z) < WORKSPACE_R_MAX - 0.01:
                 r_horiz_cur = math.hypot(coarse_x, coarse_y)
                 r_horiz_lim = math.sqrt(max(0.0, WORKSPACE_R_MAX * WORKSPACE_R_MAX - reach_z * reach_z)) * 0.92
@@ -2049,7 +2296,8 @@ class EtMcpExecutor:
             if attempt == 1:
                 _timings["first_arm_motion_from_start_sec"] = round(time.monotonic() - _t_grasp_start, 3)
             _t_hover = time.monotonic()
-            gripper_open_tick = self._open_gripper_wide(chosen_arm)
+            open_tick_target = RIM_GRIPPER_OPEN_TICK if style == "rim" else GRIPPER_OPEN_TICK
+            gripper_open_tick = self._open_gripper_wide(chosen_arm, open_tick_target)
             self._move_arm_interpolated(chosen_arm, hover_ticks, speed=0.45, hold_after=True)
             self._snap_eval_room(run_dir, f"attempt_{attempt}_hover", eval_room_images)
             hover_move_sec = round(time.monotonic() - _t_hover, 3)
@@ -2071,14 +2319,23 @@ class EtMcpExecutor:
             centered = False
             servo_steps_this = 0 if style == "rim" else max_servo_steps
             if style == "rim":
-                # Side-grasp wrist target (cy~0.68) is wrong for the steep top-down view:
-                # cup_v2 saw cy~0.20 and drove forward until the 0.2505 m reach limit.
-                # Keep the head-localized rim point and only record the wrist view.
-                try:
-                    w_snap = self.adapter.snap(wrist_cam)
-                    saved_images[prefix + "wrist_topdown"] = self._save_run_image(run_dir, prefix + "wrist_topdown.jpg", w_snap)
-                except Exception:
-                    pass
+                # Top-down rim alignment uses its own wrist calibration (not the side-grasp
+                # target cy~0.68, which drove cup_v2 forward into the reach limit).
+                cur_x, cur_y, centered, rim_servo_log = self._rim_topdown_wrist_servo(
+                    chosen_arm, wrist_cam, target, cur_x, cur_y,
+                    z_hover_m, z_descend_m, hover_pitch,
+                    min(RIM_WRIST_SERVO_MAX_STEPS, max_servo_steps),
+                    run_dir, prefix, saved_images,
+                )
+                servo_log.extend(rim_servo_log)
+                if any(item.get("moved") for item in rim_servo_log):
+                    try:
+                        table_ticks, z_descend_m = self._compute_table_ticks(chosen_arm, cur_x, cur_y, z_descend_m)
+                        hover_ticks, z_hover_m, _ = self._compute_hover_ticks(
+                            chosen_arm, cur_x, cur_y, z_hover_m, z_descend_m
+                        )
+                    except SafetyViolation:
+                        pass
             for step in range(1, servo_steps_this + 1):
                 if self.abort_event.is_set():
                     raise InterruptedError("Grasp aborted by et_stop during visual servoing.")
@@ -2220,9 +2477,9 @@ class EtMcpExecutor:
                 pass
             # Keep the jaws wide open through descent; re-command if they sagged.
             try:
-                now6 = int(self.adapter.read_arm_positions(chosen_arm).get(6, GRIPPER_OPEN_TICK))
-                if now6 < GRIPPER_OPEN_TICK - 40:
-                    gripper_open_tick = self._open_gripper_wide(chosen_arm)
+                now6 = int(self.adapter.read_arm_positions(chosen_arm).get(6, open_tick_target))
+                if now6 < open_tick_target - 40:
+                    gripper_open_tick = self._open_gripper_wide(chosen_arm, open_tick_target)
             except InterruptedError:
                 raise
             except Exception:
@@ -2340,7 +2597,7 @@ class EtMcpExecutor:
                 "gripper_current_ma": current_ma,
                 "gripper_current_samples_ma": current_samples,
                 "gripper_open_tick": gripper_open_tick,
-                "gripper_open_target_tick": GRIPPER_OPEN_TICK,
+                "gripper_open_target_tick": open_tick_target,
                 "grasp_style_requested": grasp_style,
                 "grasp_style_used": style,
                 "head_calibration_pose": cal_head,
@@ -2355,6 +2612,9 @@ class EtMcpExecutor:
                 "table_ticks": table_ticks,
             }
 
+            if style == "rim":
+                prev_rim_xy = (float(cur_x), float(cur_y))
+                prev_rim_failed = not grasp_detected
             if grasp_detected:
                 break
             if self.abort_event.is_set():
@@ -2364,10 +2624,10 @@ class EtMcpExecutor:
                 # Release, open wide and retract to the ready/observe pose so the head camera
                 # gets an unobstructed fresh view of a possibly shifted object.
                 self.adapter.set_torque_limit(chosen_arm, 6, FULL_TORQUE)
-                self._move_arm_interpolated(chosen_arm, {6: GRIPPER_OPEN_TICK}, speed=0.55, hold_after=True, apply_hold_limit=False)
+                self._move_arm_interpolated(chosen_arm, {6: open_tick_target}, speed=0.55, hold_after=True, apply_hold_limit=False)
                 self._gripper_state[chosen_arm] = "open"
                 observe = dict(ARM_READY_POSE)
-                observe[6] = GRIPPER_OPEN_TICK
+                observe[6] = open_tick_target
                 self._move_arm_interpolated(chosen_arm, observe, speed=0.4, hold_after=True)
             else:
                 retry_reasons.append(f"attempt {attempt}: {grasp_reason}")

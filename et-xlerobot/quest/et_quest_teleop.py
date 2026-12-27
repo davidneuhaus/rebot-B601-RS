@@ -7,10 +7,11 @@ Zero-install: pure Python 3 stdlib (no pip). HTTPS page + WSS (/ws) share ONE TL
 The self-signed certificate is created with the built-in /usr/bin/openssl (SAN: LAN IP + localhost).
 
 Safety:
-  * Starts in TESTMODUS (dry run): controller data is streamed and displayed, NO servo is touched.
+  * Default start is TESTMODUS (dry run): controller data is streamed and displayed, NO servo is touched.
+  * --live starts directly in LIVE through the same voltage and safety checks as the LIVE button.
   * Serial ports are only opened for a short read-only voltage probe (released immediately) or
     while LIVE is active -> no conflict with et_bridge.py while idle.
-  * LIVE only on explicit request (button / hold A or X 1 s) and only if both boards report >= 9.0 V.
+  * LIVE only on explicit request (--live / button / hold A or X 1 s) and only if both boards report >= 9.0 V.
   * Dead-man switch: an arm follows its controller only while that controller's GRIP (squeeze) is held.
     Relative tracking anchored at the moment GRIP is pressed -> no jump.
   * Trigger = gripper (soft torque limit reg 48 = 380 while gripping, 1000 when released).
@@ -21,11 +22,13 @@ Safety:
 
 Usage:
   python3 et_quest_teleop.py                 # hardware, port 8443
+  python3 et_quest_teleop.py --live          # start directly in LIVE mode
   python3 et_quest_teleop.py --sim           # simulated servos (testing without robot)
   python3 et_quest_teleop.py --port 8443
 """
 
 import argparse
+import html
 import base64
 import errno
 import fcntl
@@ -577,6 +580,8 @@ class Teleop:
         self.right = FeetechBus(RIGHT_PORT, "Rechtes Board")
         self.mode = "test"            # "test" | "live"
         self.live_hw = False          # serial open + torque possibly enabled
+        self.awaiting_first_input = False  # LIVE: no motion until the first XR/control packet
+        self.xr_watchdog = False
         self.arms = {"left": ArmState("left"), "right": ArmState("right")}
         self.head = {7: None, 8: None}
         self.head_enabled = False
@@ -746,6 +751,7 @@ class Teleop:
             do_hw = self.live_hw
             self.hw_epoch += 1
             self.mode = "test"
+            self.awaiting_first_input = False
         if do_hw:
             self.safe_stop_hw()
         if was_live:
@@ -757,6 +763,7 @@ class Teleop:
             do_hw = self.live_hw
             self.hw_epoch += 1
             self.mode = "test"
+            self.awaiting_first_input = False
         if do_hw:
             self.safe_stop_hw()
         with self.lock:
@@ -876,6 +883,9 @@ class Teleop:
                 self.preset = None
                 self.preset_head = False
                 self.last_packet = time.time()
+                self.last_input = None
+                self.awaiting_first_input = True
+                self.xr_watchdog = False
                 self.note("LIVE-STEUERUNG aktiv. Arme folgen nur, solange GRIP gehalten wird.")
         if aborted:
             self.safe_stop_hw()
@@ -883,6 +893,21 @@ class Teleop:
         return True
 
     # ---- input processing (called for every WS packet)
+    @staticmethod
+    def _is_xr_input(msg):
+        if msg.get("xr") is False or msg.get("session_end"):
+            return False
+        if msg.get("xr") is True:
+            # Starting XR sends an explicit LIVE command before the first animation frame.
+            if msg.get("cmd") == "live":
+                return any(isinstance(msg.get(k), dict) for k in ("left", "right", "head"))
+            return True
+        return any(isinstance(msg.get(k), dict) for k in ("left", "right", "head"))
+
+    def _actuators_active(self):
+        return bool(self.wheels_active or self.wheels != (0, 0) or self.head_enabled or self.preset or
+                    any(a.engaged or a.gripper_enabled for a in self.arms.values()))
+
     def handle_input(self, conn, msg, rx_mono=None):
         now = time.time()
         if rx_mono is None:
@@ -891,41 +916,79 @@ class Teleop:
         if spd is not None:
             self.set_speed_preset(spd)
         stop_call = None
+        cmd = msg.get("cmd")
+        xr_input = self._is_xr_input(msg)
         with self.lock:
             if self.owner is not None and self.owner is not conn:
-                return
-            self.owner = conn
-            self.last_packet = now
-            self.last_input = msg
-            self.last_rx_mono = rx_mono
-            cmd = msg.get("cmd")
-            if cmd == "estop":
-                stop_call = ("estop", "Quest")
-            elif cmd == "test":
-                stop_call = ("test", "Quest")
-            elif cmd == "live":
-                pass
-            elif cmd in ("ready", "park"):
-                self.start_preset(cmd)
-            elif isinstance(cmd, str) and cmd.startswith("speed_"):
-                pass
-            elif msg.get("session_end"):
-                if self.mode == "live" or self.live_hw:
-                    stop_call = ("test", "VR-Session beendet")
+                # An explicit LIVE request (or a new XR stream) may take over an idle
+                # browser tab. Never take over a connection that is actively controlling.
+                idle = (self.mode != "live" and not self.live_hw) or (
+                    self.mode == "live" and self.awaiting_first_input and not self._actuators_active())
+                if idle and (cmd == "live" or xr_input):
+                    log("Quest/WebSocket: Steuerung an aktive Browserseite uebergeben.")
+                    self.owner = conn
+                    self.last_input = None
+                elif cmd in ("estop", "test"):
+                    pass
+                else:
+                    return
+                if self.owner is not conn:
+                    stop_call = (cmd, "Quest")
+            if stop_call is None:
+                self.owner = conn
+                preset_cmd = cmd in ("ready", "park") and self.mode == "live"
+                if self.awaiting_first_input:
+                    if xr_input or preset_cmd:
+                        self.awaiting_first_input = False
+                        self.xr_watchdog = bool(xr_input)
+                        self.last_packet = now
+                        self.last_input = msg
+                        self.last_rx_mono = rx_mono
+                else:
+                    # Outside-XR heartbeats/commands must not keep an active XR stream alive.
+                    if self.mode == "live" and self.xr_watchdog and not xr_input:
+                        pass
+                    else:
+                        # A delayed packet must not conceal a watchdog timeout.
+                        stale = (self.mode == "live" and self.xr_watchdog and
+                                 now - self.last_packet > WATCHDOG_S)
+                        if stale:
+                            stop_call = ("watchdog", "Watchdog: keine Daten seit %.1f s" % (now - self.last_packet))
+                        else:
+                            self.last_packet = now
+                            self.last_input = msg
+                            self.last_rx_mono = rx_mono
+                            if xr_input and self.mode == "live":
+                                self.xr_watchdog = True
+                if cmd == "estop":
+                    stop_call = ("estop", "Quest")
+                elif cmd == "test":
+                    stop_call = ("test", "Quest")
+                elif cmd == "live":
+                    pass
+                elif cmd in ("ready", "park"):
+                    if stop_call is None:
+                        self.start_preset(cmd)
+                elif isinstance(cmd, str) and cmd.startswith("speed_"):
+                    pass
+                elif msg.get("session_end"):
+                    if self.mode == "live" or self.live_hw:
+                        stop_call = ("test", "VR-Session beendet")
         if isinstance(cmd, str) and cmd.startswith("speed_"):
             self.set_speed_preset(cmd[6:])
         # v5: wake the control loop immediately (no waiting for the next 10 ms tick)
         with self.wake_cv:
             self.input_seq += 1
             self.wake_cv.notify()
-        if cmd == "live":
-            self.go_live()
-            return
         if stop_call:
             if stop_call[0] == "estop":
                 self.estop(stop_call[1])
             else:
                 self.stop_to_test(stop_call[1])
+            if not (stop_call[0] == "watchdog" and cmd == "live"):
+                return
+        if cmd == "live":
+            self.go_live()
 
     def start_preset(self, name):
         """Queue a gentle per-tick pose move (called with self.lock held). LIVE only."""
@@ -1042,11 +1105,15 @@ class Teleop:
     def disconnect(self, conn):
         do_stop = False
         with self.lock:
+            idle = (self.mode == "live" and self.awaiting_first_input and not self._actuators_active())
             if self.owner is conn:
                 self.owner = None
                 self.last_input = None
-                if self.mode == "live" or self.live_hw:
+                if (self.mode == "live" or self.live_hw) and not idle:
                     do_stop = True
+            elif self.owner is None and self.awaiting_first_input and not idle:
+                self.awaiting_first_input = False
+                do_stop = self.mode == "live" or self.live_hw
         if do_stop:
             self.stop_to_test("Verbindung getrennt")
 
@@ -1092,6 +1159,12 @@ class Teleop:
             self.dt_ctrl = dt
             if self.mode != "live" or not self.live_hw:
                 return
+            # LIVE may be armed before the browser starts XR. Do not write anything
+            # to the servos while waiting; the first XR/control packet arms the watchdog.
+            if self.awaiting_first_input:
+                if not self._actuators_active():
+                    return
+                self.awaiting_first_input = False
             age = now - self.last_packet
             if age > WATCHDOG_S or self.owner is None:
                 stop_reason = "Watchdog: keine Daten seit %.1f s" % age
@@ -2286,7 +2359,7 @@ def _serve_http(sock, head, addr):
     if method != "GET":
         http_response(sock, 405, "text/plain", "method not allowed", keep=keep)
     elif path in ("/", "/index.html"):
-        http_response(sock, 200, "text/html; charset=utf-8", PAGE, keep=keep)
+        http_response(sock, 200, "text/html; charset=utf-8", render_page(), keep=keep)
     elif path == "/status":
         http_response(sock, 200, "application/json", json.dumps(TELEOP.status()), keep=keep)
     elif path == "/cam.jpg":
@@ -2307,6 +2380,27 @@ def _serve_http(sock, head, addr):
     else:
         http_response(sock, 404, "text/plain", "not found", keep=keep)
     return keep
+
+def render_page():
+    if TELEOP is None:
+        return PAGE
+    with TELEOP.lock:
+        live = TELEOP.mode == "live" and TELEOP.live_hw
+        message = TELEOP.message
+    if not live:
+        if message.startswith("LIVE nicht moeglich"):
+            return PAGE.replace('<div id="note">…</div>',
+                                '<div id="note">%s</div>' % html.escape(message), 1)
+        return PAGE
+    page = PAGE.replace('<span id="mode" class="big test">TESTMODUS</span>',
+                        '<span id="mode" class="big live">LIVE-STEUERUNG</span>', 1)
+    page = page.replace('<div id="note">…</div>', '<div id="note">%s</div>' % html.escape(message), 1)
+    page = page.replace('<button id="btnReady" disabled', '<button id="btnReady"', 1)
+    page = page.replace('<button id="btnPark" disabled', '<button id="btnPark"', 1)
+    page = page.replace('<b>Bedienung:</b> Start immer im <b>TESTMODUS</b> (nichts bewegt sich). LIVE per Button oder <b>A/X 1 s halten</b>.',
+                        '<b>Bedienung:</b> <b>LIVE-STEUERUNG</b> ist aktiv. Nach einem Stopp LIVE per Button oder <b>A/X 1 s halten</b> erneut aktivieren.', 1)
+    return page
+
 
 PAGE = r"""<!DOCTYPE html>
 <html lang="de">
@@ -2392,7 +2486,7 @@ PAGE = r"""<!DOCTYPE html>
   function $(id){ return document.getElementById(id); }
   function connect(){
     ws = new WebSocket('wss://' + location.host + '/ws');
-    ws.onopen = function(){ wsOk = true; };
+    ws.onopen = function(){ wsOk = true; if (!session || pendingCmd) sendState(); };
     ws.onclose = function(){ wsOk = false; setTimeout(connect, 1000); };
     ws.onerror = function(){ try{ ws.close(); }catch(e){} };
     ws.onmessage = function(ev){
@@ -2414,6 +2508,8 @@ PAGE = r"""<!DOCTYPE html>
     if (!status) return;
     var live = status.mode === 'live';
     $('mode').textContent = live ? 'LIVE-STEUERUNG' : 'TESTMODUS';
+    $('btnLive').disabled = false;
+    $('btnLive').textContent = live ? 'LIVE-STEUERUNG aktiv' : 'LIVE-STEUERUNG aktivieren';
     $('mode').className = 'big ' + (live ? 'live' : 'test');
     if ($('btnReady')) $('btnReady').disabled = !live;
     if ($('btnPark')) $('btnPark').disabled = !live;
@@ -2449,7 +2545,21 @@ PAGE = r"""<!DOCTYPE html>
   }
   setInterval(render, 250);
 
-  function sendCmd(c){ pendingCmd = c; }
+  function sendCmd(c){
+    pendingCmd = c;
+    if (ws && ws.readyState === 1) {
+      sendState();
+    } else {
+      $('note').textContent = 'Verbindung getrennt – Befehl wird nach dem Wiederverbinden gesendet.';
+    }
+  }
+  // Keep the displayed mode current even when the headset pauses the page's WebSocket traffic.
+  setInterval(function(){
+    if (ws && ws.readyState === 1) return;
+    fetch('/status', {cache:'no-store'}).then(function(r){ return r.json(); }).then(function(s){
+      status = s; render();
+    }).catch(function(){});
+  }, 1000);
   $('btnLive').onclick = function(){ sendCmd('live'); };
   $('btnTest').onclick = function(){ sendCmd('test'); };
   $('btnStop').onclick = function(){ sendCmd('estop'); };
@@ -2723,6 +2833,8 @@ PAGE = r"""<!DOCTYPE html>
     try { refSpace = await session.requestReferenceSpace('local-floor'); }
     catch(e){ refSpace = await session.requestReferenceSpace('local'); }
     session.addEventListener('end', function(){ session = null; headQ = null; vrStarting = false; $('btnVR').disabled = false; sessionEnd = true; sendCmd('estop'); local.left = null; local.right = null; sendState(); });
+    local.left = null; local.right = null;
+    sendCmd('live');
     session.requestAnimationFrame(onFrame);
     $('fallback').textContent = 'VR aktiv: ' + xrMode;
   };
@@ -2747,6 +2859,7 @@ def main():
     ap.add_argument("--port", type=int, default=8443)
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--sim", action="store_true")
+    ap.add_argument("--live", action="store_true", help="start directly in LIVE mode after voltage and safety checks")
     args = ap.parse_args()
     SIM = args.sim
     TELEOP = Teleop()
@@ -2767,13 +2880,23 @@ def main():
     signal.signal(signal.SIGINT, on_sig)
     signal.signal(signal.SIGTERM, on_sig)
 
-    threading.Thread(target=TELEOP.control_loop, daemon=True).start()
-    threading.Thread(target=voltage_loop, daemon=True).start()
-    threading.Thread(target=camera_loop, daemon=True).start()
-    log("%s laeuft%s" % (VERSION, " (SIMULATION)" if SIM else ""))
-    log("Quest Browser: https://%s:%d   (WSS auf gleichem Port: wss://%s:%d/ws)" % (ip, args.port, ip, args.port))
-    log("Start im TESTMODUS - keine Servo-Bewegung.")
     try:
+        if args.live and not STOP.is_set():
+            with TELEOP.lock:
+                TELEOP.awaiting_first_input = True
+            if TELEOP.go_live():
+                log("Start im LIVE-MODUS - Arme folgen nur, solange GRIP gehalten wird.")
+            else:
+                with TELEOP.lock:
+                    TELEOP.awaiting_first_input = False
+                log("LIVE-Start fehlgeschlagen; Server bleibt im TESTMODUS.")
+        threading.Thread(target=TELEOP.control_loop, daemon=True).start()
+        threading.Thread(target=voltage_loop, daemon=True).start()
+        threading.Thread(target=camera_loop, daemon=True).start()
+        log("%s laeuft%s" % (VERSION, " (SIMULATION)" if SIM else ""))
+        log("Quest Browser: https://%s:%d   (WSS auf gleichem Port: wss://%s:%d/ws)" % (ip, args.port, ip, args.port))
+        if not args.live:
+            log("Start im TESTMODUS - keine Servo-Bewegung.")
         while not STOP.is_set():
             try:
                 raw, addr = srv.accept()

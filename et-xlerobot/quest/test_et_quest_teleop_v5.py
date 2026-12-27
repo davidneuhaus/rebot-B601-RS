@@ -443,6 +443,129 @@ try:
 except Exception as e:
     check(False, "HTTP keep-alive test error: %r" % e)
 
+# ---------------------------------------------------------------- LIVE before XR / recovery over real WSS
+try:
+    import json as _json
+    m.SIM = True
+    m.STOP.clear()
+    tw = m.Teleop()
+    m.TELEOP = tw
+    tw.awaiting_first_input = True
+    check(tw.go_live(), "startup enables LIVE in simulation")
+    wsrv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    wsrv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    wsrv.bind(("127.0.0.1", 0))
+    wsrv.listen(8)
+    wsrv.settimeout(0.2)
+    wstop = threading.Event()
+    def waccept():
+        while not wstop.is_set():
+            try:
+                raw, addr = wsrv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=m.handle_client, args=(raw, addr, ctx), daemon=True).start()
+    threading.Thread(target=waccept, daemon=True).start()
+    wloop = threading.Thread(target=tw.control_loop, daemon=True)
+    wloop.start()
+    wclients = []
+
+    def wopen():
+        raw = socket.create_connection(("127.0.0.1", wsrv.getsockname()[1]), timeout=5)
+        c = cctx.wrap_socket(raw, server_hostname="localhost")
+        key = base64.b64encode(os.urandom(16)).decode()
+        c.sendall(("GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n" % key).encode())
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = c.recv(1)
+            if not chunk:
+                raise ConnectionError("handshake closed")
+            data += chunk
+        assert b"101" in data
+        wclients.append(c)
+        return c
+
+    def wsend(c, data):
+        payload = _json.dumps(data).encode()
+        mask = os.urandom(4)
+        n = len(payload)
+        head = bytes([0x81, 0x80 | n]) if n < 126 else bytes([0x81, 0x80 | 126]) + struct.pack(">H", n)
+        c.sendall(head + mask + bytes(v ^ mask[i % 4] for i, v in enumerate(payload)))
+
+    def wait_for(fn, timeout=1.5):
+        end = time.time() + timeout
+        while time.time() < end:
+            if fn():
+                return True
+            time.sleep(0.01)
+        return bool(fn())
+
+    idle = {"type": "state", "left": None, "right": None, "xr": False}
+    frame = dict(msg(), type="state", xr=True)
+    c1 = wopen()
+    before = (dict(tw.left.sim_regs), dict(tw.right.sim_regs))
+    time.sleep(1.0)
+    check(tw.mode == "live" and tw.live_hw, "silent WSS connection stays LIVE for 1 s before XR")
+    wsend(c1, idle)
+    time.sleep(1.0)
+    check(tw.mode == "live" and tw.awaiting_first_input, "pre-XR browser heartbeat does not arm watchdog")
+    check(before == (dict(tw.left.sim_regs), dict(tw.right.sim_regs)), "no servo writes while waiting for XR")
+
+    c2 = wopen()
+    wsend(c2, frame)
+    check(wait_for(lambda: tw.owner is not None and not tw.awaiting_first_input), "new browser tab can start XR while old idle tab is connected")
+    check(wait_for(lambda: any(a.engaged for a in tw.arms.values())), "XR grip engages simulated arm")
+    wsend(c2, idle)
+    check(wait_for(lambda: tw.mode == "test"), "stopping XR frames trips watchdog despite non-XR heartbeat")
+    check(wait_for(lambda: not tw.live_hw and not tw.left.is_open and not tw.right.is_open), "watchdog releases serial ports")
+    check(tw.wheels == (0, 0) and
+          all(tw.right.sim_regs.get((wid, m.REG_GOAL_SPEED)) == struct.pack("<H", 0) for wid in (9, 10)) and
+          all(tw.left.sim_regs.get((sid, m.REG_TORQUE_ENABLE)) == b"\x00" for sid in range(1, 9)) and
+          all(tw.right.sim_regs.get((sid, m.REG_TORQUE_ENABLE)) == b"\x00" for sid in (1, 2, 3, 4, 5, 6, 9, 10)),
+          "watchdog zeros wheels and disables torque")
+    wsend(c2, frame)
+    time.sleep(0.1)
+    check(tw.mode == "test", "ordinary XR frames do not automatically re-enable LIVE after watchdog")
+    wsend(c1, dict(idle, cmd="live"))
+    check(wait_for(lambda: tw.mode == "live"), "LIVE command from another browser tab re-enables LIVE")
+    time.sleep(0.65)
+    check(tw.mode == "live" and tw.awaiting_first_input, "re-enabled LIVE waits for XR without tripping")
+    wsend(c1, frame)
+    check(wait_for(lambda: not tw.awaiting_first_input), "first XR frame re-arms watchdog")
+    check(wait_for(lambda: tw.mode == "test" and not tw.live_hw), "second loss of XR frames safely stops LIVE")
+
+    # Voltage protection remains mandatory when re-enabling LIVE.
+    orig_voltage = tw._read_volts_live
+    def no_voltage():
+        tw.volts = {"left": None, "right": None}
+    tw._read_volts_live = no_voltage
+    wsend(c1, dict(idle, cmd="live"))
+    check(wait_for(lambda: "LIVE nicht moeglich" in tw.message) and tw.mode == "test", "LIVE recovery still requires voltage check")
+    tw._read_volts_live = orig_voltage
+    wsend(c1, dict(idle, cmd="live"))
+    check(wait_for(lambda: tw.mode == "live"), "LIVE can be retried after voltage returns")
+    wsend(c1, frame)
+    check(wait_for(lambda: not tw.awaiting_first_input), "XR resumes after recovery")
+    c1.shutdown(socket.SHUT_RDWR)
+    c1.close()
+    check(wait_for(lambda: tw.mode == "test" and not tw.live_hw), "disconnect during active XR safely stops LIVE")
+except Exception as e:
+    check(False, "LIVE/XR watchdog regression error: %r" % e)
+finally:
+    try:
+        m.STOP.set()
+        wloop.join(1.0)
+        for c in wclients:
+            c.close()
+        wstop.set()
+        wsrv.close()
+        tw.stop_to_test("test cleanup")
+        m.STOP.clear()
+    except Exception:
+        pass
+
 check(m.CONTROL_HZ == 100.0, "control fallback rate is 100 Hz")
 check("TCP_NODELAY" in src, "TCP_NODELAY set")
 check("IOSSDATALAT" in src, "macOS IOSSDATALAT requested")
