@@ -741,9 +741,162 @@ class TestTaughtTopDownIkAndRoomObserver(unittest.TestCase):
             {"bbox": [0.464, 0.784, 0.563, 0.963]}, 0.5135, 0.8735
         )
         self.assertTrue(info["used"])
-        self.assertAlmostEqual(x, 0.2191, delta=0.02)
+        # Parallax fraction retuned 0.60 -> 0.40 after cup_v4 overshoot: cup_v3 now grounds
+        # at x~=0.198 (r_horiz ~= 0.219 m), inside the reachable rim band.
+        import math
+        self.assertAlmostEqual(x, 0.2191, delta=0.03)
+        self.assertGreaterEqual(math.hypot(x, y), 0.205)
+        self.assertLessEqual(math.hypot(x, y), 0.2385)
         center = cal.image_to_table(0.5135, 0.8735)
         self.assertLess(center[0], 0.15)
+
+
+class TestCupV4RimReachRefusal(unittest.TestCase):
+    """cup_v4 (2026-12-27): rim target (0.246, -0.098) refused before any arm motion."""
+
+    V3_BBOX = [0.464, 0.784, 0.563, 0.963]
+    # Reconstructed from the refused cup_v4 point: image (0.5237, 0.6259) is exactly
+    # y1 - 0.60*(y2-y1) for a cup bbox whose bottom is clipped by the frame (y2 = 1.0).
+    V4_BBOX = [0.500, 0.7662, 0.548, 1.0]
+    V4_CX = 0.5237
+    # Visible pink cup in cup_v4_head.jpg (colour segmentation).
+    V4_VISIBLE_BBOX = [0.509, 0.790, 0.590, 1.0]
+    V4_VISIBLE_CX = 0.5495
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="et_cupv4_")
+        self.cal_path = os.path.join(self.tmpdir, "cal.json")
+        for src in (
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), ".et_hand_eye_cal.json"),
+            os.path.expanduser("~/.et_hand_eye_cal.json"),
+        ):
+            if os.path.isfile(src):
+                shutil.copy(src, self.cal_path)
+                break
+        self.cal = et_mcp_client.HandEyeCalibration(path=self.cal_path)
+        self.ex = object.__new__(et_mcp_client.EtMcpExecutor)
+        self.ex.calibration = self.cal
+        zt = self.cal.z_table_m
+        self.z_rim = round(zt + et_mcp_client.RIM_HEIGHT_ABOVE_TABLE_M, 4)
+        self.z_hover = round(min(0.23, zt + et_mcp_client.RIM_HOVER_ABOVE_TABLE_M), 4)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _ground(self, bbox, cx):
+        import math
+        x, y, info = self.ex._tall_object_table_xy({"bbox": bbox}, cx, 0.9)
+        self.assertTrue(info["used"])
+        x, y, reach = self.ex._clamp_rim_reach_xy(x, y, self.z_rim, self.z_hover)
+        return x, y, reach, math.hypot(x, y)
+
+    def _assert_rim_ik_ok(self, x, y):
+        import math
+        rim = et_mcp_client.compute_so101_ik(
+            "right", x, y, self.z_rim,
+            wrist_pitch_deg=et_mcp_client.GRASP_RIM_PITCH_DEG,
+            wrist_roll_deg=et_mcp_client.GRASP_RIM_ROLL_DEG, elbow_branch=-1)
+        hov = et_mcp_client.compute_so101_ik(
+            "right", x, y, self.z_hover,
+            wrist_pitch_deg=et_mcp_client.GRASP_RIM_HOVER_PITCH_DEG,
+            wrist_roll_deg=et_mcp_client.GRASP_RIM_ROLL_DEG, elbow_branch=1)
+        et_mcp_client.validate_arm_ticks("right", rim)
+        et_mcp_client.validate_arm_ticks("right", hov)
+        self.assertEqual(rim[5], 216)
+        rh = math.hypot(x, y)
+        self.assertLessEqual(math.sqrt(rh * rh + self.z_rim ** 2), 0.245 + 1e-6)
+        self.assertLessEqual(math.sqrt(rh * rh + self.z_hover ** 2), 0.245 + 1e-6)
+        return rim, hov
+
+    def test_taught_pose_round_trip_within_two_ticks(self):
+        taught = {1: 1755, 2: 2598, 3: 1315, 4: 3108, 5: 216}
+        ticks = et_mcp_client.compute_so101_ik(
+            "right", 0.2191, -0.1057, -0.0548,
+            wrist_pitch_deg=et_mcp_client.GRASP_RIM_PITCH_DEG,
+            wrist_roll_deg=et_mcp_client.GRASP_RIM_ROLL_DEG, elbow_branch=-1)
+        for jid in taught:
+            self.assertLessEqual(abs(ticks[jid] - taught[jid]), 2, (jid, ticks))
+
+    def test_cup_v4_refused_target_is_pulled_onto_rim_envelope(self):
+        import math
+        if not self.cal.calibrated:
+            self.skipTest("hand-eye calibration file not available")
+        x, y, reach = self.ex._clamp_rim_reach_xy(0.246, -0.098, self.z_rim, self.z_hover)
+        self.assertTrue(reach["pulled"], reach)
+        self.assertAlmostEqual(reach["r_horiz_m"], 0.2648, delta=0.001)
+        rh = math.hypot(x, y)
+        self.assertGreaterEqual(rh, 0.21)
+        self.assertLessEqual(rh, 0.238)
+        # Yaw preserved.
+        self.assertAlmostEqual(y / x, -0.098 / 0.246, delta=1e-3)
+        self._assert_rim_ik_ok(x, y)
+
+    def test_cup_v4_and_v3_bboxes_land_near_rim_and_solve(self):
+        if not self.cal.calibrated:
+            self.skipTest("hand-eye calibration file not available")
+        for name, bbox, cx in (
+            ("cup_v3", self.V3_BBOX, 0.5135),
+            ("cup_v4_reconstructed", self.V4_BBOX, self.V4_CX),
+            ("cup_v4_visible", self.V4_VISIBLE_BBOX, self.V4_VISIBLE_CX),
+        ):
+            x, y, reach, rh = self._ground(bbox, cx)
+            self.assertGreaterEqual(rh, 0.205, (name, x, y, rh))
+            self.assertLessEqual(rh, 0.2385, (name, x, y, rh))
+            self.assertLess(y, 0.0, name)
+            self._assert_rim_ik_ok(x, y)
+
+    def test_far_rim_target_is_still_refused(self):
+        import math
+        ux, uy = 0.246 / 0.2648, -0.098 / 0.2648
+        for rh in (0.30, 0.33):
+            x, y, reach = self.ex._clamp_rim_reach_xy(rh * ux, rh * uy, self.z_rim, self.z_hover)
+            self.assertFalse(reach["pulled"], reach)
+            self.assertTrue(reach.get("refused"), reach)
+            self.assertAlmostEqual(math.hypot(x, y), rh, delta=0.001)
+            with self.assertRaises(et_mcp_client.SafetyViolation):
+                et_mcp_client.compute_so101_ik(
+                    "right", x, y, self.z_rim,
+                    wrist_pitch_deg=et_mcp_client.GRASP_RIM_PITCH_DEG,
+                    wrist_roll_deg=et_mcp_client.GRASP_RIM_ROLL_DEG, elbow_branch=-1)
+
+    def _sim_grasp(self, bbox, cx, cy):
+        def locate(img, target, camera):
+            if str(target).startswith("VERIFICATION QUESTION"):
+                return {"ok": True, "found": True, "note": "held in gripper", "cx": 0.5, "cy": 0.5}
+            if camera == "head":
+                return {"ok": True, "found": True, "label": target, "cx": cx, "cy": cy,
+                        "bbox": list(bbox), "confidence": 0.9}
+            return {"ok": True, "found": False}
+        adapter = et_mcp_client.SimHardwareAdapter(tick_sleep=0.0, locate_callback=locate)
+        ex = et_mcp_client.EtMcpExecutor(
+            adapter=adapter,
+            audit_log_path=os.path.join(self.tmpdir, "audit.jsonl"),
+            calibration_path=self.cal_path,
+            grasp_runs_dir=os.path.join(self.tmpdir, "runs"),
+        )
+        try:
+            return ex.execute_tool("et_grasp_object", {
+                "target": "pinker Becher", "arm": "right", "max_retries": 0,
+                "verify_with_room_cam": False,
+            })
+        finally:
+            ex._cancel_watchdog()
+
+    def test_cup_v4_bbox_grasp_plans_without_refusal_in_sim(self):
+        import math
+        if not self.cal.calibrated:
+            self.skipTest("hand-eye calibration file not available")
+        for bbox, cx, cy in ((self.V4_BBOX, self.V4_CX, 0.883), (self.V3_BBOX, 0.5135, 0.8735)):
+            res = self._sim_grasp(bbox, cx, cy)
+            self.assertTrue(res["ok"], res)
+            r = res["result"]
+            self.assertEqual(r["grasp_style_used"], "rim")
+            rh = math.hypot(*r["coarse_xy"])
+            self.assertGreaterEqual(rh, 0.205, r["coarse_xy"])
+            self.assertLessEqual(rh, 0.2385, r["coarse_xy"])
+            self.assertAlmostEqual(r["z_descend_m"], self.z_rim, places=3)
+            shift = r["attempt_logs"][0]["rim_shift"]
+            self.assertNotIn("fallback", shift, shift)
 
 
 if __name__ == "__main__":

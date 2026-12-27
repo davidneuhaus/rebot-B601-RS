@@ -248,7 +248,15 @@ RIM_HEIGHT_ABOVE_TABLE_M = 0.162
 RIM_HOVER_ABOVE_TABLE_M = 0.267
 # Tall-cup parallax: the visible cup body sits lower in the head image than the
 # table-plane projection of the taught grasp. Ground the rim target above the bbox top.
-RIM_PARALLAX_ABOVE_TOP_FRAC = 0.60
+# cup_v4 (2026-12-27): 0.60 pushed the grounded rim point of the cup standing low in the
+# head image (bottom clipped by the frame) to (0.246, -0.098), r_horiz 0.265 m.
+# 0.40 keeps cup_v3 and cup_v4 inside the reachable rim band (~0.21-0.235 m).
+RIM_PARALLAX_ABOVE_TOP_FRAC = 0.40
+# Rim reach envelope: 3D reach of the wrist at z_rim and z_hover must stay <= 0.245 m.
+RIM_REACH_R3D_MAX_M = 0.245
+# Mild overshoot (parallax / homography) up to this horizontal radius is pulled inward;
+# anything farther is genuinely out of reach and stays refused.
+RIM_PULL_IN_MAX_HORIZ_M = 0.29
 GRIPPER_OPEN_SETTLE_SEC = 1.2
 RIM_RADIAL_OFFSET_M = 0.028
 
@@ -1744,6 +1752,49 @@ class EtMcpExecutor:
             return "rim"
         return "side"
 
+    def _clamp_rim_reach_xy(
+        self, x: float, y: float, z_rim: float, z_hover: float
+    ) -> Tuple[float, float, Dict[str, Any]]:
+        """Pull a mildly overshooting rim target radially onto the reachable rim envelope.
+
+        cup_v4: grounded rim point (0.246, -0.098), r_horiz 0.265 m, gave r_3d 0.270 m at
+        z_rim=-0.055 and was refused because the old pull-in only accepted r_horiz <= 0.25.
+        The fallback then retried at z_table=-0.217 (r_3d 0.342) and raised.
+        Keeps r_3d <= RIM_REACH_R3D_MAX_M at BOTH z_rim and z_hover. Targets farther than
+        RIM_PULL_IN_MAX_HORIZ_M (or behind the arm base) are left unchanged so the IK refuses.
+        """
+        rh = math.hypot(x, y)
+        lim = RIM_REACH_R3D_MAX_M
+        r3_rim = math.sqrt(rh * rh + z_rim * z_rim)
+        r3_hover = math.sqrt(rh * rh + z_hover * z_hover)
+        info: Dict[str, Any] = {
+            "pulled": False,
+            "r_horiz_m": round(rh, 4),
+            "r3_rim_m": round(r3_rim, 4),
+            "r3_hover_m": round(r3_hover, 4),
+        }
+        if rh < 1e-6 or (r3_rim <= lim and r3_hover <= lim):
+            return x, y, info
+        if rh > RIM_PULL_IN_MAX_HORIZ_M or x <= 0.02:
+            info["refused"] = True
+            return x, y, info
+        rh_lim = min(
+            math.sqrt(max(0.0, lim * lim - z_rim * z_rim)),
+            math.sqrt(max(0.0, lim * lim - z_hover * z_hover)),
+        ) - 0.001
+        if rh_lim <= 0.04:
+            info["refused"] = True
+            return x, y, info
+        scale = rh_lim / rh
+        nx, ny = round(x * scale, 4), round(y * scale, 4)
+        info.update({
+            "pulled": True,
+            "from_xy": [round(x, 4), round(y, 4)],
+            "to_xy": [nx, ny],
+            "r_horiz_limit_m": round(rh_lim, 4),
+        })
+        return nx, ny, info
+
     def _rim_target_xy(self, x: float, y: float) -> Tuple[float, float]:
         """Shift the grasp point from the cup center toward the near rim (toward the arm base)
         so one jaw drops inside the cup and the other stays outside."""
@@ -1919,7 +1970,8 @@ class EtMcpExecutor:
             if located_r3 > WORKSPACE_R_MAX and abs(reach_z) < WORKSPACE_R_MAX - 0.01:
                 _rh = math.hypot(coarse_x, coarse_y)
                 _rl = math.sqrt(max(0.0, WORKSPACE_R_MAX * WORKSPACE_R_MAX - reach_z * reach_z)) * 0.92
-                pull_possible = _rh > 1e-6 and _rl > 0.04 and _rh <= 0.25
+                _rh_max = RIM_PULL_IN_MAX_HORIZ_M if style == "rim" else 0.25
+                pull_possible = _rh > 1e-6 and _rl > 0.04 and _rh <= _rh_max and (style != "rim" or coarse_x > 0.02)
             if attempt > 1 and located_r3 > WORKSPACE_R_MAX and not pull_possible:
                 stop_reason = (
                     f"target moved outside safe reach on attempt {attempt}: "
@@ -1939,7 +1991,15 @@ class EtMcpExecutor:
             # spherical reach envelope at z_table_m, radially pull onto the reachable z_table_m disk
             # (preserving yaw) so visual servoing starts directly over the reachable grasp zone.
             r3_table = located_r3
-            if r3_table > WORKSPACE_R_MAX and abs(reach_z) < WORKSPACE_R_MAX - 0.01:
+            rim_reach = None
+            if style == "rim":
+                # Rim: judge reach at the rim/hover wrist heights and pull mild overshoot
+                # (r_horiz <= 0.29 m, in front of E.T.) onto the reachable rim envelope.
+                _z_rim_pre = round(min(z_table_m + RIM_HEIGHT_ABOVE_TABLE_M, z_hover_m - 0.03), 4)
+                coarse_x, coarse_y, rim_reach = self._clamp_rim_reach_xy(
+                    coarse_x, coarse_y, _z_rim_pre, z_hover_m
+                )
+            elif r3_table > WORKSPACE_R_MAX and abs(reach_z) < WORKSPACE_R_MAX - 0.01:
                 r_horiz_cur = math.hypot(coarse_x, coarse_y)
                 r_horiz_lim = math.sqrt(max(0.0, WORKSPACE_R_MAX * WORKSPACE_R_MAX - reach_z * reach_z)) * 0.92
                 if r_horiz_cur > 1e-6 and r_horiz_lim > 0.04 and r_horiz_cur <= 0.25:
@@ -1955,7 +2015,7 @@ class EtMcpExecutor:
                 rx, ry = round(coarse_x, 4), round(coarse_y, 4)
                 try:
                     table_ticks, z_descend_m = self._compute_table_ticks(chosen_arm, rx, ry, z_rim)
-                    rim_shift = {"from_xy": [round(coarse_x, 4), round(coarse_y, 4)], "rim_xy": [rx, ry], "z_rim_m": z_rim, "radial_offset_m": 0.0, "parallax": parallax_info}
+                    rim_shift = {"from_xy": [round(coarse_x, 4), round(coarse_y, 4)], "rim_xy": [rx, ry], "z_rim_m": z_rim, "radial_offset_m": 0.0, "parallax": parallax_info, "reach": rim_reach}
                 except SafetyViolation:
                     # Taught elbow branch unreachable here: try the default branch with a downward pitch.
                     try:
