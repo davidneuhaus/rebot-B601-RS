@@ -375,6 +375,12 @@ RIM_WRIST_SERVO_MAX_STEP_M = 0.045
 # camera sees the cup clearly off the cardboard. z=0.040 is ~9.5 cm above the rim wrist
 # height z=-0.055. IK sweep r=0.16..0.24: reachable or lowered by the hover solver, 0 hard hits.
 RIM_POST_LIFT_Z_M = 0.040
+# cup_v21: verified transit pose {1: 1677, 2: 1783, 3: 2327, 4: 2625, 5: 930}
+# raised by 1.8 cm (wrist z 0.0362 -> 0.0542) while keeping gripper elevation ~-93 deg,
+# so the hanging cup clears the white holder rim. IK: (0.1637, -0.1047, 0.0542),
+# pitch 75.59 deg, roll -98.262 deg, elbow branch +1.
+CUP_V21_TRANSIT_TICKS = {1: 1677, 2: 1745, 3: 2292, 4: 2771, 5: 930}
+CUP_V21_TRANSIT_RAISE_M = 0.018
 RIM_WRIST_SERVO_TOL = 0.045
 RIM_WRIST_MIN_CONFIDENCE = 0.45
 # cup_v13: minimum wrist-camera confidence for a post-lift "held" to override the head camera.
@@ -2281,19 +2287,104 @@ class EtMcpExecutor:
             return None
 
     @staticmethod
+    def _tray_bottom_crop_b64(pair_b64: str) -> Optional[str]:
+        """cup_v21: enlarge the cardboard tray at the bottom of the side-by-side image."""
+        try:
+            import io
+            from PIL import Image
+            im = Image.open(io.BytesIO(base64.b64decode(pair_b64))).convert("RGB")
+            crop = im.crop((0, int(im.height * 0.58), im.width, im.height))
+            crop = crop.resize((crop.width * 2, crop.height * 2))
+            buf = io.BytesIO()
+            crop.save(buf, format="JPEG", quality=90)
+            return base64.b64encode(buf.getvalue()).decode("ascii")
+        except Exception:
+            return None
+
+    @staticmethod
+    def _pink_still_at_tray_spot(pair_b64: str) -> Optional[bool]:
+        """cup_v21: True if pink pixels remain at the BEFORE cup spot on the RIGHT half.
+
+        The vision model called the cup_v20 miss "gone" when the arm overlapped the cup.
+        A remaining pink blob at the original tray spot is a hard "still on table".
+        Returns None when the left half has no clear pink cup, so other targets are unchanged.
+        """
+        try:
+            import io
+            from PIL import Image
+            im = Image.open(io.BytesIO(base64.b64decode(pair_b64))).convert("RGB")
+        except Exception:
+            return None
+        w, h = im.size
+        if w < 40 or h < 40:
+            return None
+        mid = w // 2
+        left = im.crop((0, 0, max(1, mid - 6), h))
+        right = im.crop((min(w - 1, mid + 6), 0, w, h))
+
+        def is_pink(rgb):
+            r, g, b = rgb
+            return r > 110 and r > g + 30 and r > b + 10 and g < 150 and b < 180
+
+        def pink_points(img):
+            px = img.load()
+            ww, hh = img.size
+            pts = []
+            for y in range(int(hh * 0.62), hh):
+                for x in range(ww):
+                    if is_pink(px[x, y]):
+                        pts.append((x, y))
+            return pts
+
+        lp = pink_points(left)
+        if len(lp) < 250:
+            return None
+        xs = sorted(p[0] for p in lp)
+        ys = sorted(p[1] for p in lp)
+
+        def pct(vals, p):
+            return vals[int((len(vals) - 1) * p)]
+
+        pad = 8
+        lw, lh = left.size
+        x0 = max(0, pct(xs, 0.05) - pad)
+        y0 = max(0, pct(ys, 0.05) - pad)
+        x1 = min(lw - 1, pct(xs, 0.95) + pad)
+        y1 = min(lh - 1, pct(ys, 0.95) + pad)
+
+        def count(img, box):
+            px = img.load()
+            c = 0
+            for y in range(box[1], box[3] + 1):
+                for x in range(box[0], box[2] + 1):
+                    if is_pink(px[x, y]):
+                        c += 1
+            return c
+
+        left_pink = count(left, (x0, y0, x1, y1))
+        rw, rh = right.size
+        sx = rw / float(lw)
+        sy = rh / float(lh)
+        rbox = (int(x0 * sx), int(y0 * sy), int(x1 * sx), int(y1 * sy))
+        right_pink = count(right, rbox)
+        if left_pink < 250:
+            return None
+        return right_pink >= 400 and right_pink >= 0.12 * left_pink
+
+    @staticmethod
     def _before_after_note_verdict(note: str) -> Optional[bool]:
         """cup_v20: read the before/after head comparison from the model's note."""
         low = str(note or "").lower()
         if not low:
             return None
-        negative = ("still on table", "still sitting", "not held", "not lifted")
-        positive = (
-            "tilted", "held by", "dangling", "lifted", "moved upward",
-            "shifted", "no longer standing", "in the air",
+        # cup_v21: only the tray spot decides. Words like "shifted"/"held by" fooled
+        # cup_v20 when the black arm overlapped a cup that was still standing.
+        negative = (
+            "still on table", "still sitting", "still on the tray", "still on the cardboard",
+            "not held", "not lifted",
         )
+        positive = ("gone from tray", "gone from its spot", "gone from the tray", "gone from the cardboard")
         if any(k in low for k in negative):
-            return False
-        if "not tilted" in low or "not shifted" in low or "still upright" in low:
             return False
         if any(k in low for k in positive):
             return True
@@ -2324,6 +2415,7 @@ class EtMcpExecutor:
                     continue
                 cam_question = question
                 compared = False
+                pink_still = None
                 if cam == "head" and before_head_b64:
                     pair = self._side_by_side_jpeg_b64(before_head_b64, b64)
                     if pair:
@@ -2332,16 +2424,22 @@ class EtMcpExecutor:
                         )
                         b64 = pair
                         compared = True
+                        cropped = self._tray_bottom_crop_b64(pair)
+                        if cropped:
+                            b64 = cropped
+                            saved_images[prefix + "post_lift_head_compare_crop"] = self._save_run_image(
+                                run_dir, prefix + "post_lift_head_compare_crop.jpg", {"image_base64": cropped}
+                            )
+                        pink_still = self._pink_still_at_tray_spot(pair)
                         cam_question = (
-                            "VERIFICATION QUESTION: LEFT half = photo BEFORE grasping. "
-                            "RIGHT half = photo AFTER the gripper closed and the arm lifted. "
-                            f"Look only at the '{target}'. In the RIGHT half it may be partly cut off "
-                            "at the bottom edge and tilted. "
-                            "Answer found=true if it in the RIGHT half is tilted, shifted, held by the black "
-                            "gripper, or no longer standing upright in the same place as in the LEFT half. "
-                            "Answer found=false and write 'still on table' ONLY if it in the RIGHT half is "
-                            "still standing upright in exactly the same spot as in the LEFT half. "
-                            "Always describe in the note what changed between LEFT and RIGHT."
+                            "LEFT = BEFORE grasp. RIGHT = AFTER the arm lifted high away from the tray. "
+                            "Look ONLY at the spot on the cardboard tray/table where the target object "
+                            f"('{target}') stood in the LEFT photo. "
+                            "Is the target object STILL sitting on the cardboard tray/table in the RIGHT photo? "
+                            "If it is STILL on the tray/table, even if the black arm partly covers it, "
+                            "write 'still on table' and set found=false. "
+                            "Only if it is completely GONE from its spot on the tray/table (lifted high away), "
+                            "write 'gone from tray' and set found=true."
                         )
                 loc = self.adapter.locate_object(b64, cam_question, cam)
                 view_found = bool(loc.get("found"))
@@ -2353,6 +2451,11 @@ class EtMcpExecutor:
                     note_verdict = self._before_after_note_verdict(str(loc.get("note", "")))
                     if note_verdict is not None:
                         view_found = note_verdict
+                    if compared and pink_still is True:
+                        view_found = False
+                        note_verdict = False
+                        loc = dict(loc)
+                        loc["note"] = "still on table; pink cup remains at its spot on the tray. " + str(loc.get("note", ""))
                 out["views"][cam] = {
                     "found": view_found,
                     "note": str(loc.get("note", ""))[:200],
@@ -3436,6 +3539,7 @@ class EtMcpExecutor:
                     f"and holding current {current_ma} mA < {GRASP_CURRENT_MIN_MA} mA"
                 )
 
+            transit_lift = None
             # Lift back to hover while keeping soft-grip torque limit on servo 6
             self.adapter.set_torque_limit(chosen_arm, 6, SOFT_GRIP_TORQUE)
             lift_ticks = hover_ticks
@@ -3452,6 +3556,25 @@ class EtMcpExecutor:
                 except Exception:
                     lift_ticks, post_lift_z_m = hover_ticks, z_hover_m
             self._move_arm_interpolated(chosen_arm, lift_ticks, speed=0.4, hold_after=True, soft_grip=True)
+            # cup_v21: after the ~4 cm vertical lift, pull up to the raised transit pose
+            # so the arm leaves the cardboard area of the head camera before the check.
+            transit_lift = None
+            if style == "rim" and grasp_detected:
+                try:
+                    self.adapter.set_torque_limit(chosen_arm, 6, SOFT_GRIP_TORQUE)
+                    transit_ticks = dict(CUP_V21_TRANSIT_TICKS)
+                    self._move_arm_interpolated(
+                        chosen_arm, transit_ticks, speed=0.35, hold_after=True, soft_grip=True
+                    )
+                    transit_lift = {
+                        "ok": True,
+                        "ticks": transit_ticks,
+                        "raise_m": CUP_V21_TRANSIT_RAISE_M,
+                    }
+                except InterruptedError:
+                    raise
+                except Exception as exc:
+                    transit_lift = {"ok": False, "error": str(exc)[:200]}
             self._snap_eval_room(run_dir, f"attempt_{attempt}_post_lift", eval_room_images)
             self.adapter.set_torque_limit(chosen_arm, 6, SOFT_GRIP_TORQUE)
             descent_grip_lift_sec = round(time.monotonic() - _t_desc, 3)
@@ -3483,8 +3606,18 @@ class EtMcpExecutor:
                         "(head camera top-down false-negative ignored) "
                         f"(sensor said: {grasp_reason})"
                     )
+                elif head_says_on_table or post_lift.get("head_held") is False:
+                    # cup_v21: head camera "still on table" is a hard veto.
+                    # Wrist vision and holding current must not turn this into a grasp.
+                    grasp_detected = False
+                    post_lift["held"] = False
+                    post_lift["override"] = "head_still_on_table_veto"
+                    grasp_reason = (
+                        "post-lift head vision: target still on table, not held in gripper "
+                        f"(sensor said: {grasp_reason})"
+                    )
                 elif post_lift.get("head_held") is True:
-                    # cup_v19: the head camera confirms the cup is lifted (possibly tilted).
+                    # cup_v19/v21: the head camera confirms the cup is gone from the tray.
                     # A thin rim closes to tick ~1997, so the tick must not veto this.
                     # A wrist note saying "still on table" must not veto a clear head "held".
                     grasp_detected = True
@@ -3523,6 +3656,7 @@ class EtMcpExecutor:
                 "grasp_detected": grasp_detected,
                 "grasp_reason": grasp_reason,
                 "post_lift_vision": post_lift,
+                "transit_lift": transit_lift,
                 "centered": centered,
                 "servo_steps": len(servo_log),
                 "timings_sec": {

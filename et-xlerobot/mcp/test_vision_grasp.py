@@ -2034,10 +2034,10 @@ class TestCupV20HeadBeforeAfterCompare(unittest.TestCase):
         head_calls = [c for c in seen if c[0] == "head"]
         self.assertEqual(len(head_calls), 1)
         q = head_calls[0][1]
-        self.assertIn("LEFT half", q)
-        self.assertIn("BEFORE grasping", q)
-        self.assertIn("RIGHT half", q)
-        self.assertIn("AFTER the gripper closed and the arm lifted", q)
+        self.assertIn("LEFT = BEFORE grasp", q)
+        self.assertIn("BEFORE grasp", q)
+        self.assertIn("RIGHT = AFTER the arm lifted high away from the tray", q)
+        self.assertIn("still on table", q)
         pair = Image.open(io.BytesIO(base64.b64decode(head_calls[0][2])))
         self.assertGreater(pair.width, pair.height * 1.8)
         left = pair.getpixel((pair.width // 4, pair.height // 2))
@@ -2048,7 +2048,7 @@ class TestCupV20HeadBeforeAfterCompare(unittest.TestCase):
         self.assertTrue(out["head_held"])
         wrist_calls = [c for c in seen if c[0] == "wrist_right"]
         self.assertEqual(len(wrist_calls), 1)
-        self.assertNotIn("LEFT half", wrist_calls[0][1])
+        self.assertNotIn("LEFT = BEFORE grasp", wrist_calls[0][1])
         self.assertEqual(wrist_calls[0][2], after)
 
     def test_note_overrides_found_false_when_cup_tilted(self):
@@ -2074,8 +2074,7 @@ class TestCupV20HeadBeforeAfterCompare(unittest.TestCase):
             return ex._post_lift_vision_check("pinker Becher", "wrist_right", run_dir, "", {}, before_head_b64=before)
 
         held = run(
-            "The pink cup in the RIGHT half is tilted, shifted, and being held by the black gripper, "
-            "no longer standing upright in the same place as in the LEFT half.",
+            "gone from tray",
             False,
         )
         self.assertTrue(held["views"]["head"]["before_after_compare"])
@@ -2387,3 +2386,56 @@ class TestCupV18LateralSign(unittest.TestCase):
         left_bias = -right_bias
         self.assertLess(right_bias, 0.0)
         self.assertGreater(left_bias, 0.0)
+
+
+class TestCupV21TransitGoneFromTray(unittest.TestCase):
+    """cup_v21: lift to raised transit, then head compare asks whether the cup left the tray."""
+
+    setUp = TestCupV10GripperClose.setUp
+    tearDown = TestCupV10GripperClose.tearDown
+
+    def test_raised_transit_ticks(self):
+        self.assertEqual(et_mcp_client.CUP_V21_TRANSIT_TICKS, {1: 1677, 2: 1745, 3: 2292, 4: 2771, 5: 930})
+        self.assertAlmostEqual(et_mcp_client.CUP_V21_TRANSIT_RAISE_M, 0.018, places=3)
+        self.assertAlmostEqual(et_mcp_client.RIM_POST_LIFT_Z_M, 0.040, places=3)
+
+    def test_still_on_table_note_is_not_held_even_if_shifted_words(self):
+        self.assertIs(et_mcp_client.EtMcpExecutor._before_after_note_verdict(
+            "still on table, partly shifted by the overlapping arm"
+        ), False)
+        self.assertIs(et_mcp_client.EtMcpExecutor._before_after_note_verdict("gone from tray"), True)
+        self.assertIsNone(et_mcp_client.EtMcpExecutor._before_after_note_verdict(
+            "tilted, shifted, held by the black gripper"
+        ))
+
+    def test_head_still_on_table_vetoes_wrist_held(self):
+        case = TestCupV13WristOverridesHeadFalseNegative("test_sensor_wrist_held_head_not_held_confirms_grasp")
+        case.setUp()
+        try:
+            r, _ = case._run_views(
+                {"head": case.NOT_HELD, "wrist_right": case.HELD},
+                stall=1997,
+                current_units=115.0,
+            )
+            self.assertFalse(r["grasp_detected"], r)
+            pl = r["attempt_logs"][0].get("post_lift_vision") or {}
+            self.assertEqual(pl.get("override"), "head_still_on_table_veto")
+        finally:
+            case.tearDown()
+
+    def test_rim_grasp_moves_to_raised_transit_before_head_check(self):
+        case = TestCupV13WristOverridesHeadFalseNegative("test_sensor_wrist_held_head_not_held_confirms_grasp")
+        case.setUp()
+        try:
+            r, _ = case._run_views(
+                {"head": {"ok": True, "found": True, "note": "gone from tray", "confidence": 0.95},
+                 "wrist_right": case.NOT_HELD},
+                stall=1997,
+                current_units=115.0,
+            )
+            self.assertTrue(r["grasp_detected"], r)
+            tl = r["attempt_logs"][0].get("transit_lift") or {}
+            self.assertTrue(tl.get("ok"), tl)
+            self.assertEqual(tl.get("ticks"), et_mcp_client.CUP_V21_TRANSIT_TICKS)
+        finally:
+            case.tearDown()
