@@ -1130,35 +1130,45 @@ class TestCupV6TopDownRimUpgrades(unittest.TestCase):
         self.assertAlmostEqual(dy, 0.020, places=6)
         self.assertAlmostEqual(m.RIM_HEAD_LATERAL_BIAS_M, -0.050, places=6)
 
-    def test_retry_does_not_pull_inward_after_short_rim_miss(self):
-        heads = {"n": 0}
+    def test_retry_uses_fresh_head_detection_when_cup_moves(self):
+        m = et_mcp_client
+        for arm in ("left", "right"):
+            with self.subTest(arm=arm):
+                bias = (-m.RIM_HEAD_LATERAL_BIAS_M + m.RIM_LEFT_INWARD_CORRECTION_M
+                        if arm == "left" else m.RIM_HEAD_LATERAL_BIAS_M)
+                expected = [(0.2101, -0.0575), (0.1665, -0.0428), (0.1850, -0.0200)]
+                if arm == "right":
+                    expected = [(x, -y) for x, y in expected]
+                heads = {"n": 0}
 
-        def locate(img, target, camera):
-            if str(target).startswith("VERIFICATION QUESTION"):
-                return {"ok": True, "found": False, "note": "still on table", "confidence": 0.98}
-            if camera == "head":
-                heads["n"] += 1
-                if heads["n"] == 1:
-                    return {"ok": True, "found": True, "cx": 0.52, "cy": 0.785,
-                            "bbox": [0.47, 0.67, 0.57, 0.90], "confidence": 0.99}
-                return {"ok": True, "found": True, "cx": 0.554, "cy": 0.867,
-                        "bbox": [0.507, 0.771, 0.601, 0.963], "confidence": 0.99}
-            return {"ok": True, "found": False, "note": "wrist lost"}
+                def locate(img, target, camera):
+                    if str(target).startswith("VERIFICATION QUESTION"):
+                        return {"ok": True, "found": False, "note": "still on table", "confidence": 0.98}
+                    if camera == "head":
+                        heads["n"] += 1
+                        return {"ok": True, "found": True, "cx": 0.52, "cy": 0.785,
+                                "bbox": [0.47, 0.67, 0.57, 0.90], "confidence": 0.99}
+                    return {"ok": True, "found": False, "note": "wrist lost"}
 
-        res, _opens = self._run(locate, lambda n: 2229, args={"grasp_style": "rim", "max_retries": 1})
-        self.assertTrue(res["ok"], res)
-        logs = res["result"]["attempt_logs"]
-        self.assertGreaterEqual(len(logs), 2, logs)
-        # cup_v9: final_xy is the tip-compensated wrist. Compare the uncompensated cup point.
-        tip0 = None
-        for step in logs[0].get("servo_log", []):
-            if step.get("mode") == "cup_v9_tip_offset":
-                tip0 = step.get("tip_xy_m")
-        r1 = math.hypot(*(tip0 or logs[0]["final_xy"]))
-        r2 = math.hypot(*logs[1]["coarse_xy"])
-        self.assertGreaterEqual(r2 + 1e-4, r1 - 0.003, (logs[0]["final_xy"], logs[1]["coarse_xy"], logs[1].get("rim_shift")))
-        kept = ((logs[1].get("rim_shift") or {}).get("reach") or {}).get("retry_kept_previous")
-        self.assertTrue(kept, logs[1].get("rim_shift"))
+                def project(*args, **kwargs):
+                    x, y = expected[min(heads["n"], len(expected)) - 1]
+                    return x, y - bias, {"used": True}
+
+                with unittest.mock.patch.object(m.EtMcpExecutor, "_tall_object_table_xy", side_effect=project):
+                    res, _ = self._run(locate, lambda n: 2229,
+                                       args={"arm": arm, "grasp_style": "rim", "max_retries": 2,
+                                             "max_servo_steps": 0})
+                self.assertTrue(res["ok"], res)
+                logs = res["result"]["attempt_logs"]
+                self.assertEqual(len(logs), 3, logs)
+                for i, (log, xy) in enumerate(zip(logs, expected)):
+                    self.assertAlmostEqual(log["coarse_xy"][0], xy[0], places=4)
+                    self.assertAlmostEqual(log["coarse_xy"][1], xy[1], places=4)
+                    reach = (log.get("rim_shift") or {}).get("reach") or {}
+                    self.assertNotIn("retry_kept_previous", reach)
+                    if i:
+                        self.assertIn("retry_fresh_head_detection", reach)
+                    self.assertAlmostEqual(log["z_descend_m"], 0.010, places=4)
 
     def test_wrist_not_found_falls_back(self):
         def locate(img, target, camera):

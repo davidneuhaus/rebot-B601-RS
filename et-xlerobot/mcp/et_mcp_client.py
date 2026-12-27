@@ -269,13 +269,13 @@ RIM_REACH_ABORT_MARGIN_M = 0.003
 # above the table is ~= wrist_z - z_table_m. Hover 14.5 cm (above a 10-11 cm cup),
 # rim grasp 9.0 cm above the table.
 # Taught grasp wrist z = -0.0548 m = z_table_m + 0.162 m.
-RIM_HEIGHT_ABOVE_TABLE_M = 0.167  # cup_v26b: +5 mm to avoid knocking the cup over
+RIM_HEIGHT_ABOVE_TABLE_M = 0.227  # cup_v26e: wrist z=+0.010 m; jaw tips only ~3-4 cm below the cup rim
 # z_table_m + 0.267 m = +0.050 m, high enough that vertical jaw tips clear the cup rim.
 # z=-0.010 leaves the tips near z=-0.166, still below a 10 cm rim.
 # cup_v26c: the jaw tip is 0.157 m from the wrist. At the old hover z=0 the tip was
 # as low as z=-0.157, below a 10-11 cm cup rim (z=-0.117..-0.107).
 # New hover z=+0.080 puts even a vertical tip ~3 cm above an 11 cm cup.
-CUP_GRASP_VERSION = "cup_v26d"
+CUP_GRASP_VERSION = "cup_v26e"
 RIM_HOVER_ABOVE_TABLE_M = 0.297  # z_table -0.217 + 0.297 = hover z +0.080
 # Tall-cup parallax: the visible cup body sits lower in the head image than the
 # table-plane projection of the taught grasp. Ground the rim target above the bbox top.
@@ -398,8 +398,8 @@ CUP_V21_TRANSIT_RAISE_M = 0.018
 # and hold the gripper straight down (elevation -90 deg instead of -93 deg).
 # IK: (0.1637, -0.1047, 0.0722), pitch 78.94 deg, roll -98.262 deg, elbow branch +1.
 # et_body_model: 0 hard collisions with the held cup.
-CUP_V23_TRANSIT_TICKS = {1: 1677, 2: 1719, 3: 2242, 4: 2885, 5: 930}
-CUP_V23_TRANSIT_RAISE_M = 0.036
+CUP_V23_TRANSIT_TICKS = {1: 1584, 2: 1414, 3: 2360, 4: 3259, 5: 928}
+CUP_V23_TRANSIT_RAISE_M = 0.092
 # cup_v25: seamless cupholder placement straight after the post-lift check.
 # cup_v24 video: after the transit lift the cup already hung centred over the white bowl
 # (transit wrist FK (0.1637, -0.1047, 0.0722), elevation -90 deg). The separate place.py
@@ -409,9 +409,12 @@ CUP_V23_TRANSIT_RAISE_M = 0.036
 # and 0 hard collisions for the vertical retreat and the park (cup released).
 CUP_V25_PLACE_X_M = 0.110
 CUP_V25_PLACE_Y_M = -0.095
-CUP_V25_ABOVE_Z_M = 0.084
-CUP_V25_SET_DOWN_Z_M = 0.028
-CUP_V25_RETREAT_Z_M = 0.105
+# cup_v26e: the cup is grasped 6 cm higher, so it hangs 6 cm lower below the wrist.
+# Set-down is fully compensated (+6 cm). Transit/above/retreat are raised as far as
+# the vertical wrist allows with J4 margin; horizontal placement coordinates are unchanged.
+CUP_V25_ABOVE_Z_M = 0.128
+CUP_V25_SET_DOWN_Z_M = 0.088
+CUP_V25_RETREAT_Z_M = 0.128
 CUP_V25_PLACE_ELEV_DEG = -90.0
 CUP_V25_PLACE_TARGETS = ("cupholder",)
 # cup_v26: hardware-verified lateral sign (cup_v18): positive arm y / J1>2048 moves
@@ -426,8 +429,7 @@ CUP_V26_ARM_BASE_Y_M = {"left": 0.1425, "right": -0.1425}
 # increases physical robot y (left): +0.0925 -> physical y +0.050 m.
 CUP_V26_LEFT_PLACE_Y_M = 0.0925
 # Mirror J1 only. Both arms use the same demonstrated J5 roll (~928-930).
-CUP_V23_TRANSIT_TICKS_LEFT = dict(CUP_V23_TRANSIT_TICKS)
-CUP_V23_TRANSIT_TICKS_LEFT[1] = 4096 - CUP_V23_TRANSIT_TICKS[1]
+CUP_V23_TRANSIT_TICKS_LEFT = {1: 2504, 2: 1404, 3: 2370, 4: 3258, 5: 928}
 
 
 def cupholder_physical_xy(arm: str, x: float, y: float) -> Tuple[float, float]:
@@ -468,22 +470,12 @@ RIM_TIP_OFFSET_ELEV_DEG = -115.0
 # The tip vector is radial. David's taught wrist is also ~2 cm further toward -Y
 # (more negative yaw) than a purely radial offset from the cup_v8 head point.
 RIM_STRADDLE_YAW_BIAS_DEG = 0.0
-# cup_v16: David's kinesthetic pick at the pink cup (r_grasp 14.3 cm) holds gripper
-# elevation -131.5 deg, wrist r 22.3 cm, z -0.092 m, elbow branch +1, all joints inside
-# JOINT_LIMITS. The cup_v14 forward lean (-85..-75) rotated the wrist away from that
-# demonstrated grasp. Placement offset and executed elevation use the SAME angle.
-# Near cups r <= 0.16 m: -130 deg. Linear to -101 deg at r = 0.20 m, hold -101 through
-# r = 0.21 m, then ease to -95 deg at r = 0.23 m and -90 deg at r >= 0.24 m so the
-# backward wrist offset stays inside the wrist reach envelope.
-RIM_FORWARD_ELEV_NEAR_DEG = -130.0
-RIM_FORWARD_ELEV_FAR_DEG = -90.0
-RIM_FORWARD_ELEV_NEAR_R_M = 0.16
-RIM_FORWARD_ELEV_FAR_R_M = 0.24
-RIM_ELEV_MID_DEG = -101.0
-RIM_ELEV_MID_R0_M = 0.20
-RIM_ELEV_MID_R1_M = 0.21
-RIM_ELEV_R23_DEG = -95.0
-RIM_ELEV_R23_M = 0.23
+# cup_v26e: straight-down rim grasp. Keep -90 deg through the core workspace and
+# lean only slightly forward beyond r=0.22 m to preserve J4 margin at high hover.
+RIM_FORWARD_ELEV_NEAR_DEG = -90.0
+RIM_FORWARD_ELEV_FAR_DEG = -82.0
+RIM_FORWARD_ELEV_NEAR_R_M = 0.22
+RIM_FORWARD_ELEV_FAR_R_M = 0.236
 # cup_v26c: high hover for both arms; unreachable targets are refused, never lowered.
 RIM_HOVER_Z_M = 0.080
 # Far cup: vertical wrist at r=0.25 m and z=-0.055 m has r_3d 0.256 m > 0.2505 m.
@@ -965,21 +957,13 @@ def wrist_target_for_tip(
 
 
 def rim_forward_elevation_deg(r_horiz_m: float) -> float:
-    """cup_v16 rim gripper elevation (deg, -90 = straight down) for a cup at r_horiz_m."""
+    """cup_v26e rim gripper elevation (deg, -90 = straight down) for a cup at r_horiz_m."""
     r = float(r_horiz_m)
     if r <= RIM_FORWARD_ELEV_NEAR_R_M:
         return RIM_FORWARD_ELEV_NEAR_DEG
-    if r < RIM_ELEV_MID_R0_M:
-        t = (r - RIM_FORWARD_ELEV_NEAR_R_M) / (RIM_ELEV_MID_R0_M - RIM_FORWARD_ELEV_NEAR_R_M)
-        return RIM_FORWARD_ELEV_NEAR_DEG + t * (RIM_ELEV_MID_DEG - RIM_FORWARD_ELEV_NEAR_DEG)
-    if r <= RIM_ELEV_MID_R1_M:
-        return RIM_ELEV_MID_DEG
-    if r < RIM_ELEV_R23_M:
-        t = (r - RIM_ELEV_MID_R1_M) / (RIM_ELEV_R23_M - RIM_ELEV_MID_R1_M)
-        return RIM_ELEV_MID_DEG + t * (RIM_ELEV_R23_DEG - RIM_ELEV_MID_DEG)
     if r < RIM_FORWARD_ELEV_FAR_R_M:
-        t = (r - RIM_ELEV_R23_M) / (RIM_FORWARD_ELEV_FAR_R_M - RIM_ELEV_R23_M)
-        return RIM_ELEV_R23_DEG + t * (RIM_FORWARD_ELEV_FAR_DEG - RIM_ELEV_R23_DEG)
+        t = (r - RIM_FORWARD_ELEV_NEAR_R_M) / (RIM_FORWARD_ELEV_FAR_R_M - RIM_FORWARD_ELEV_NEAR_R_M)
+        return RIM_FORWARD_ELEV_NEAR_DEG + t * (RIM_FORWARD_ELEV_FAR_DEG - RIM_FORWARD_ELEV_NEAR_DEG)
     return RIM_FORWARD_ELEV_FAR_DEG
 
 
@@ -2181,7 +2165,7 @@ class EtMcpExecutor:
 
     def _rim_elevation_deg(self) -> float:
         """World gripper elevation held by the rim grasp (cup_v14 adaptive forward lean)."""
-        return float(getattr(self, "_rim_elev_deg", RIM_TAUGHT_GRIPPER_ELEV_DEG))
+        return float(getattr(self, "_rim_elev_deg", RIM_FORWARD_ELEV_NEAR_DEG))
 
     def _set_rim_elevation_for_cup(self, cup_x: float, cup_y: float) -> float:
         elev = rim_forward_elevation_deg(math.hypot(float(cup_x), float(cup_y)))
@@ -3508,22 +3492,13 @@ class EtMcpExecutor:
                 coarse_x, coarse_y, rim_reach = self._clamp_rim_reach_xy(
                     coarse_x, coarse_y, _z_rim_pre, z_hover_m
                 )
-                # cup_v6 attempt 3: a tighter head bbox (top 0.771 vs 0.67) grounded the
-                # cup closer to the base (r_horiz 0.2228 vs 0.2377) although the cup had
-                # not moved. Do not let a retry pull inward after a short rim miss.
-                if (
-                    attempt > 1
-                    and prev_rim_failed
-                    and prev_rim_xy is not None
-                    and math.hypot(coarse_x, coarse_y) + 0.003 < math.hypot(prev_rim_xy[0], prev_rim_xy[1])
-                ):
+                # cup_v26e: every retry uses the fresh head-camera detection, even if
+                # the cup moved inward. Never restore coordinates from a failed attempt.
+                if attempt > 1:
                     rim_reach = dict(rim_reach or {})
-                    rim_reach["retry_kept_previous"] = {
+                    rim_reach["retry_fresh_head_detection"] = {
                         "detected_xy": [round(coarse_x, 4), round(coarse_y, 4)],
-                        "kept_xy": [round(prev_rim_xy[0], 4), round(prev_rim_xy[1], 4)],
-                        "reason": "retry detection moved inward after a short rim miss",
                     }
-                    coarse_x, coarse_y = float(prev_rim_xy[0]), float(prev_rim_xy[1])
             elif r3_table > WORKSPACE_R_MAX and abs(reach_z) < WORKSPACE_R_MAX - 0.01:
                 r_horiz_cur = math.hypot(coarse_x, coarse_y)
                 r_horiz_lim = math.sqrt(max(0.0, WORKSPACE_R_MAX * WORKSPACE_R_MAX - reach_z * reach_z)) * 0.92
@@ -3536,7 +3511,7 @@ class EtMcpExecutor:
             if style == "rim":
                 z_rim = round(min(z_table_m + RIM_HEIGHT_ABOVE_TABLE_M, z_hover_m - 0.03), 4)
                 z_rim = round(rim_descend_z_for_cup(math.hypot(coarse_x, coarse_y), z_rim), 4)
-                # cup_v16: choose the demonstrated backward lean from the cup radius before the hover.
+                # cup_v26e: choose the near-vertical gripper elevation before the hover.
                 elevation_y = coarse_y - (RIM_LEFT_INWARD_CORRECTION_M if str(chosen_arm) == "left" else 0.0)
                 self._set_rim_elevation_for_cup(coarse_x, elevation_y)
                 # Taught wrist is already the rim-grasp wrist. Do not shift radially inward:
