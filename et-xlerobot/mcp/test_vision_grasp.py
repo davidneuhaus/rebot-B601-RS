@@ -1952,6 +1952,43 @@ class TestCupV13WristOverridesHeadFalseNegative(unittest.TestCase):
         self.assertEqual((c["held"], c["wrist_held"], c["wrist_confirms_held"]), (True, None, False))
 
 
+class TestCupV19LiftAndHeadHeld(unittest.TestCase):
+    """cup_v19: higher rim post-lift and a clear head 'held' is not vetoed by tick ~1997."""
+
+    def test_post_lift_height_constant(self):
+        self.assertAlmostEqual(et_mcp_client.RIM_POST_LIFT_Z_M, 0.040, places=3)
+
+    def test_head_held_confirms_thin_rim_even_if_wrist_says_on_table(self):
+        case = TestCupV13WristOverridesHeadFalseNegative("test_sensor_wrist_held_head_not_held_confirms_grasp")
+        case.setUp()
+        try:
+            r, checks = case._run_views(
+                {"head": case.HELD, "wrist_right": case.NOT_HELD},
+                stall=1997,
+                current_units=115.0,
+            )
+            a = r["attempt_logs"][0]
+            self.assertEqual(a["gripper_final_tick"], 1997)
+            self.assertTrue(r["grasp_detected"], r)
+            self.assertEqual((a.get("post_lift_vision") or {}).get("override"), "head_confirms_held")
+            self.assertEqual((a.get("post_lift_vision") or {}).get("head_held"), True)
+        finally:
+            case.tearDown()
+
+    def test_head_on_table_still_rejects_thin_rim(self):
+        case = TestCupV13WristOverridesHeadFalseNegative("test_sensor_wrist_held_head_not_held_confirms_grasp")
+        case.setUp()
+        try:
+            r, _ = case._run_views(
+                {"head": case.NOT_HELD, "wrist_right": case.HELD},
+                stall=1997,
+                current_units=115.0,
+            )
+            self.assertFalse(r["grasp_detected"], r)
+        finally:
+            case.tearDown()
+
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -371,6 +371,10 @@ RIM_WRIST_SERVO_MAX_STEPS = 4
 # Right arm: add the negative bias. Left arm is mirrored (inward is +Y), so subtract it.
 RIM_HEAD_LATERAL_BIAS_M = -0.050
 RIM_WRIST_SERVO_MAX_STEP_M = 0.045
+# cup_v19: after a rim grasp, lift higher than the approach hover (z=0.00) so the head
+# camera sees the cup clearly off the cardboard. z=0.040 is ~9.5 cm above the rim wrist
+# height z=-0.055. IK sweep r=0.16..0.24: reachable or lowered by the hover solver, 0 hard hits.
+RIM_POST_LIFT_Z_M = 0.040
 RIM_WRIST_SERVO_TOL = 0.045
 RIM_WRIST_MIN_CONFIDENCE = 0.45
 # cup_v13: minimum wrist-camera confidence for a post-lift "held" to override the head camera.
@@ -2229,10 +2233,11 @@ class EtMcpExecutor:
     def _post_lift_vision_check(self, target: str, wrist_cam: str, run_dir: str, prefix: str, saved_images: Dict[str, Optional[str]]) -> Dict[str, Any]:
         """Ask vision whether the target is actually held after the lift."""
         question = (
-            f"VERIFICATION QUESTION: Is the '{target}' currently lifted off the table and held "
-            f"in the robot gripper? Set found=true ONLY if the {target} is held in the gripper "
-            f"and lifted. If the {target} is still sitting on the table, set found=false and "
-            f"write 'still on table' in the note."
+            f"VERIFICATION QUESTION: Is the '{target}' currently hanging in the air, lifted by the "
+            f"robot gripper jaws (it may hang slightly tilted), or is it still standing firmly on "
+            f"the cardboard/table? Set found=true if the {target} is in the air or held up by the "
+            f"gripper jaws, even if it hangs slightly tilted. Set found=false ONLY if the {target} "
+            f"is still standing firmly on the cardboard or table, and write 'still on table' in the note."
         )
         out: Dict[str, Any] = {"checked": False, "held": None, "views": {}}
         for cam in ("head", wrist_cam):
@@ -3324,7 +3329,20 @@ class EtMcpExecutor:
 
             # Lift back to hover while keeping soft-grip torque limit on servo 6
             self.adapter.set_torque_limit(chosen_arm, 6, SOFT_GRIP_TORQUE)
-            self._move_arm_interpolated(chosen_arm, hover_ticks, speed=0.4, hold_after=True, soft_grip=True)
+            lift_ticks = hover_ticks
+            post_lift_z_m = z_hover_m
+            if style == "rim" and float(z_hover_m) < RIM_POST_LIFT_Z_M - 1e-6:
+                # cup_v19: lift the held rim ~4 cm higher than the approach hover so the
+                # head camera can see the cup hanging in the air. Fall back to hover on failure.
+                try:
+                    cand_lift, cand_lift_z, _ = self._compute_rim_hover_ticks(
+                        chosen_arm, cur_x, cur_y, RIM_POST_LIFT_Z_M, z_descend_m
+                    )
+                    if float(cand_lift_z) > float(z_hover_m) + 1e-6:
+                        lift_ticks, post_lift_z_m = cand_lift, cand_lift_z
+                except Exception:
+                    lift_ticks, post_lift_z_m = hover_ticks, z_hover_m
+            self._move_arm_interpolated(chosen_arm, lift_ticks, speed=0.4, hold_after=True, soft_grip=True)
             self._snap_eval_room(run_dir, f"attempt_{attempt}_post_lift", eval_room_images)
             self.adapter.set_torque_limit(chosen_arm, 6, SOFT_GRIP_TORQUE)
             descent_grip_lift_sec = round(time.monotonic() - _t_desc, 3)
@@ -3354,6 +3372,13 @@ class EtMcpExecutor:
                         "(head camera top-down false-negative ignored) "
                         f"(sensor said: {grasp_reason})"
                     )
+                elif post_lift.get("head_held") is True:
+                    # cup_v19: the head camera confirms the cup is lifted (possibly tilted).
+                    # A thin rim closes to tick ~1997, so the tick must not veto this.
+                    # A wrist note saying "still on table" must not veto a clear head "held".
+                    grasp_detected = True
+                    post_lift["held"] = True
+                    post_lift["override"] = "head_confirms_held"
                 elif post_lift.get("held") is False:
                     grasp_detected = False
                     grasp_reason = (
@@ -3434,6 +3459,7 @@ class EtMcpExecutor:
                 },
                 "wrist_roll_deg": getattr(self, "_grasp_roll", GRASP_WRIST_ROLL_DEG),
                 "hover_ticks": hover_ticks,
+                "post_lift_z_m": post_lift_z_m,
                 "table_ticks": table_ticks,
             }
 
