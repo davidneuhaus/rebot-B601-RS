@@ -2506,6 +2506,6 @@ class TestCupV21TransitGoneFromTray(unittest.TestCase):
             self.assertTrue(r["grasp_detected"], r)  # cup_v22: wrist agrees
             tl = r["attempt_logs"][0].get("transit_lift") or {}
             self.assertTrue(tl.get("ok"), tl)
-            self.assertEqual(tl.get("ticks"), et_mcp_client.CUP_V21_TRANSIT_TICKS)
+            self.assertEqual(tl.get("ticks"), et_mcp_client.CUP_V23_TRANSIT_TICKS)  # cup_v23: +1.8 cm higher, elevation -90 deg
         finally:
             case.tearDown()

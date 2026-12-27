@@ -381,6 +381,13 @@ RIM_POST_LIFT_Z_M = 0.040
 # pitch 75.59 deg, roll -98.262 deg, elbow branch +1.
 CUP_V21_TRANSIT_TICKS = {1: 1677, 2: 1745, 3: 2292, 4: 2771, 5: 930}
 CUP_V21_TRANSIT_RAISE_M = 0.018
+# cup_v23: David's 22:16 photos: the hanging cup still touched the front rim of the white
+# bowl and hung tilted. Raise the transit pose by another 1.8 cm (wrist z 0.0542 -> 0.0722)
+# and hold the gripper straight down (elevation -90 deg instead of -93 deg).
+# IK: (0.1637, -0.1047, 0.0722), pitch 78.94 deg, roll -98.262 deg, elbow branch +1.
+# et_body_model: 0 hard collisions with the held cup.
+CUP_V23_TRANSIT_TICKS = {1: 1677, 2: 1719, 3: 2242, 4: 2885, 5: 930}
+CUP_V23_TRANSIT_RAISE_M = 0.036
 RIM_WRIST_SERVO_TOL = 0.045
 RIM_WRIST_MIN_CONFIDENCE = 0.45
 # cup_v13: minimum wrist-camera confidence for a post-lift "held" to override the head camera.
@@ -2489,6 +2496,20 @@ class EtMcpExecutor:
             return True
         return None
 
+    @staticmethod
+    def _wrist_clearly_not_held(view: Optional[Dict[str, Any]]) -> bool:
+        """cup_v22: True only for a clear wrist 'not held' note.
+
+        A bare found=false (e.g. 'wrist lost', cup out of the wrist view) is not a clear
+        'not held' and must not veto a head-confirmed grasp.
+        """
+        if not isinstance(view, dict) or "error" in view:
+            return False
+        note = str(view.get("note", "")).lower()
+        return any(k in note for k in (
+            "still on table", "still sitting", "not held", "not lifted", "empty gripper",
+        ))
+
     def _combine_post_lift_views(self, views: Dict[str, Any], wrist_cam: str) -> Dict[str, Any]:
         """cup_v13: combine head and wrist post-lift verdicts.
 
@@ -3563,14 +3584,14 @@ class EtMcpExecutor:
             if style == "rim" and grasp_detected:
                 try:
                     self.adapter.set_torque_limit(chosen_arm, 6, SOFT_GRIP_TORQUE)
-                    transit_ticks = dict(CUP_V21_TRANSIT_TICKS)
+                    transit_ticks = dict(CUP_V23_TRANSIT_TICKS)
                     self._move_arm_interpolated(
                         chosen_arm, transit_ticks, speed=0.35, hold_after=True, soft_grip=True
                     )
                     transit_lift = {
                         "ok": True,
                         "ticks": transit_ticks,
-                        "raise_m": CUP_V21_TRANSIT_RAISE_M,
+                        "raise_m": CUP_V23_TRANSIT_RAISE_M,
                     }
                 except InterruptedError:
                     raise
@@ -3617,7 +3638,7 @@ class EtMcpExecutor:
                         "post-lift head vision: target still on table, not held in gripper "
                         f"(sensor said: {grasp_reason})"
                     )
-                elif post_lift.get("wrist_held") is False:
+                elif self._wrist_clearly_not_held((post_lift.get("views") or {}).get(wrist_cam)):
                     # cup_v22: the active wrist camera has a hard veto. In cup_v21 the raised
                     # black arm hid the standing cup from the head camera ("gone from tray"),
                     # while wrist_right correctly said "still on table" (4/4 real runs right).
