@@ -608,7 +608,7 @@ class TestClosedLoopRetryAndRimGrasp(unittest.TestCase):
         r = res["result"]
         self.assertEqual(r["grasp_style_used"], "rim")
         self.assertEqual(r["wrist_pitch_deg"]["table"], et_mcp_client.GRASP_RIM_PITCH_DEG)
-        self.assertAlmostEqual(et_mcp_client.GRASP_RIM_PITCH_DEG, 26.0)
+        self.assertAlmostEqual(et_mcp_client.GRASP_RIM_PITCH_DEG, 94.3)
         self.assertAlmostEqual(r["z_hover_m"], r["z_table_m"] + et_mcp_client.RIM_HOVER_ABOVE_TABLE_M, places=3)
         self.assertAlmostEqual(r["z_descend_m"], r["z_table_m"] + et_mcp_client.RIM_HEIGHT_ABOVE_TABLE_M, places=3)
         self.assertGreater(r["z_hover_m"], r["z_descend_m"])
@@ -634,6 +634,117 @@ class TestClosedLoopRetryAndRimGrasp(unittest.TestCase):
         self.assertIn("still on table", r["attempt_logs"][0]["grasp_reason"])
         self.assertGreaterEqual(r["attempts_used"], 2)
         self.assertTrue(r["grasp_detected"])
+
+
+class TestTaughtTopDownIkAndRoomObserver(unittest.TestCase):
+    """David's taught top-down rim pose and the passive room-camera observer."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="et_taught_")
+        self.cal_path = os.path.join(self.tmpdir, "cal.json")
+        src = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".et_hand_eye_cal.json")
+        if os.path.isfile(src):
+            shutil.copy(src, self.cal_path)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_ik_reproduces_taught_topdown_pose(self):
+        import math
+        import et_body_model
+        taught = {1: 1755, 2: 2598, 3: 1315, 4: 3108, 5: 216}
+        ticks = et_mcp_client.compute_so101_ik(
+            "right", 0.2191, -0.1057, -0.0548,
+            wrist_pitch_deg=et_mcp_client.GRASP_RIM_PITCH_DEG,
+            wrist_roll_deg=et_mcp_client.GRASP_RIM_ROLL_DEG,
+            elbow_branch=-1,
+        )
+        for jid in (1, 2, 3, 4, 5):
+            self.assertLessEqual(abs(ticks[jid] - taught[jid]), 8, (jid, ticks, taught))
+        self.assertGreaterEqual(ticks[5], et_mcp_client.JOINT_LIMITS[5][0])
+        model = et_body_model.get_body_model()
+        geo = model.fk("right", ticks)
+        elev = math.degrees(geo.gripper_elev)
+        self.assertGreaterEqual(elev, -105.0)
+        self.assertLessEqual(elev, -90.0)
+        wrist = model.robot_to_arm("right", geo.wrist)
+        self.assertAlmostEqual(wrist[0], 0.2191, delta=0.004)
+        self.assertAlmostEqual(wrist[2], -0.0548, delta=0.004)
+        # Default branch must stay the historical solution (side grasps unchanged).
+        old = et_mcp_client.compute_so101_ik("right", 0.2191, -0.1057, -0.0548, wrist_pitch_deg=26.0)
+        self.assertEqual(old[2], 2442)
+        self.assertEqual(old[4], 2197)
+
+    def _run(self, snap_cb=None, locate=None):
+        def default_locate(img, target, camera):
+            if camera == "room":
+                raise AssertionError("room camera must not be used for vision grounding")
+            if str(target).startswith("VERIFICATION QUESTION"):
+                if camera == "room":
+                    raise AssertionError("room camera must not be used for post-lift check")
+                return {"ok": True, "found": True, "note": "held in gripper", "cx": 0.5, "cy": 0.5}
+            if camera == "head":
+                return {"ok": True, "found": True, "label": target, "cx": 0.5135, "cy": 0.8735,
+                        "bbox": [0.464, 0.784, 0.563, 0.963], "confidence": 0.9}
+            return {"ok": True, "found": False}
+        adapter = et_mcp_client.SimHardwareAdapter(tick_sleep=0.0, locate_callback=locate or default_locate)
+        if snap_cb is not None:
+            adapter.snap_callback = snap_cb
+        ex = et_mcp_client.EtMcpExecutor(
+            adapter=adapter,
+            audit_log_path=os.path.join(self.tmpdir, "audit.jsonl"),
+            calibration_path=self.cal_path,
+            grasp_runs_dir=os.path.join(self.tmpdir, "runs"),
+        )
+        try:
+            res = ex.execute_tool("et_grasp_object", {
+                "target": "Becher / cup", "arm": "right", "max_retries": 0,
+                "verify_with_room_cam": False,
+            })
+        finally:
+            ex._cancel_watchdog()
+        self.assertTrue(res["ok"], res)
+        return res["result"]
+
+    def test_room_observer_records_keyframes_when_present(self):
+        r = self._run()
+        imgs = r["eval_room_images"]
+        for label in ("start", "attempt_1_hover", "attempt_1_at_descent", "attempt_1_post_lift"):
+            self.assertIn(label, imgs)
+            self.assertTrue(os.path.isfile(imgs[label]), label)
+        self.assertEqual(r["grasp_style_used"], "rim")
+        self.assertEqual(r["table_ticks"][5], 216)
+        self.assertAlmostEqual(r["z_descend_m"], r["z_table_m"] + et_mcp_client.RIM_HEIGHT_ABOVE_TABLE_M, places=3)
+
+    def test_room_observer_missing_does_not_change_grasp(self):
+        present = self._run()
+        calls = {"room": 0}
+
+        def snap_cb(camera):
+            if camera == "room":
+                calls["room"] += 1
+                raise RuntimeError("room camera unplugged")
+            dummy = base64.b64encode(b"SIMJPEG").decode("ascii")
+            return {"camera": camera, "camera_uid": "sim", "image_base64": dummy, "bytes": 7}
+
+        missing = self._run(snap_cb=snap_cb)
+        self.assertEqual(calls["room"], 1, "unplugged room camera must be tried once per run")
+        self.assertNotIn("start", missing.get("eval_room_images", {}))
+        for key in ("grasp_detected", "table_ticks", "hover_ticks", "coarse_xy", "final_xy", "z_descend_m", "grasp_style_used"):
+            self.assertEqual(present[key], missing[key], key)
+
+    def test_cup_v3_parallax_projection_moves_toward_taught_wrist(self):
+        cal = et_mcp_client.HandEyeCalibration(path=self.cal_path)
+        ex = object.__new__(et_mcp_client.EtMcpExecutor)
+        ex.calibration = cal
+        x, y, info = ex._tall_object_table_xy(
+            {"bbox": [0.464, 0.784, 0.563, 0.963]}, 0.5135, 0.8735
+        )
+        self.assertTrue(info["used"])
+        self.assertAlmostEqual(x, 0.2191, delta=0.02)
+        center = cal.image_to_table(0.5135, 0.8735)
+        self.assertLess(center[0], 0.15)
+
 
 if __name__ == "__main__":
     unittest.main()

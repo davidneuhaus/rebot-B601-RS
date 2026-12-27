@@ -58,8 +58,8 @@ WORKSPACE_Z_MAX = 0.24
 WORKSPACE_YAW_MIN_DEG = -75.0
 WORKSPACE_YAW_MAX_DEG = 75.0
 WRIST_PITCH_MIN_DEG = -80.0
-WRIST_PITCH_MAX_DEG = 80.0
-WRIST_ROLL_MIN_DEG = -90.0
+WRIST_PITCH_MAX_DEG = 125.0
+WRIST_ROLL_MIN_DEG = -170.0
 WRIST_ROLL_MAX_DEG = 90.0
 
 SPEED_MIN = 0.1
@@ -78,7 +78,7 @@ JOINT_LIMITS: Dict[int, Tuple[int, int]] = {
     2: (700, 3300),   # Shoulder lift
     3: (700, 3400),   # Elbow flex
     4: (700, 3400),   # Wrist pitch
-    5: (600, 3500),   # Wrist roll
+    5: (200, 3500),   # Wrist roll (taught rim grasp uses tick 216)
     6: (1900, 3200),  # Gripper
 }
 
@@ -202,6 +202,8 @@ GRASP_TABLE_PITCH_DEG = 16.0
 # Grasp wrist roll: -90 deg maps J5 -> 1024 (matching ARM_START_POSE=1022), keeping the
 # wrist camera upright (horizontal horizon) and jaws opening horizontally (left-right).
 GRASP_WRIST_ROLL_DEG = -90.0
+# Taught rim roll: ID5=216 -> (216-2048)/(4096/360) = -161.015625 deg.
+GRASP_RIM_ROLL_DEG = (216.0 - 2048.0) / TICKS_PER_DEG
 # Head pose used during the 2026-12-26 4-point hand-eye calibration (fallback for old files).
 CAL_HEAD_PAN_FALLBACK = 2048
 CAL_HEAD_TILT_FALLBACK = 1958
@@ -224,14 +226,29 @@ CUP_TARGET_KEYWORDS = ("becher", "cup", "mug", "glas", "glass", "tasse")
 # True top-down: body-model FK shows wrist_pitch_deg ~= 26 puts the gripper vertical
 # (elevation -90 deg, jaw tip directly below the wrist). 48..80 deg tilts PAST vertical,
 # so the tips land 6..13 cm behind the wrist and hit the cup side wall (cup_v2).
-GRASP_RIM_HOVER_PITCH_DEG = 26.0
-GRASP_RIM_PITCH_DEG = 26.0
+# David's taught top-down rim pose (2026-12-27):
+#   {1: 1755, 2: 2598, 3: 1315, 4: 3108, 5: 216, 6: 2113}
+# FK wrist (0.2191, -0.1057, -0.0548), gripper elevation -101.2 deg.
+# That pose is the NEGATIVE elbow-bend branch (theta2 < 0). The default IK branch
+# (theta2 = +acos) reaches the same wrist with ID2/ID3/ID4 far away, and pitch=26
+# on that branch leaves the jaws sideways. wrist_pitch_deg on the taught branch is 94.3.
+GRASP_RIM_PITCH_DEG = 94.3
+# Hover cannot stay on the taught elbow branch: lifting the wrist while keeping the
+# gripper vertical drives ID4 past 3400. Hover therefore uses the default branch at a
+# height where the jaw tips clear a ~10-11 cm cup rim (tip z ~= -0.104 at z=0.05).
+GRASP_RIM_HOVER_PITCH_DEG = 106.0
 # Wrist z offsets above z_table_m. With the vertical gripper the jaw tips sit about
 # 0.155 m below the wrist, the same offset as at the table grasp pose, so tip height
 # above the table is ~= wrist_z - z_table_m. Hover 14.5 cm (above a 10-11 cm cup),
 # rim grasp 9.0 cm above the table.
-RIM_HOVER_ABOVE_TABLE_M = 0.145
-RIM_HEIGHT_ABOVE_TABLE_M = 0.090
+# Taught grasp wrist z = -0.0548 m = z_table_m + 0.162 m.
+RIM_HEIGHT_ABOVE_TABLE_M = 0.162
+# z_table_m + 0.267 m = +0.050 m, high enough that vertical jaw tips clear the cup rim.
+# z=-0.010 leaves the tips near z=-0.166, still below a 10 cm rim.
+RIM_HOVER_ABOVE_TABLE_M = 0.267
+# Tall-cup parallax: the visible cup body sits lower in the head image than the
+# table-plane projection of the taught grasp. Ground the rim target above the bbox top.
+RIM_PARALLAX_ABOVE_TOP_FRAC = 0.60
 GRIPPER_OPEN_SETTLE_SEC = 1.2
 RIM_RADIAL_OFFSET_M = 0.028
 
@@ -683,6 +700,7 @@ def compute_so101_ik(
     z: Any,
     wrist_pitch_deg: Any = 0.0,
     wrist_roll_deg: Any = 0.0,
+    elbow_branch: Any = 1,
 ) -> Dict[int, int]:
     """
     Analytical 2-link SO-101 IK with strict System 0 refuse-not-clip validation.
@@ -721,7 +739,15 @@ def compute_so101_ik(
             f"Refused target ({xf:.3f}, {yf:.3f}, {zf:.3f}) m: unreachable by 2-link IK (d={d:.4f} m)."
         )
     cos_t2 = max(-1.0, min(1.0, cos_t2))
-    theta2 = math.acos(cos_t2)  # exterior elbow bend: 0 = straight, pi = folded
+    # elbow_branch=+1 (default): theta2 = +acos, the historical solution.
+    # elbow_branch=-1: theta2 = -acos, the branch David taught for the top-down rim grasp.
+    try:
+        branch = int(elbow_branch)
+    except Exception:
+        branch = 1
+    if branch not in (1, -1):
+        raise SafetyViolation(f"Refused elbow_branch={elbow_branch!r}: must be +1 or -1.")
+    theta2 = branch * math.acos(cos_t2)  # exterior elbow bend: 0 = straight, pi = folded
     beta = math.atan2(zf, r_horiz)
     gamma = math.atan2(L2 * math.sin(theta2), L1 + L2 * math.cos(theta2))
     theta1 = beta + gamma       # upper-arm elevation from horizontal (CCW = up)
@@ -1554,6 +1580,54 @@ class EtMcpExecutor:
         except Exception:
             return None
 
+
+    def _snap_eval_room(self, run_dir: str, label: str, eval_room_images: Dict[str, Any]) -> None:
+        """Passive room-camera keyframe. Never raises and never affects grasp control."""
+        if getattr(self, "_eval_room_unavailable", False):
+            return
+        try:
+            snap = self.adapter.snap("room")
+            path = self._save_run_image(run_dir, f"eval_room_{label}.jpg", snap)
+            if path:
+                eval_room_images[label] = path
+            else:
+                self._eval_room_unavailable = True
+        except Exception as exc:
+            self._eval_room_unavailable = True
+            eval_room_images["error"] = str(exc)[:200]
+
+    def _tall_object_table_xy(self, head_loc: Dict[str, Any], cx: float, cy: float) -> Tuple[float, float, Dict[str, Any]]:
+        """Ground a tall object using a point above the bbox top.
+
+        cup_v3 bbox center mapped to x=0.135, then the table-height reach pull and the
+        rim radial shift moved it to x=0.078. The taught cup/wrist is x=0.219.
+        cy = y1 - 0.60*(y2-y1) maps the same bbox to about (0.216, -0.096).
+        """
+        info: Dict[str, Any] = {"used": False}
+        bbox = head_loc.get("bbox")
+        if not (isinstance(bbox, (list, tuple)) and len(bbox) == 4):
+            x, y, _ = self.calibration.image_to_table(cx, cy)
+            return x, y, info
+        try:
+            x1, y1, x2, y2 = [float(v) for v in bbox]
+        except Exception:
+            x, y, _ = self.calibration.image_to_table(cx, cy)
+            return x, y, info
+        if y2 <= y1 + 0.02:
+            x, y, _ = self.calibration.image_to_table(cx, cy)
+            return x, y, info
+        cy_g = y1 - RIM_PARALLAX_ABOVE_TOP_FRAC * (y2 - y1)
+        cy_g = max(0.0, min(1.0, cy_g))
+        x, y, _ = self.calibration.image_to_table(cx, cy_g)
+        info = {
+            "used": True,
+            "cx": round(cx, 4),
+            "cy_center": round(cy, 4),
+            "cy_ground": round(cy_g, 4),
+            "bbox": [round(x1, 4), round(y1, 4), round(x2, 4), round(y2, 4)],
+        }
+        return x, y, info
+
     def _compute_table_ticks(
         self, arm: str, x: float, y: float, z_table_m: float
     ) -> Tuple[Dict[int, int], float]:
@@ -1562,7 +1636,8 @@ class EtMcpExecutor:
         ticks = compute_so101_ik(
             arm, x, y, z_table_m,
             wrist_pitch_deg=getattr(self, "_grasp_table_pitch", GRASP_TABLE_PITCH_DEG),
-            wrist_roll_deg=GRASP_WRIST_ROLL_DEG,
+            wrist_roll_deg=getattr(self, "_grasp_roll", GRASP_WRIST_ROLL_DEG),
+            elbow_branch=getattr(self, "_grasp_table_elbow", 1),
         )
         validate_arm_ticks(arm, ticks)
         return ticks, round(z_table_m, 4)
@@ -1575,7 +1650,8 @@ class EtMcpExecutor:
             ticks = compute_so101_ik(
                 arm, x, y, z_hover_m,
                 wrist_pitch_deg=getattr(self, "_grasp_hover_pitch", GRASP_HOVER_PITCH_DEG),
-                wrist_roll_deg=GRASP_WRIST_ROLL_DEG,
+                wrist_roll_deg=getattr(self, "_grasp_hover_roll", GRASP_WRIST_ROLL_DEG),
+                elbow_branch=getattr(self, "_grasp_hover_elbow", 1),
             )
             validate_arm_ticks(arm, ticks)
             return ticks, round(z_hover_m, 4), None
@@ -1586,7 +1662,8 @@ class EtMcpExecutor:
                     ticks = compute_so101_ik(
                         arm, x, y, z_try,
                         wrist_pitch_deg=getattr(self, "_grasp_hover_pitch", GRASP_HOVER_PITCH_DEG),
-                        wrist_roll_deg=GRASP_WRIST_ROLL_DEG,
+                        wrist_roll_deg=getattr(self, "_grasp_hover_roll", GRASP_WRIST_ROLL_DEG),
+                        elbow_branch=getattr(self, "_grasp_hover_elbow", 1),
                     )
                     validate_arm_ticks(arm, ticks)
                     return ticks, round(z_try, 4), round(z_try, 4)
@@ -1708,6 +1785,9 @@ class EtMcpExecutor:
         run_dir = os.path.join(self.grasp_runs_dir, f"{ts_slug}_{safe_slug}")
         os.makedirs(run_dir, exist_ok=True)
         saved_images: Dict[str, Optional[str]] = {}
+        eval_room_images: Dict[str, Any] = {}
+        self._eval_room_unavailable = False
+        self._snap_eval_room(run_dir, "start", eval_room_images)
 
         # Step 0: Lock the head to the exact pose used during hand-eye calibration so the
         # head-camera geometry matches the saved homography 1:1.
@@ -1750,9 +1830,17 @@ class EtMcpExecutor:
             if style == "rim":
                 hover_pitch = GRASP_RIM_HOVER_PITCH_DEG
                 table_pitch = GRASP_RIM_PITCH_DEG
+                self._grasp_hover_roll = GRASP_RIM_ROLL_DEG
+                self._grasp_roll = GRASP_RIM_ROLL_DEG
+                self._grasp_hover_elbow = 1
+                self._grasp_table_elbow = -1
             else:
                 hover_pitch = GRASP_HOVER_PITCH_DEG
                 table_pitch = GRASP_TABLE_PITCH_DEG
+                self._grasp_hover_roll = GRASP_WRIST_ROLL_DEG
+                self._grasp_roll = GRASP_WRIST_ROLL_DEG
+                self._grasp_hover_elbow = 1
+                self._grasp_table_elbow = 1
             self._grasp_hover_pitch = hover_pitch
             self._grasp_table_pitch = table_pitch
             z_hover_m = z_hover_default
@@ -1806,20 +1894,31 @@ class EtMcpExecutor:
 
             cx_head = float(head_loc.get("cx", 0.5))
             cy_head = float(head_loc.get("cy", 0.5))
-            coarse_x, coarse_y, is_calibrated = self.calibration.image_to_table(cx_head, cy_head)
+            parallax_info = {"used": False}
+            if style == "rim":
+                coarse_x, coarse_y, parallax_info = self._tall_object_table_xy(head_loc, cx_head, cy_head)
+                is_calibrated = self.calibration.calibrated
+            else:
+                coarse_x, coarse_y, is_calibrated = self.calibration.image_to_table(cx_head, cy_head)
             if chosen_arm is None:
                 chosen_arm = ("left" if coarse_y >= 0.0 else "right") if arm_arg == "auto" else arm_arg
 
             # Pre-flight voltage & workspace validation (refuse-not-clip BEFORE moving!)
             self._check_voltage([chosen_arm])
-            located_r3 = math.sqrt(coarse_x * coarse_x + coarse_y * coarse_y + z_table_m * z_table_m)
+            # Rim descent keeps the wrist well above the table, so judge reach at that height.
+            # Using z_table_m=-0.217 made r3 exceed 0.2505 for ordinary table points and
+            # pulled cup_v3 from x=0.135 inward to x=0.099.
+            reach_z = z_table_m
+            if style == "rim":
+                reach_z = z_table_m + RIM_HEIGHT_ABOVE_TABLE_M
+            located_r3 = math.sqrt(coarse_x * coarse_x + coarse_y * coarse_y + reach_z * reach_z)
             # Same reach rule as attempt 1: a coarse projection slightly beyond the envelope
             # (r_horiz <= 0.25 m) is radially pulled onto the reachable disk; only a target
             # that cannot be pulled in counts as moved outside safe reach.
             pull_possible = False
-            if located_r3 > WORKSPACE_R_MAX and abs(z_table_m) < WORKSPACE_R_MAX - 0.01:
+            if located_r3 > WORKSPACE_R_MAX and abs(reach_z) < WORKSPACE_R_MAX - 0.01:
                 _rh = math.hypot(coarse_x, coarse_y)
-                _rl = math.sqrt(max(0.0, WORKSPACE_R_MAX * WORKSPACE_R_MAX - z_table_m * z_table_m)) * 0.92
+                _rl = math.sqrt(max(0.0, WORKSPACE_R_MAX * WORKSPACE_R_MAX - reach_z * reach_z)) * 0.92
                 pull_possible = _rh > 1e-6 and _rl > 0.04 and _rh <= 0.25
             if attempt > 1 and located_r3 > WORKSPACE_R_MAX and not pull_possible:
                 stop_reason = (
@@ -1840,9 +1939,9 @@ class EtMcpExecutor:
             # spherical reach envelope at z_table_m, radially pull onto the reachable z_table_m disk
             # (preserving yaw) so visual servoing starts directly over the reachable grasp zone.
             r3_table = located_r3
-            if r3_table > WORKSPACE_R_MAX and abs(z_table_m) < WORKSPACE_R_MAX - 0.01:
+            if r3_table > WORKSPACE_R_MAX and abs(reach_z) < WORKSPACE_R_MAX - 0.01:
                 r_horiz_cur = math.hypot(coarse_x, coarse_y)
-                r_horiz_lim = math.sqrt(max(0.0, WORKSPACE_R_MAX * WORKSPACE_R_MAX - z_table_m * z_table_m)) * 0.92
+                r_horiz_lim = math.sqrt(max(0.0, WORKSPACE_R_MAX * WORKSPACE_R_MAX - reach_z * reach_z)) * 0.92
                 if r_horiz_cur > 1e-6 and r_horiz_lim > 0.04 and r_horiz_cur <= 0.25:
                     scale = r_horiz_lim / r_horiz_cur
                     coarse_x = round(coarse_x * scale, 4)
@@ -1851,15 +1950,28 @@ class EtMcpExecutor:
             rim_shift = None
             if style == "rim":
                 z_rim = round(min(z_table_m + RIM_HEIGHT_ABOVE_TABLE_M, z_hover_m - 0.03), 4)
-                rx, ry = self._rim_target_xy(coarse_x, coarse_y)
+                # Taught wrist is already the rim-grasp wrist. Do not shift radially inward:
+                # cup_v3 moved x from 0.099 to 0.078, away from the taught wrist x=0.219.
+                rx, ry = round(coarse_x, 4), round(coarse_y, 4)
                 try:
                     table_ticks, z_descend_m = self._compute_table_ticks(chosen_arm, rx, ry, z_rim)
-                    rim_shift = {"from_xy": [round(coarse_x, 4), round(coarse_y, 4)], "rim_xy": [rx, ry], "z_rim_m": z_rim}
-                    coarse_x, coarse_y = rx, ry
+                    rim_shift = {"from_xy": [round(coarse_x, 4), round(coarse_y, 4)], "rim_xy": [rx, ry], "z_rim_m": z_rim, "radial_offset_m": 0.0, "parallax": parallax_info}
                 except SafetyViolation:
-                    # Rim pose unreachable: keep the side-grasp geometry but with the steeper rim pitch.
-                    table_ticks, z_descend_m = self._compute_table_ticks(chosen_arm, coarse_x, coarse_y, z_table_m)
-                    rim_shift = {"fallback": "rim pose unreachable, side geometry with rim pitch"}
+                    # Taught elbow branch unreachable here: try the default branch with a downward pitch.
+                    try:
+                        saved_elbow = getattr(self, "_grasp_table_elbow", 1)
+                        saved_pitch = getattr(self, "_grasp_table_pitch", GRASP_RIM_PITCH_DEG)
+                        self._grasp_table_elbow = 1
+                        self._grasp_table_pitch = 82.6
+                        table_ticks, z_descend_m = self._compute_table_ticks(chosen_arm, rx, ry, z_rim)
+                        rim_shift = {"fallback": "taught elbow branch unreachable, default branch downward", "z_rim_m": z_rim, "parallax": parallax_info}
+                        self._grasp_table_elbow = saved_elbow
+                        self._grasp_table_pitch = saved_pitch
+                    except SafetyViolation:
+                        self._grasp_table_elbow = 1
+                        self._grasp_table_pitch = GRASP_TABLE_PITCH_DEG
+                        table_ticks, z_descend_m = self._compute_table_ticks(chosen_arm, coarse_x, coarse_y, z_table_m)
+                        rim_shift = {"fallback": "rim pose unreachable, side geometry", "parallax": parallax_info}
             else:
                 table_ticks, z_descend_m = self._compute_table_ticks(chosen_arm, coarse_x, coarse_y, z_table_m)
             hover_ticks, z_hover_m, _ = self._compute_hover_ticks(chosen_arm, coarse_x, coarse_y, z_hover_m, z_descend_m)
@@ -1870,6 +1982,7 @@ class EtMcpExecutor:
             _t_hover = time.monotonic()
             gripper_open_tick = self._open_gripper_wide(chosen_arm)
             self._move_arm_interpolated(chosen_arm, hover_ticks, speed=0.45, hold_after=True)
+            self._snap_eval_room(run_dir, f"attempt_{attempt}_hover", eval_room_images)
             hover_move_sec = round(time.monotonic() - _t_hover, 3)
             _t_servo = time.monotonic()
             _wrist_vision_sec = 0.0
@@ -2029,7 +2142,8 @@ class EtMcpExecutor:
                 mid_ticks = compute_so101_ik(
                     chosen_arm, cur_x, cur_y, z_mid,
                     wrist_pitch_deg=pitch_mid,
-                    wrist_roll_deg=GRASP_WRIST_ROLL_DEG,
+                    wrist_roll_deg=getattr(self, "_grasp_hover_roll", GRASP_WRIST_ROLL_DEG),
+                    elbow_branch=getattr(self, "_grasp_hover_elbow", 1),
                 )
                 validate_arm_ticks(chosen_arm, mid_ticks)
                 self._move_arm_interpolated(chosen_arm, mid_ticks, speed=0.35, hold_after=True)
@@ -2050,6 +2164,7 @@ class EtMcpExecutor:
                 saved_images[prefix + "wrist_at_descent"] = self._save_run_image(run_dir, prefix + "wrist_at_descent.jpg", d_snap)
             except Exception:
                 pass
+            self._snap_eval_room(run_dir, f"attempt_{attempt}_at_descent", eval_room_images)
             self.adapter.set_torque_limit(chosen_arm, 6, SOFT_GRIP_TORQUE)
             grip_final = self._move_arm_interpolated(
                 chosen_arm, {6: GRIP_CLOSED_POS}, speed=0.45, hold_after=True, apply_hold_limit=False
@@ -2089,6 +2204,7 @@ class EtMcpExecutor:
 
             # Lift back to hover while keeping soft-grip torque limit on servo 6
             self._move_arm_interpolated(chosen_arm, hover_ticks, speed=0.4, hold_after=True)
+            self._snap_eval_room(run_dir, f"attempt_{attempt}_post_lift", eval_room_images)
             self.adapter.set_torque_limit(chosen_arm, 6, SOFT_GRIP_TORQUE)
             descent_grip_lift_sec = round(time.monotonic() - _t_desc, 3)
 
@@ -2165,7 +2281,7 @@ class EtMcpExecutor:
                 "head_lock_ok": head_lock_ok,
                 "head_lock_attempts": head_lock_attempts,
                 "wrist_pitch_deg": {"hover": hover_pitch, "table": table_pitch},
-                "wrist_roll_deg": GRASP_WRIST_ROLL_DEG,
+                "wrist_roll_deg": getattr(self, "_grasp_roll", GRASP_WRIST_ROLL_DEG),
                 "hover_ticks": hover_ticks,
                 "table_ticks": table_ticks,
             }
@@ -2240,6 +2356,7 @@ class EtMcpExecutor:
             "room_error": room_error,
             "run_dir": run_dir,
             "saved_images": saved_images,
+            "eval_room_images": eval_room_images,
         })
         with open(os.path.join(run_dir, "telemetry.json"), "w", encoding="utf-8") as fh:
             json.dump({"head_locate": head_loc, **summary}, fh, indent=2, ensure_ascii=False)
