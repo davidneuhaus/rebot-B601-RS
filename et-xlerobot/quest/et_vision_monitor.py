@@ -339,6 +339,43 @@ class MonitorState(object):
 STATE = None
 
 
+
+# --- LD19 LiDAR Phase 1 (optional) -------------------------------------------
+_ET_LIDAR = None
+
+
+def _load_et_lidar():
+    global _ET_LIDAR
+    if _ET_LIDAR is not None:
+        return _ET_LIDAR
+    import sys
+    here = os.path.dirname(os.path.abspath(__file__))
+    for cand in (here, os.path.expanduser("~"), os.path.abspath(os.path.join(here, ".."))):
+        if os.path.isfile(os.path.join(cand, "et_lidar.py")) and cand not in sys.path:
+            sys.path.insert(0, cand)
+    try:
+        import et_lidar
+        _ET_LIDAR = et_lidar
+    except Exception:
+        _ET_LIDAR = None
+    return _ET_LIDAR
+
+
+def lidar_snapshot():
+    mod = _load_et_lidar()
+    if mod is None:
+        return {"ok": False, "connected": False, "available": False,
+                "message": "et_lidar.py nicht gefunden", "points": [],
+                "clearances_m": {"front": None, "left": None, "right": None, "back": None},
+                "config": {}}
+    try:
+        snap = mod.get_shared_reader().get_snapshot()
+        snap["available"] = True
+        return snap
+    except Exception as exc:
+        return {"ok": False, "connected": False, "available": True, "error": repr(exc), "points": []}
+
+
 QUEST_SCRIPT = os.path.expanduser("~/et_quest_usb.sh")
 QUEST_ACTION_LOCK = threading.Lock()
 QUEST_STATUS_LOCK = threading.Lock()
@@ -429,6 +466,19 @@ INDEX_HTML = r"""<!DOCTYPE html>
   #questCard button:disabled { opacity: .5; cursor: default; }
   #questOutput { margin-top: 7px; color: #9fb0c5; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #questOutput.error { color: #fca5a5; }
+  #lidarCard { margin: 10px 12px 0; padding: 10px 12px; background: #121821; border: 1px solid #243041; border-radius: 12px; }
+  #lidarCard h2 { font-size: 14px; font-weight: 650; margin: 0 8px 0 0; }
+  .lidarWrap { display: flex; flex-wrap: wrap; gap: 14px; align-items: flex-start; margin-top: 8px; }
+  #lidarCanvas { width: 420px; max-width: 100%; height: auto; background: #05070a; border: 1px solid #243041; border-radius: 12px; }
+  .lidarSide { display: flex; flex-direction: column; gap: 8px; min-width: 220px; flex: 1; }
+  .lidarBadges { display: flex; flex-wrap: wrap; gap: 6px; }
+  .lidarBadge { border: 1px solid #314158; border-radius: 10px; padding: 6px 10px; font-size: 12px; color: #9fb0c5; min-width: 92px; }
+  .lidarBadge b { display: block; font-size: 16px; color: #e2e8f0; }
+  .lidarBadge.red { border-color: #f87171; } .lidarBadge.red b { color: #fca5a5; }
+  .lidarBadge.amber { border-color: #fbbf24; } .lidarBadge.amber b { color: #fde68a; }
+  .lidarBadge.green b { color: #86efac; }
+  #lidarMsg { font-size: 13px; color: #fde68a; }
+  #lidarMsg.ok { color: #86efac; }
 </style>
 </head>
 <body>
@@ -450,6 +500,27 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <span class="questPill" id="questRunning">Teleop: –</span>
   </div>
   <div id="questOutput" role="status">Status wird geladen …</div>
+</section>
+<section id="lidarCard" aria-label="Live 2D LiDAR Radar">
+  <div class="questRow">
+    <h2>Live 2D LiDAR Radar (FHL-LD19)</h2>
+    <span class="questPill" id="lidarPort">Port: –</span>
+    <span class="questPill" id="lidarHz">Hz: –</span>
+    <span class="questPill" id="lidarPts">Punkte: –</span>
+  </div>
+  <div class="lidarWrap">
+    <canvas id="lidarCanvas" width="420" height="420"></canvas>
+    <div class="lidarSide">
+      <div id="lidarMsg">Warte auf FHL-LD19 (/dev/cu.usbserial-*)</div>
+      <div class="lidarBadges">
+        <span class="lidarBadge" id="lbFront">Vorne<b>–</b></span>
+        <span class="lidarBadge" id="lbLeft">Links<b>–</b></span>
+        <span class="lidarBadge" id="lbRight">Rechts<b>–</b></span>
+        <span class="lidarBadge" id="lbBack">Hinten<b>–</b></span>
+      </div>
+      <div class="hint">Oben = vorne (+X), links im Bild = links (+Y). Rot &lt; Stoppabstand, Gelb &lt; 0,6 m. Graue Sektoren = ausgeblendete RÅSKOG-Pfosten/Arme.</div>
+    </div>
+  </div>
 </section>
 <main>
   <div id="single" class="stage"><canvas id="view"></canvas></div>
@@ -858,6 +929,130 @@ autoLoop();
   refresh();
 })();
 
+
+(function lidarRadar() {
+  const cv = document.getElementById("lidarCanvas");
+  if (!cv) return;
+  const ctx = cv.getContext("2d");
+  const RANGE_M = 3.0;
+  function fmt(v) { return (v === null || v === undefined) ? "–" : Number(v).toFixed(2) + " m"; }
+  function badge(id, v, stop) {
+    const el = document.getElementById(id);
+    el.querySelector("b").textContent = fmt(v);
+    el.classList.remove("red", "amber", "green");
+    if (v === null || v === undefined) return;
+    if (v < stop) el.classList.add("red");
+    else if (v < 0.6) el.classList.add("amber");
+    else el.classList.add("green");
+  }
+  function draw(d) {
+    const W = cv.width, H = cv.height, cx = W / 2, cy = H / 2;
+    const scale = (Math.min(W, H) / 2 - 18) / RANGE_M;
+    const cfg = d.config || {};
+    const stop = Number(cfg.stop_distance_m || d.stop_distance_m || 0.30);
+    ctx.fillStyle = "#05070a";
+    ctx.fillRect(0, 0, W, H);
+    // masked sectors (base_link degrees, CCW from forward)
+    const sectors = cfg.masked_sectors_deg || [];
+    ctx.fillStyle = "rgba(148,163,184,0.18)";
+    for (const sec of sectors) {
+      const a0 = Number(sec[0]), a1 = Number(sec[1]);
+      const span = ((a1 - a0) % 360 + 360) % 360;
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      const steps = Math.max(2, Math.ceil(span / 3));
+      for (let i = 0; i <= steps; i++) {
+        const a = (a0 + span * i / steps) * Math.PI / 180;
+        ctx.lineTo(cx - Math.sin(a) * RANGE_M * scale, cy - Math.cos(a) * RANGE_M * scale);
+      }
+      ctx.closePath();
+      ctx.fill();
+    }
+    // range rings
+    ctx.strokeStyle = "#1f2a3a";
+    ctx.fillStyle = "#64748b";
+    ctx.font = "11px -apple-system, sans-serif";
+    ctx.lineWidth = 1;
+    for (const r of [0.5, 1, 2, 3]) {
+      ctx.beginPath();
+      ctx.arc(cx, cy, r * scale, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.fillText(r + " m", cx + 4, cy - r * scale + 12);
+    }
+    // axes
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - RANGE_M * scale); ctx.lineTo(cx, cy + RANGE_M * scale);
+    ctx.moveTo(cx - RANGE_M * scale, cy); ctx.lineTo(cx + RANGE_M * scale, cy);
+    ctx.stroke();
+    ctx.fillStyle = "#94a3b8";
+    ctx.fillText("vorne", cx + 6, cy - RANGE_M * scale + 12 + 12);
+    // stop ring
+    ctx.strokeStyle = "rgba(248,113,113,0.55)";
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.arc(cx, cy, stop * scale, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    // robot footprint (RASKOG cart approx 0.45 x 0.35 m)
+    const fw = 0.35 * scale, fl = 0.45 * scale;
+    ctx.strokeStyle = "#22d3ee";
+    ctx.lineWidth = 2;
+    ctx.strokeRect(cx - fw / 2, cy - fl / 2, fw, fl);
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - fl / 2);
+    ctx.lineTo(cx, cy - fl / 2 - 10);
+    ctx.stroke();
+    ctx.lineWidth = 1;
+    // points
+    const pts = d.points || [];
+    for (const p of pts) {
+      const a = Number(p[0]) * Math.PI / 180, r = Number(p[1]);
+      if (!isFinite(a) || !isFinite(r) || r > RANGE_M) continue;
+      const x = cx - Math.sin(a) * r * scale;
+      const y = cy - Math.cos(a) * r * scale;
+      ctx.fillStyle = r < stop ? "#f87171" : (r < 0.6 ? "#fbbf24" : "#4ade80");
+      ctx.beginPath();
+      ctx.arc(x, y, 2.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    if (!d.connected) {
+      ctx.fillStyle = "rgba(5,7,10,0.55)";
+      ctx.fillRect(0, H / 2 - 22, W, 44);
+      ctx.fillStyle = "#fde68a";
+      ctx.font = "14px -apple-system, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText("Warte auf FHL-LD19 (/dev/cu.usbserial-*)", cx, cy + 5);
+      ctx.textAlign = "start";
+    }
+  }
+  async function tick() {
+    try {
+      const res = await fetch("/api/lidar?t=" + Date.now());
+      const d = await res.json();
+      draw(d);
+      const c = d.clearances_m || {};
+      const stop = Number((d.config || {}).stop_distance_m || d.stop_distance_m || 0.30);
+      badge("lbFront", c.front, stop); badge("lbLeft", c.left, stop);
+      badge("lbRight", c.right, stop); badge("lbBack", c.back, stop);
+      document.getElementById("lidarPort").textContent = "Port: " + (d.port || "–");
+      document.getElementById("lidarHz").textContent = "Hz: " + (d.rpm_hz === null || d.rpm_hz === undefined ? "–" : d.rpm_hz);
+      document.getElementById("lidarPts").textContent = "Punkte: " + (d.point_count || 0);
+      const msg = document.getElementById("lidarMsg");
+      if (d.connected) {
+        msg.textContent = "LiDAR verbunden" + (d.age_sec !== null && d.age_sec !== undefined ? " · Scan vor " + d.age_sec + " s" : "");
+        msg.className = "ok";
+      } else {
+        msg.textContent = d.message || "Warte auf FHL-LD19 (/dev/cu.usbserial-*)";
+        msg.className = "";
+      }
+    } catch (e) {
+      // keep last drawing
+    }
+    setTimeout(tick, document.hidden ? 2000 : 250);
+  }
+  tick();
+})();
+
 </script>
 </body>
 </html>
@@ -941,6 +1136,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urlparse(self.path)
+        if parsed.path == "/api/lidar":
+            self._json(200, lidar_snapshot())
+            return
+        if parsed.path == "/api/lidar/config":
+            snap = lidar_snapshot()
+            self._json(200, {"ok": bool(snap.get("available")), "config": snap.get("config") or {}})
+            return
         if parsed.path == "/api/quest/status":
             if not self._quest_local():
                 return
@@ -1001,6 +1203,35 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlparse(self.path)
+        if parsed.path == "/api/lidar/config":
+            if not self._quest_local(mutation=True):
+                return
+            mod = _load_et_lidar()
+            if mod is None:
+                self._json(503, {"ok": False, "error": "et_lidar.py nicht gefunden"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if length < 0 or length > 8192:
+                self._json(400, {"ok": False, "error": "Ungueltige Anfrage."})
+                return
+            raw = self.rfile.read(length) if length else b"{}"
+            try:
+                body = json.loads(raw.decode("utf-8") or "{}")
+                if not isinstance(body, dict):
+                    raise ValueError("JSON-Objekt erwartet")
+                allowed = {k: body[k] for k in (
+                    "yaw_offset_deg", "masked_sectors_deg", "stop_distance_m",
+                    "collision_stop_enabled", "mount_x_m", "mount_y_m", "travel_cone_deg", "port",
+                ) if k in body}
+                cfg = mod.get_shared_reader().update_config(allowed, persist=True)
+            except Exception as exc:
+                self._json(400, {"ok": False, "error": str(exc)[:200]})
+                return
+            self._json(200, {"ok": True, "config": cfg})
+            return
         if parsed.path in ("/api/quest/start", "/api/quest/stop"):
             self._quest_action(parsed.path.rsplit("/", 1)[1])
             return

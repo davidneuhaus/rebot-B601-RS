@@ -460,6 +460,10 @@ class FeetechBus:
         self.sim_wheel = {}
         self.sim_current_ma = 0.0
         self.sim_writes = []
+        # Optional LiDAR collision-stop hook (set by ETRobotController for the right board).
+        self.wheel_guard = None
+        self.wheel_cmd = {9: 0, 10: 0}
+        self.last_collision = None
 
     @property
     def is_open(self) -> bool:
@@ -514,6 +518,13 @@ class FeetechBus:
         return b"\xFF\xFF" + body + bytes([checksum])
 
     def write_bytes(self, servo_id: int, reg: int, data: bytes):
+        if (
+            self.wheel_guard is not None
+            and reg == REG_GOAL_SPEED
+            and servo_id in (9, 10)
+            and len(data) >= 2
+        ):
+            data = self._guard_wheel_write(servo_id, data)
         if self.sim:
             self._sim_write(servo_id, reg, data)
             return
@@ -570,6 +581,29 @@ class FeetechBus:
     def _sim_default_pos(self, servo_id: int) -> int:
         folded = {1: 2049, 2: 840, 3: 3052, 4: 2175, 5: 1022, 6: 2051, 7: 2048, 8: 1850}
         return folded.get(servo_id, 2048)
+
+    def _guard_wheel_write(self, servo_id: int, data: bytes) -> bytes:
+        """Zero both wheels if the LiDAR sees an obstacle in the active travel cone."""
+        try:
+            raw = struct.unpack("<H", data[:2])[0]
+            signed = decode_wheel_raw(raw)
+            self.wheel_cmd[servo_id] = signed
+            if signed == 0:
+                return data
+            decision = self.wheel_guard(self.wheel_cmd.get(9, 0), self.wheel_cmd.get(10, 0))
+            if decision.get("collision_stopped"):
+                self.last_collision = decision
+                self.wheel_cmd[9] = 0
+                self.wheel_cmd[10] = 0
+                print(
+                    f"[ET-Bridge] LiDAR collision stop: obstacle {decision.get('obstacle_m')} m "
+                    f"({decision.get('motion')}) -> wheels 0, 0",
+                    flush=True,
+                )
+                return struct.pack("<H", 0) + data[2:]
+        except Exception:
+            return data
+        return data
 
     def _sim_write(self, servo_id: int, reg: int, data: bytes):
         self.sim_writes.append((servo_id, reg, bytes(data)))
@@ -644,6 +678,82 @@ class FeetechBus:
         self.set_torque(servo_id, False)
 
 
+# ---------------------------------------------------------------------------
+# LD19 LiDAR Phase 1 (optional, lazy). No LiDAR / missing module => no effect.
+# ---------------------------------------------------------------------------
+_ET_LIDAR = None
+_ET_LIDAR_TRIED = False
+_ET_LIDAR_LOCK = threading.Lock()
+LIDAR_WATCH_MAX_AGE_SEC = 1.0
+
+
+def _load_et_lidar():
+    """Import et_lidar from this folder, ~/ or the repo et-xlerobot folder. None if unavailable."""
+    global _ET_LIDAR, _ET_LIDAR_TRIED
+    with _ET_LIDAR_LOCK:
+        if _ET_LIDAR_TRIED:
+            return _ET_LIDAR
+        _ET_LIDAR_TRIED = True
+        here = os.path.dirname(os.path.abspath(__file__))
+        for cand in (here, os.path.expanduser("~"), os.path.abspath(os.path.join(here, "..", ".."))):
+            if os.path.isfile(os.path.join(cand, "et_lidar.py")) and cand not in sys.path:
+                sys.path.insert(0, cand)
+        try:
+            import et_lidar  # noqa: F401  (pure stdlib)
+            _ET_LIDAR = et_lidar
+        except Exception as exc:
+            print(f"[ET-Bridge] LiDAR module unavailable ({exc!r}) - collision stop inactive", flush=True)
+            _ET_LIDAR = None
+        return _ET_LIDAR
+
+
+def lidar_status_summary() -> dict:
+    mod = _load_et_lidar()
+    if mod is None:
+        return {"connected": False, "available": False, "collision_stop_enabled": False}
+    try:
+        summary = dict(mod.lidar_status_summary())
+        summary["available"] = True
+        return summary
+    except Exception as exc:
+        return {"connected": False, "available": True, "error": repr(exc)}
+
+
+def attach_lidar_status(response):
+    """Add a 'lidar' summary to an et_status response (top level and inside result)."""
+    try:
+        summary = lidar_status_summary()
+        if isinstance(response, dict):
+            response["lidar"] = summary
+            if isinstance(response.get("result"), dict):
+                response["result"]["lidar"] = summary
+    except Exception:
+        pass
+    return response
+
+
+def lidar_wheel_guard(speed9: int, speed10: int) -> dict:
+    """Collision-stop decision for signed wheel speeds. Never raises; inactive without LiDAR."""
+    mod = _load_et_lidar()
+    if mod is None:
+        return {"collision_stopped": False, "active": False, "obstacle_m": None}
+    try:
+        return mod.collision_stop_decision(int(speed9), int(speed10), max_age_sec=LIDAR_WATCH_MAX_AGE_SEC)
+    except Exception as exc:
+        return {"collision_stopped": False, "active": False, "obstacle_m": None, "error": repr(exc)}
+
+
+def decode_wheel_raw(raw: int) -> int:
+    raw = int(raw) & 0xFFFF
+    mag = raw & 0x7FFF
+    return -mag if raw & 0x8000 else mag
+
+
+def encode_wheel_signed(v: int) -> int:
+    v = max(-3000, min(3000, int(round(v))))
+    return (abs(v) | 0x8000) if v < 0 else v
+
+
 class ETRobotController:
     def __init__(
         self,
@@ -662,6 +772,9 @@ class ETRobotController:
         self.refresh_cameras()
         self.left = FeetechBus(LEFT_PORT, "Linkes Board", sim=sim)
         self.right = FeetechBus(RIGHT_PORT, "Rechtes Board", sim=sim)
+        self.right.wheel_guard = lidar_wheel_guard
+        self._lidar_watch_stop = threading.Event()
+        self._lidar_watch_thread = None
         self._busy = False
         self._serial_lock = threading.RLock()
         self._moved = {"left": set(), "right": set()}
@@ -673,6 +786,74 @@ class ETRobotController:
         self._rps_timeout_sec = RPS_HOLD_TIMEOUT_SEC
         self._last_choice = None
         self._action_message = None
+
+    def drive_wheels(self, speed9: int, speed10: int) -> dict:
+        """Command signed wheel speeds (E.T. forward = 9 negative, 10 positive).
+
+        Applies the LiDAR collision stop before writing. Starts a watchdog that zeroes
+        the wheels if an obstacle enters the travel cone while driving.
+        """
+        speed9, speed10 = int(speed9), int(speed10)
+        decision = lidar_wheel_guard(speed9, speed10)
+        result = {"ok": True, "speed9": speed9, "speed10": speed10, "collision_stopped": False}
+        if decision.get("collision_stopped"):
+            speed9 = speed10 = 0
+            result.update({
+                "speed9": 0,
+                "speed10": 0,
+                "collision_stopped": True,
+                "obstacle_m": decision.get("obstacle_m"),
+                "motion": decision.get("motion"),
+            })
+        bus = self.right
+        saved = bus.wheel_guard
+        bus.wheel_guard = None  # already checked above
+        try:
+            bus.write_bytes(9, REG_GOAL_SPEED, struct.pack("<H", encode_wheel_signed(speed9)))
+            bus.write_bytes(10, REG_GOAL_SPEED, struct.pack("<H", encode_wheel_signed(speed10)))
+        finally:
+            bus.wheel_guard = saved
+        bus.wheel_cmd[9] = speed9
+        bus.wheel_cmd[10] = speed10
+        if speed9 or speed10:
+            self._start_lidar_watch()
+        else:
+            self._lidar_watch_stop.set()
+        return result
+
+    def _start_lidar_watch(self):
+        if _load_et_lidar() is None:
+            return
+        t = self._lidar_watch_thread
+        if t is not None and t.is_alive() and not self._lidar_watch_stop.is_set():
+            return
+        self._lidar_watch_stop = threading.Event()
+        stop_evt = self._lidar_watch_stop
+
+        def watch():
+            while not stop_evt.wait(0.05):
+                bus = self.right
+                s9, s10 = bus.wheel_cmd.get(9, 0), bus.wheel_cmd.get(10, 0)
+                if not s9 and not s10:
+                    return
+                decision = lidar_wheel_guard(s9, s10)
+                if decision.get("collision_stopped"):
+                    with self._serial_lock:
+                        saved = bus.wheel_guard
+                        bus.wheel_guard = None
+                        try:
+                            bus.write_bytes(9, REG_GOAL_SPEED, struct.pack("<H", 0))
+                            bus.write_bytes(10, REG_GOAL_SPEED, struct.pack("<H", 0))
+                        finally:
+                            bus.wheel_guard = saved
+                        bus.wheel_cmd[9] = 0
+                        bus.wheel_cmd[10] = 0
+                        bus.last_collision = decision
+                    print("[ET-Bridge] LiDAR collision stop while driving -> wheels 0, 0", flush=True)
+                    return
+
+        self._lidar_watch_thread = threading.Thread(target=watch, name="et-lidar-watch", daemon=True)
+        self._lidar_watch_thread.start()
 
     def _bus(self, side: str) -> FeetechBus:
         return self.left if side == "left" else self.right
@@ -1928,7 +2109,7 @@ def _build_mcp_client(controller: ETRobotController, mcp_url: str, token: str):
                     if self.ctrl._busy:
                         return {"ok": False, "error": "E.T. fuehrt gerade noch eine Bewegung aus."}
                     try:
-                        return super().execute_tool(name, args)
+                        return attach_lidar_status(super().execute_tool(name, args))
                     finally:
                         self.adapter.close_all()
 
