@@ -395,8 +395,8 @@ CUP_V23_TRANSIT_RAISE_M = 0.036
 # left, which pulled the cup into the rear bowl rim. Place at the transit (x, y) instead.
 # et_body_model: 0 hard collisions with the held cup for transit -> above -> set-down,
 # and 0 hard collisions for the vertical retreat and the park (cup released).
-CUP_V25_PLACE_X_M = 0.1637
-CUP_V25_PLACE_Y_M = -0.1047
+CUP_V25_PLACE_X_M = 0.110
+CUP_V25_PLACE_Y_M = -0.095
 CUP_V25_ABOVE_Z_M = 0.084
 CUP_V25_SET_DOWN_Z_M = 0.028
 CUP_V25_RETREAT_Z_M = 0.105
