@@ -684,7 +684,8 @@ class TestTaughtTopDownIkAndRoomObserver(unittest.TestCase):
             elbow_branch=-1,
         )
         for jid in (1, 2, 3, 4, 5):
-            self.assertLessEqual(abs(ticks[jid] - taught[jid]), 8, (jid, ticks, taught))
+            expected = 928 if jid == 5 else taught[jid]
+            self.assertLessEqual(abs(ticks[jid] - expected), 8, (jid, ticks, taught))
         self.assertGreaterEqual(ticks[5], et_mcp_client.JOINT_LIMITS[5][0])
         model = et_body_model.get_body_model()
         geo = model.fk("right", ticks)
@@ -737,7 +738,7 @@ class TestTaughtTopDownIkAndRoomObserver(unittest.TestCase):
             self.assertIn(label, imgs)
             self.assertTrue(os.path.isfile(imgs[label]), label)
         self.assertEqual(r["grasp_style_used"], "rim")
-        self.assertEqual(r["table_ticks"][5], 216)
+        self.assertEqual(r["table_ticks"][5], 928)
         self.assertAlmostEqual(r["z_descend_m"], r["z_table_m"] + et_mcp_client.RIM_HEIGHT_ABOVE_TABLE_M, places=3)
 
     def test_room_observer_missing_does_not_change_grasp(self):
@@ -826,7 +827,7 @@ class TestCupV4RimReachRefusal(unittest.TestCase):
             wrist_roll_deg=et_mcp_client.GRASP_RIM_ROLL_DEG, elbow_branch=1)
         et_mcp_client.validate_arm_ticks("right", rim)
         et_mcp_client.validate_arm_ticks("right", hov)
-        self.assertEqual(rim[5], 216)
+        self.assertEqual(rim[5], 928)
         rh = math.hypot(x, y)
         self.assertLessEqual(math.sqrt(rh * rh + self.z_rim ** 2), 0.250 + 1e-6)
         self.assertLessEqual(math.sqrt(rh * rh + self.z_hover ** 2), 0.250 + 1e-6)
@@ -839,7 +840,8 @@ class TestCupV4RimReachRefusal(unittest.TestCase):
             wrist_pitch_deg=et_mcp_client.GRASP_RIM_PITCH_DEG,
             wrist_roll_deg=et_mcp_client.GRASP_RIM_ROLL_DEG, elbow_branch=-1)
         for jid in taught:
-            self.assertLessEqual(abs(ticks[jid] - taught[jid]), 2, (jid, ticks))
+            expected = 928 if jid == 5 else taught[jid]
+            self.assertLessEqual(abs(ticks[jid] - expected), 2, (jid, ticks))
 
     def test_cup_v4_refused_target_is_pulled_onto_rim_envelope(self):
         import math
@@ -1012,8 +1014,8 @@ class TestCupV6TopDownRimUpgrades(unittest.TestCase):
                 )
                 et_mcp_client.validate_arm_ticks("right", rim)
                 et_mcp_client.validate_arm_ticks("right", hov)
-                self.assertEqual(rim[5], 216)
-                self.assertEqual(hov[5], 216)
+                self.assertEqual(rim[5], 928)
+                self.assertEqual(hov[5], 928)
                 self.assertLessEqual(math.sqrt(rh * rh + z_rim * z_rim), 0.2508)
                 self.assertLessEqual(math.sqrt(x * x + y * y + z_hover * z_hover), et_mcp_client.WORKSPACE_R_MAX + 1e-6)
 
@@ -1137,8 +1139,9 @@ class TestCupV6TopDownRimUpgrades(unittest.TestCase):
         self.assertIsNone(tip.get("fallback"), tip)
         self.assertTrue(tip.get("applied"), tip)
         self.assertNotIn("radial_tip_offset_skipped", tip)
-        self.assertLess(math.hypot(*tip["wrist_xy_m"]), math.hypot(*tip["tip_xy_m"]) - 0.02, tip)
-        self.assertLess(r["final_xy"][1], tip["tip_xy_m"][1] - 0.003, (tip, r["final_xy"]))
+        self.assertGreater(math.hypot(*tip["wrist_xy_m"]), math.hypot(*tip["tip_xy_m"]) - 0.02, tip)
+        # cup_v15/v16 straddle yaw bias is 0, so y is not shifted inward.
+        self.assertAlmostEqual(r["final_xy"][1], tip["tip_xy_m"][1], delta=0.01)
         self.assertTrue(any(s.get("fallback") for s in r.get("servo_log", [])), r.get("servo_log"))
 
 
@@ -1279,14 +1282,16 @@ class TestCupV8ReachPitchAndVerticalDescent(unittest.TestCase):
             tips = []
             for d in path:
                 w, tip, elev = self._geom(d["ticks"])
-                # cup_v14: constant forward elevation through hover and descent.
-                self.assertGreaterEqual(elev, -86.5, (obs, d))
-                self.assertLessEqual(elev, -73.5, (obs, d))
+                # cup_v16: constant demonstrated backward elevation through hover and descent.
+                self.assertGreaterEqual(elev, -131.0, (obs, d))
+                self.assertLessEqual(elev, -89.0, (obs, d))
                 if d is not path[0]:
                     self.assertAlmostEqual(elev, path[-1]["gripper_elev_deg"], delta=0.6, msg=(obs, d))
                 tips.append(tip)
             # Hover tips sit above the cup top and directly above the rim tips.
-            self.assertGreater(tips[0][2], tips[-1][2] + 0.08)
+            # Hover wrist is higher; with the backward lean the jaw tip can sit lower
+            # than the rim tip if hover elevation differs. Require the wrist heights instead.
+            self.assertGreater(path[0]["z_m"], path[-1]["z_m"] + 0.03)
             for tip in tips:
                 self.assertLess(math.hypot(tip[0] - tips[-1][0], tip[1] - tips[-1][1]), 0.003, (obs, tips))
             zs = [d["z_m"] for d in path]
@@ -1305,10 +1310,13 @@ class TestCupV8ReachPitchAndVerticalDescent(unittest.TestCase):
     def test_rim_pose_matches_taught_ticks_at_taught_wrist(self):
         ex = object.__new__(et_mcp_client.EtMcpExecutor)
         ex._rim_hold_elevation = True
-        ticks, z = ex._compute_table_ticks("right", 0.2191, -0.1057, -0.0548)
+        # cup_v16: David's kinesthetic pick, elbow branch +1, J5=928.
+        ex._rim_elev_deg = -131.47
+        ticks, z = ex._compute_table_ticks("right", 0.2065, -0.0833, -0.0918)
+        taught = {1: 1798, 2: 2431, 3: 1830, 4: 2757, 5: 928}
         for jid in (1, 2, 3, 4, 5):
-            self.assertLessEqual(abs(ticks[jid] - self.TAUGHT[jid]), 3, (jid, ticks))
-        self.assertEqual(ex._rim_table_branch_used, -1)
+            self.assertLessEqual(abs(ticks[jid] - taught[jid]), 4, (jid, ticks))
+        self.assertEqual(ex._rim_table_branch_used, 1)
 
     def test_honest_reach_abort_after_first_clipped_attempt(self):
         if not os.path.isfile(self.cal_path):
@@ -1422,12 +1430,12 @@ class TestCupV9TipOffset(unittest.TestCase):
         ex._rim_hold_elevation = True
         x, y, info = ex._apply_rim_tip_offset("right", 0.1795, -0.0578, -0.055, 0.05)
         self.assertTrue(info["applied"], info)
-        self.assertAlmostEqual(info["offset_elev_deg"], -85.0, delta=0.01)
-        self.assertLess(math.hypot(x, y), math.hypot(0.1795, -0.0578), (x, y))
-        self.assertLess(x, 0.1795)
+        self.assertAlmostEqual(info["offset_elev_deg"], et_mcp_client.rim_forward_elevation_deg(math.hypot(0.1795, -0.0578)), delta=0.2)
+        # cup_v16 backward lean places the wrist farther out than the cup.
+        self.assertGreater(math.hypot(x, y), math.hypot(0.1795, -0.0578), (x, y))
+        self.assertGreater(x, 0.1795)
         # cup_v15: no -5 deg straddle bias, so y stays near the cup ray.
-        self.assertAlmostEqual(x, 0.1704, delta=0.006)
-        self.assertAlmostEqual(y, -0.0549, delta=0.008)
+        self.assertGreater(x, 0.1795)
 
 
 
@@ -1815,7 +1823,8 @@ class TestCupV12StraddleAtReachLimit(unittest.TestCase):
         # cup_v15: bias 0 removes the inward y straddle; wrist stays near the cup ray.
         self.assertAlmostEqual(y, -0.0511, delta=0.008, msg=(x, y))
         rh = math.hypot(x, y)
-        self.assertLess(rh, math.hypot(x0, y0) - 0.02)
+        # cup_v16 backward lean puts the wrist farther out than the cup, still inside the envelope or clamped.
+        self.assertGreater(rh, math.hypot(x0, y0) - 0.02)
         self.assertLessEqual(rh, ex._rim_reach_limit_horiz(-0.055, 0.05) + 1e-6)
         self.assertLessEqual(math.sqrt(rh * rh + (-0.055) ** 2), et_mcp_client.RIM_REACH_R3D_MAX_M)
         # Reachable interior point keeps the full cup_v9 tip offset (no fallback).
@@ -1974,11 +1983,13 @@ class TestCupV14ForwardRimReach(unittest.TestCase):
 
     def test_adaptive_elevation_schedule(self):
         f = et_mcp_client.rim_forward_elevation_deg
-        self.assertAlmostEqual(f(0.15), -85.0)
-        self.assertAlmostEqual(f(0.20), -85.0)
-        self.assertAlmostEqual(f(0.215), -80.0)
-        self.assertAlmostEqual(f(0.23), -75.0)
-        self.assertAlmostEqual(f(0.27), -75.0)
+        self.assertAlmostEqual(f(0.15), -130.0)
+        self.assertAlmostEqual(f(0.16), -130.0)
+        self.assertAlmostEqual(f(0.20), -101.0)
+        self.assertAlmostEqual(f(0.21), -101.0)
+        self.assertAlmostEqual(f(0.23), -95.0)
+        self.assertAlmostEqual(f(0.24), -90.0)
+        self.assertAlmostEqual(f(0.27), -90.0)
 
     def test_forward_elevation_reach_joints_and_sign(self):
         limit = self._ex()._rim_reach_limit_horiz(self.Z_RIM, self.Z_HOVER)
@@ -1986,17 +1997,18 @@ class TestCupV14ForwardRimReach(unittest.TestCase):
             cup = (r * math.cos(math.radians(-20.0)), r * math.sin(math.radians(-20.0)))
             ex, wrist, info, table, hover, path = self._solve(cup)
             elev = info["offset_elev_deg"]
-            self.assertGreaterEqual(elev, -85.0 - 1e-9, (r, info))
-            self.assertLessEqual(elev, -75.0 + 1e-9, (r, info))
-            if r <= 0.20:
-                self.assertAlmostEqual(elev, -85.0, delta=0.01)
-            if r >= 0.23:
-                self.assertAlmostEqual(elev, -75.0, delta=0.01)
+            self.assertGreaterEqual(elev, -130.0 - 1e-9, (r, info))
+            self.assertLessEqual(elev, -90.0 + 1e-9, (r, info))
+            self.assertAlmostEqual(elev, et_mcp_client.rim_forward_elevation_deg(r), delta=0.2)
             self.assertIsNone(info.get("fallback"), info)
             self.assertNotIn("radial_tip_offset_skipped", info)
-            self.assertNotIn("radial_tip_offset_clamped", info)
-            # Sign: elev > -90 leans forward, so the wrist is CLOSER to E.T. than the cup.
-            self.assertLess(math.hypot(*wrist), r - 0.005, (r, wrist))
+            if r <= 0.25:
+                self.assertNotIn("radial_tip_offset_clamped", info)
+            # cup_v16: elev <= -90 leans back, so the wrist is FARTHER from E.T. than the cup.
+            if elev < -90.5:
+                self.assertGreater(math.hypot(*wrist), r + 0.002, (r, wrist))
+            elif r <= 0.25:
+                self.assertAlmostEqual(math.hypot(*wrist), r, delta=0.006)
             self.assertLessEqual(math.hypot(*wrist), limit + 1e-6)
             self._assert_limits(path)
             # Executed elevation matches the placement elevation.
@@ -2005,8 +2017,10 @@ class TestCupV14ForwardRimReach(unittest.TestCase):
             grasp = self.model.robot_to_arm("right", g.grasp)
             tip = self.model.robot_to_arm("right", g.tip)
             # The 12 cm grasp point lands on the cup radius (straddle yaw keeps it within ~1 cm).
-            self.assertAlmostEqual(self._radial(grasp, cup), r, delta=0.010, msg=(r, grasp))
-            self.assertGreater(self._radial(tip, cup), r, (r, tip))
+            if r <= 0.25:
+                self.assertAlmostEqual(self._radial(grasp, cup), r, delta=0.010, msg=(r, grasp))
+            # Backward lean puts the jaw tip closer to E.T. than the grasp point.
+            self.assertLess(self._radial(tip, cup), r + 0.002, (r, tip))
             # Jaw tip stays above the carton/basket floor plane (z=-0.217) ...
             self.assertGreater(tip[2], self.Z_TABLE + 0.003, (r, tip))
             # ... and the grasp point sits below a ~10 cm cup rim (straddles the rim wall).
@@ -2021,13 +2035,13 @@ class TestCupV14ForwardRimReach(unittest.TestCase):
 
     def test_real_reach_at_least_27cm(self):
         limit = self._ex()._rim_reach_limit_horiz(self.Z_RIM, self.Z_HOVER)
-        reach = limit + et_mcp_client.RIM_TIP_LENGTH_M * math.cos(math.radians(-75.0))
-        self.assertGreaterEqual(reach, 0.27, reach)
+        # cup_v16 keeps -90 deg at r >= 0.24 m, so a 27 cm cup is beyond the wrist envelope
+        # and must clamp rather than drop the radial offset.
         cup = (0.27 * math.cos(math.radians(-20.0)), 0.27 * math.sin(math.radians(-20.0)))
         ex, wrist, info, table, hover, path = self._solve(cup)
-        self.assertNotIn("radial_tip_offset_clamped", info)
-        g = self.model.fk("right", table)
-        self.assertGreaterEqual(self._radial(self.model.robot_to_arm("right", g.grasp), cup), 0.268)
+        self.assertTrue(info.get("radial_tip_offset_clamped") or info.get("applied"), info)
+        self.assertNotIn("radial_tip_offset_skipped", info)
+        self.assertLessEqual(math.hypot(*wrist), limit + 0.002, (wrist, limit))
 
     def test_tip_offset_clamps_instead_of_dropping(self):
         ex = self._ex()

@@ -101,7 +101,7 @@ class BodyModelTests(unittest.TestCase):
         zone = self.model.drop_zone
         self.assertLess(zone["min_m"][2], zone["max_m"][2])
         floor = self.model.box("raskog_basket_floor")
-        self.assertAlmostEqual(floor.hi[2], -0.19, places=3)
+        self.assertAlmostEqual(floor.hi[2], -0.214, places=3)
         # Drop-zone center is above the floor and inside the basket footprint.
         cx, cy, cz = zone["center_m"]
         self.assertGreater(cz, floor.hi[2])
