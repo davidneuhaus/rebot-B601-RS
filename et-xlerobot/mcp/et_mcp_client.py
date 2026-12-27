@@ -213,12 +213,26 @@ GRIPPER_SETTLE_SEC = 0.5
 # Empty soft-close measured 26 mA with the jaw stalled at tick 2178 (false positive via tick).
 GRASP_CURRENT_MIN_MA = 80.0
 # Empty soft-close stalls at ~2178..2188. A held light object stops wider (white box 2245).
-EMPTY_CLOSED_TICK_THRESHOLD = 2205
+# cup_v2 (2026-12-27): a missed close stopped at tick 2229 and 2205 called it a grasp.
+# Real empty closes measured 2178..2229, so tick-only evidence now needs > 2280.
+EMPTY_CLOSED_TICK_THRESHOLD = 2280
+GRASP_TICK_ONLY_MIN_NOTE = "tick-only grasp needs final tick > 2280"
+# Moderate current also counts (soft objects), below the old 80 mA rule.
+GRASP_CURRENT_MODERATE_MA = 65.0
 CUP_TARGET_KEYWORDS = ("becher", "cup", "mug", "glas", "glass", "tasse")
 # Top-down rim grasp: steeper downward pitch, jaws at rim height, shifted to the near rim.
-GRASP_RIM_HOVER_PITCH_DEG = 55.0
-GRASP_RIM_PITCH_DEG = 48.0
-RIM_HEIGHT_ABOVE_TABLE_M = 0.055
+# True top-down: body-model FK shows wrist_pitch_deg ~= 26 puts the gripper vertical
+# (elevation -90 deg, jaw tip directly below the wrist). 48..80 deg tilts PAST vertical,
+# so the tips land 6..13 cm behind the wrist and hit the cup side wall (cup_v2).
+GRASP_RIM_HOVER_PITCH_DEG = 26.0
+GRASP_RIM_PITCH_DEG = 26.0
+# Wrist z offsets above z_table_m. With the vertical gripper the jaw tips sit about
+# 0.155 m below the wrist, the same offset as at the table grasp pose, so tip height
+# above the table is ~= wrist_z - z_table_m. Hover 14.5 cm (above a 10-11 cm cup),
+# rim grasp 9.0 cm above the table.
+RIM_HOVER_ABOVE_TABLE_M = 0.145
+RIM_HEIGHT_ABOVE_TABLE_M = 0.090
+GRIPPER_OPEN_SETTLE_SEC = 1.2
 RIM_RADIAL_OFFSET_M = 0.028
 
 
@@ -1580,6 +1594,66 @@ class EtMcpExecutor:
                     z_try -= 0.01
             raise
 
+    def _open_gripper_wide(self, arm: str) -> int:
+        """Open gripper to GRIPPER_OPEN_TICK and wait until it actually gets there.
+
+        cup_v2 read the position immediately after the last interpolated goal, while the
+        servo (speed 450, gentle accel) was still moving, and reported 2687 of 3180.
+        """
+        self.adapter.set_torque_limit(arm, 6, FULL_TORQUE)
+        self._move_arm_interpolated(arm, {6: GRIPPER_OPEN_TICK}, speed=0.55, hold_after=True, apply_hold_limit=False)
+        deadline = time.monotonic() + GRIPPER_OPEN_SETTLE_SEC
+        pos = int(self.adapter.read_arm_positions(arm).get(6, 0))
+        recommands = 0
+        while abs(pos - GRIPPER_OPEN_TICK) > 25 and time.monotonic() < deadline:
+            if self.abort_event.is_set():
+                raise InterruptedError("Grasp aborted by et_stop while opening gripper.")
+            if recommands < 2:
+                self.adapter.write_arm_positions(arm, {6: GRIPPER_OPEN_TICK})
+                recommands += 1
+            self._interruptible_pause(0.12)
+            pos = int(self.adapter.read_arm_positions(arm).get(6, pos))
+        self._gripper_state[arm] = "open"
+        return pos
+
+    def _post_lift_vision_check(self, target: str, wrist_cam: str, run_dir: str, prefix: str, saved_images: Dict[str, Optional[str]]) -> Dict[str, Any]:
+        """Ask vision whether the target is actually held after the lift."""
+        question = (
+            f"VERIFICATION QUESTION: Is the '{target}' currently lifted off the table and held "
+            f"in the robot gripper? Set found=true ONLY if the {target} is held in the gripper "
+            f"and lifted. If the {target} is still sitting on the table, set found=false and "
+            f"write 'still on table' in the note."
+        )
+        out: Dict[str, Any] = {"checked": False, "held": None, "views": {}}
+        for cam in ("head", wrist_cam):
+            try:
+                snap = self.adapter.snap(cam)
+                saved_images[prefix + "post_lift_" + cam] = self._save_run_image(
+                    run_dir, prefix + "post_lift_" + cam + ".jpg", snap
+                )
+                b64 = snap.get("image_base64") or ""
+                if not b64:
+                    continue
+                loc = self.adapter.locate_object(b64, question, cam)
+                out["views"][cam] = {
+                    "found": bool(loc.get("found")),
+                    "note": str(loc.get("note", ""))[:200],
+                    "confidence": loc.get("confidence"),
+                    "model": loc.get("model"),
+                }
+                out["checked"] = True
+            except Exception as exc:
+                out["views"][cam] = {"error": str(exc)[:200]}
+        notes = " ".join(str(v.get("note", "")).lower() for v in out["views"].values())
+        head = out["views"].get("head") or {}
+        if "still on table" in notes or "still sitting" in notes or "not held" in notes or "not lifted" in notes:
+            out["held"] = False
+        elif head.get("found") is False:
+            out["held"] = False
+        elif head.get("found") is True:
+            out["held"] = True
+        return out
+
     def _grasp_style_for(self, target: str, grasp_style: str, attempt: int) -> str:
         if grasp_style == "rim":
             return "rim"
@@ -1682,6 +1756,8 @@ class EtMcpExecutor:
             self._grasp_hover_pitch = hover_pitch
             self._grasp_table_pitch = table_pitch
             z_hover_m = z_hover_default
+            if style == "rim":
+                z_hover_m = min(WORKSPACE_Z_MAX - 0.01, z_table_m + RIM_HOVER_ABOVE_TABLE_M)
             prefix = "" if attempt == 1 else f"attempt_{attempt}_"
 
             # Step 1: Coarse head-camera localization (fresh photo on every attempt)
@@ -1774,7 +1850,7 @@ class EtMcpExecutor:
 
             rim_shift = None
             if style == "rim":
-                z_rim = round(min(z_table_m + RIM_HEIGHT_ABOVE_TABLE_M, z_hover_m - 0.015), 4)
+                z_rim = round(min(z_table_m + RIM_HEIGHT_ABOVE_TABLE_M, z_hover_m - 0.03), 4)
                 rx, ry = self._rim_target_xy(coarse_x, coarse_y)
                 try:
                     table_ticks, z_descend_m = self._compute_table_ticks(chosen_arm, rx, ry, z_rim)
@@ -1792,10 +1868,7 @@ class EtMcpExecutor:
             if attempt == 1:
                 _timings["first_arm_motion_from_start_sec"] = round(time.monotonic() - _t_grasp_start, 3)
             _t_hover = time.monotonic()
-            self.adapter.set_torque_limit(chosen_arm, 6, FULL_TORQUE)
-            open_final = self._move_arm_interpolated(chosen_arm, {6: GRIPPER_OPEN_TICK}, speed=0.55, hold_after=True, apply_hold_limit=False)
-            gripper_open_tick = int(open_final.get(6, GRIPPER_OPEN_TICK))
-            self._gripper_state[chosen_arm] = "open"
+            gripper_open_tick = self._open_gripper_wide(chosen_arm)
             self._move_arm_interpolated(chosen_arm, hover_ticks, speed=0.45, hold_after=True)
             hover_move_sec = round(time.monotonic() - _t_hover, 3)
             _t_servo = time.monotonic()
@@ -1814,7 +1887,17 @@ class EtMcpExecutor:
 
             servo_log: List[Dict[str, Any]] = []
             centered = False
-            for step in range(1, max_servo_steps + 1):
+            servo_steps_this = 0 if style == "rim" else max_servo_steps
+            if style == "rim":
+                # Side-grasp wrist target (cy~0.68) is wrong for the steep top-down view:
+                # cup_v2 saw cy~0.20 and drove forward until the 0.2505 m reach limit.
+                # Keep the head-localized rim point and only record the wrist view.
+                try:
+                    w_snap = self.adapter.snap(wrist_cam)
+                    saved_images[prefix + "wrist_topdown"] = self._save_run_image(run_dir, prefix + "wrist_topdown.jpg", w_snap)
+                except Exception:
+                    pass
+            for step in range(1, servo_steps_this + 1):
                 if self.abort_event.is_set():
                     raise InterruptedError("Grasp aborted by et_stop during visual servoing.")
                 w_snap = self.adapter.snap(wrist_cam)
@@ -1952,6 +2035,15 @@ class EtMcpExecutor:
                 self._move_arm_interpolated(chosen_arm, mid_ticks, speed=0.35, hold_after=True)
             except SafetyViolation:
                 pass
+            # Keep the jaws wide open through descent; re-command if they sagged.
+            try:
+                now6 = int(self.adapter.read_arm_positions(chosen_arm).get(6, GRIPPER_OPEN_TICK))
+                if now6 < GRIPPER_OPEN_TICK - 40:
+                    gripper_open_tick = self._open_gripper_wide(chosen_arm)
+            except InterruptedError:
+                raise
+            except Exception:
+                pass
             self._move_arm_interpolated(chosen_arm, table_ticks, speed=0.30, hold_after=True)
             try:
                 d_snap = self.adapter.snap(wrist_cam)
@@ -1976,6 +2068,12 @@ class EtMcpExecutor:
             if current_ma >= GRASP_CURRENT_MIN_MA:
                 grasp_detected = True
                 grasp_reason = f"gripper holding current {current_ma} mA >= {GRASP_CURRENT_MIN_MA} mA"
+            elif current_ma >= GRASP_CURRENT_MODERATE_MA and grip_tick > 2229:
+                grasp_detected = True
+                grasp_reason = (
+                    f"gripper holding current {current_ma} mA >= {GRASP_CURRENT_MODERATE_MA} mA "
+                    f"and final tick {grip_tick} > empty-close band 2229"
+                )
             elif grip_tick > EMPTY_CLOSED_TICK_THRESHOLD:
                 grasp_detected = True
                 grasp_reason = (
@@ -1993,6 +2091,16 @@ class EtMcpExecutor:
             self._move_arm_interpolated(chosen_arm, hover_ticks, speed=0.4, hold_after=True)
             self.adapter.set_torque_limit(chosen_arm, 6, SOFT_GRIP_TORQUE)
             descent_grip_lift_sec = round(time.monotonic() - _t_desc, 3)
+
+            post_lift = None
+            if grasp_detected:
+                post_lift = self._post_lift_vision_check(target, wrist_cam, run_dir, prefix, saved_images)
+                if post_lift.get("held") is False:
+                    grasp_detected = False
+                    grasp_reason = (
+                        "post-lift vision: target still on table, not held in gripper "
+                        f"(sensor said: {grasp_reason})"
+                    )
 
             if attempt == 1:
                 _timings["hover_move_sec"] = hover_move_sec
@@ -2014,6 +2122,7 @@ class EtMcpExecutor:
                 "gripper_current_ma": current_ma,
                 "grasp_detected": grasp_detected,
                 "grasp_reason": grasp_reason,
+                "post_lift_vision": post_lift,
                 "centered": centered,
                 "servo_steps": len(servo_log),
                 "timings_sec": {

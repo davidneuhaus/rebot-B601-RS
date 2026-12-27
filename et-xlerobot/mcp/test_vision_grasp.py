@@ -290,7 +290,7 @@ class TestVisionLocateAndGraspLoop(unittest.TestCase):
         out = {}
 
         def runner():
-            out["res"] = ex.execute_tool("et_grasp_object", {"target": "cup", "max_servo_steps": 4})
+            out["res"] = ex.execute_tool("et_grasp_object", {"target": "cup", "grasp_style": "side", "max_servo_steps": 4})
 
         t = threading.Thread(target=runner)
         t.start()
@@ -526,14 +526,19 @@ class TestClosedLoopRetryAndRimGrasp(unittest.TestCase):
         self.assertLessEqual(max(opens), et_mcp_client.JOINT_LIMITS[6][1])
         self.assertEqual(res["result"]["gripper_open_target_tick"], et_mcp_client.GRIPPER_OPEN_TICK)
 
-    def test_light_object_wide_tick_low_current_is_grasp(self):
-        # White box: tick 2245 at 6.5 mA was a real grasp (old 80 mA-only rule said false).
-        _, res, _ = self._grasp("box", self._fixed(), lambda n: 2245, current_units=1)
+    def test_missed_close_at_2229_is_not_a_grasp(self):
+        # cup_v2: missed cup, final tick 2229, low current -> must NOT count as a grasp.
+        # Threshold raised from 2205 to 2280 because empty/missed closes reached 2229.
+        _, res, _ = self._grasp("box", self._fixed(), lambda n: 2229, current_units=1, args={"max_retries": 0})
         r = res["result"]
-        self.assertEqual(r["gripper_final_tick"], 2245)
-        self.assertLess(r["gripper_current_ma"], 80.0)
+        self.assertEqual(r["gripper_final_tick"], 2229)
+        self.assertFalse(r["grasp_detected"])
+
+    def test_wide_tick_above_2280_counts_as_grasp(self):
+        _, res, _ = self._grasp("box", self._fixed(), lambda n: 2300, current_units=1)
+        r = res["result"]
+        self.assertEqual(r["gripper_final_tick"], 2300)
         self.assertTrue(r["grasp_detected"])
-        self.assertEqual(r["attempts_used"], 1)
 
     def test_empty_close_retries_then_succeeds_with_rim_grasp(self):
         _, res, _ = self._grasp("box", self._fixed(), lambda n: 2188 if n == 1 else 2360)
@@ -597,6 +602,38 @@ class TestClosedLoopRetryAndRimGrasp(unittest.TestCase):
         out = bad.execute_tool("et_grasp_object", {"target": "box", "max_retries": 9})
         self.assertFalse(out["ok"])
         bad._cancel_watchdog()
+
+    def test_topdown_rim_geometry_and_gripper_stays_open(self):
+        _, res, opens = self._grasp("Becher / cup", self._fixed(), lambda n: 2360, args={"grasp_style": "rim"})
+        r = res["result"]
+        self.assertEqual(r["grasp_style_used"], "rim")
+        self.assertEqual(r["wrist_pitch_deg"]["table"], et_mcp_client.GRASP_RIM_PITCH_DEG)
+        self.assertAlmostEqual(et_mcp_client.GRASP_RIM_PITCH_DEG, 26.0)
+        self.assertAlmostEqual(r["z_hover_m"], r["z_table_m"] + et_mcp_client.RIM_HOVER_ABOVE_TABLE_M, places=3)
+        self.assertAlmostEqual(r["z_descend_m"], r["z_table_m"] + et_mcp_client.RIM_HEIGHT_ABOVE_TABLE_M, places=3)
+        self.assertGreater(r["z_hover_m"], r["z_descend_m"])
+        self.assertIn(et_mcp_client.GRIPPER_OPEN_TICK, opens)
+        self.assertEqual(r["servo_steps"], 0)
+
+    def test_post_lift_vision_rejects_false_positive_and_retries(self):
+        calls = {"verify": 0}
+
+        def locate(img, target, camera):
+            if str(target).startswith("VERIFICATION QUESTION"):
+                calls["verify"] += 1
+                # First verification: still on table. Later verification: held.
+                if calls["verify"] <= 2:
+                    return {"ok": True, "found": False, "note": "still on table", "cx": 0.5, "cy": 0.5}
+                return {"ok": True, "found": True, "note": "held in gripper", "cx": 0.5, "cy": 0.5}
+            if camera == "head":
+                return self._head(0.476, 0.844)
+            return {"ok": True, "found": False}
+        _, res, _ = self._grasp("box", locate, lambda n: 2360, current_units=2, args={"max_retries": 2})
+        r = res["result"]
+        self.assertFalse(r["attempt_logs"][0]["grasp_detected"])
+        self.assertIn("still on table", r["attempt_logs"][0]["grasp_reason"])
+        self.assertGreaterEqual(r["attempts_used"], 2)
+        self.assertTrue(r["grasp_detected"])
 
 if __name__ == "__main__":
     unittest.main()
