@@ -270,7 +270,11 @@ RIM_REACH_ABORT_MARGIN_M = 0.003
 RIM_HEIGHT_ABOVE_TABLE_M = 0.167  # cup_v26b: +5 mm to avoid knocking the cup over
 # z_table_m + 0.267 m = +0.050 m, high enough that vertical jaw tips clear the cup rim.
 # z=-0.010 leaves the tips near z=-0.166, still below a 10 cm rim.
-RIM_HOVER_ABOVE_TABLE_M = 0.217  # cup_v16: z_table -0.217 + 0.217 = hover z 0.00
+# cup_v26c: the jaw tip is 0.157 m from the wrist. At the old hover z=0 the tip was
+# as low as z=-0.157, below a 10-11 cm cup rim (z=-0.117..-0.107).
+# New hover z=+0.080 puts even a vertical tip ~3 cm above an 11 cm cup.
+CUP_GRASP_VERSION = "cup_v26c"
+RIM_HOVER_ABOVE_TABLE_M = 0.297  # z_table -0.217 + 0.297 = hover z +0.080
 # Tall-cup parallax: the visible cup body sits lower in the head image than the
 # table-plane projection of the taught grasp. Ground the rim target above the bbox top.
 # cup_v4 (2026-12-27): 0.60 pushed the grounded rim point of the cup standing low in the
@@ -410,9 +414,9 @@ CUP_V25_PLACE_TARGETS = ("cupholder",)
 CUP_V26_ARM_BASE_Y_M = {"left": 0.1425, "right": -0.1425}
 # Right placement (0.110, -0.095) -> physical (0.110, -0.0475). The same point would
 # need left y=+0.190: that hits the central mast and the retreat exceeds J4 limits.
-# Left arm therefore places on the robot centre line, 4.75 cm closer to that point
-# than a plain mirror (+0.095), while keeping clearance from the mast.
-CUP_V26_LEFT_PLACE_Y_M = 0.1425
+# cup_v26c: David asked to place 5 cm closer to the left arm. Decreasing arm-frame y
+# increases physical robot y (left): +0.0925 -> physical y +0.050 m.
+CUP_V26_LEFT_PLACE_Y_M = 0.0925
 # Mirror J1 only. Both arms use the same demonstrated J5 roll (~928-930).
 CUP_V23_TRANSIT_TICKS_LEFT = dict(CUP_V23_TRANSIT_TICKS)
 CUP_V23_TRANSIT_TICKS_LEFT[1] = 4096 - CUP_V23_TRANSIT_TICKS[1]
@@ -472,9 +476,8 @@ RIM_ELEV_MID_R0_M = 0.20
 RIM_ELEV_MID_R1_M = 0.21
 RIM_ELEV_R23_DEG = -95.0
 RIM_ELEV_R23_M = 0.23
-# cup_v16: hover z ~= 0.00 m. At +0.05 m the -130 deg lean drives J4 past 3400 for
-# r ~= 0.15..0.17 m, and the hover 3D envelope clips a 25 cm cup.
-RIM_HOVER_Z_M = 0.0
+# cup_v26c: high hover for both arms; unreachable targets are refused, never lowered.
+RIM_HOVER_Z_M = 0.080
 # Far cup: vertical wrist at r=0.25 m and z=-0.055 m has r_3d 0.256 m > 0.2505 m.
 # Raise the rim wrist to -0.010 m so r_3d stays inside the workspace.
 RIM_FAR_DESCEND_R_M = 0.245
@@ -1655,6 +1658,9 @@ class EtMcpExecutor:
             "ok": True,
             "mode": self.adapter.mode,
             "version": VERSION,
+            "cup_grasp_version": CUP_GRASP_VERSION,
+            "rim_hover_above_table_m": RIM_HOVER_ABOVE_TABLE_M,
+            "left_cupholder_y_m": CUP_V26_LEFT_PLACE_Y_M,
             "voltage_v": {"left": vl, "right": vr, "min_required_v": MIN_VOLTAGE},
             "voltage_ok": vl >= MIN_VOLTAGE and vr >= MIN_VOLTAGE,
             "servos_expected": 16,
@@ -2236,16 +2242,33 @@ class EtMcpExecutor:
             self._rim_hover_pitch_used = round(pitch, 2)
             return ticks
 
-        try:
-            return solve(z_hover_m), round(z_hover_m, 4), None
-        except SafetyViolation:
-            z_try = z_hover_m - 0.01
-            while z_try >= z_floor_m + 0.03 - 1e-9:
-                try:
-                    return solve(z_try), round(z_try, 4), round(z_try, 4)
-                except SafetyViolation:
-                    z_try -= 0.01
-            raise
+        # cup_v26c: never lower a rim hover to make an unreachable point fit.
+        return solve(z_hover_m), round(z_hover_m, 4), None
+
+    def _rim_approach_via(self, arm: str, x: float, y: float) -> Dict[int, int]:
+        """High, retracted waypoint close to the robot, aligned with the target yaw."""
+        yaw = math.atan2(float(y), float(x))
+        vx, vy = 0.10 * math.cos(yaw), 0.10 * math.sin(yaw)
+        pitch = rim_pitch_for_elevation(arm, vx, vy, 0.120, 1, elev_deg=-60.0)
+        ticks = compute_so101_ik(
+            arm, vx, vy, 0.120,
+            wrist_pitch_deg=pitch,
+            wrist_roll_deg=GRASP_RIM_ROLL_DEG,
+            elbow_branch=1,
+        )
+        validate_arm_ticks(arm, ticks)
+        return ticks
+
+    def _move_rim_high_approach(
+        self, arm: str, x: float, y: float, hover_ticks: Dict[int, int]
+    ) -> None:
+        via = self._rim_approach_via(arm, x, y)
+        for ticks in (via, hover_ticks):
+            viol = self._rim_body_violation(arm, ticks)
+            if viol:
+                raise SafetyViolation(f"Refused high rim approach: {viol}")
+        self._move_arm_synchronized(arm, via, speed=0.45, hold_after=True)
+        self._move_arm_synchronized(arm, hover_ticks, speed=0.45, hold_after=True)
 
     def _rim_descent_waypoints(
         self, arm: str, x: float, y: float, z_hover_m: float, z_descend_m: float
@@ -2993,7 +3016,7 @@ class EtMcpExecutor:
                     "moved": False, "mode": "rim_topdown",
                 })
                 break
-            self._move_arm_interpolated(arm, cand_hover, speed=0.30, hold_after=True)
+            self._move_arm_synchronized(arm, cand_hover, speed=0.30, hold_after=True)
             cur_x, cur_y = cand_x, cand_y
             log.append({
                 "step": step, "found": True, "cx": round(w_cx, 4), "cy": round(w_cy, 4),
@@ -3503,11 +3526,8 @@ class EtMcpExecutor:
                         self._grasp_table_elbow = saved_elbow
                         self._grasp_table_pitch = saved_pitch
                     except SafetyViolation:
-                        self._grasp_table_elbow = 1
-                        self._grasp_table_pitch = GRASP_TABLE_PITCH_DEG
-                        self._rim_hold_elevation = False
-                        table_ticks, z_descend_m = self._compute_table_ticks(chosen_arm, coarse_x, coarse_y, z_table_m)
-                        rim_shift = {"fallback": "rim pose unreachable, side geometry", "parallax": parallax_info}
+                        # cup_v26c: do not fall back to a low side grasp for a cup.
+                        raise SafetyViolation("Refused rim grasp: no reachable high rim pose; low side-grasp fallback disabled.")
             else:
                 table_ticks, z_descend_m = self._compute_table_ticks(chosen_arm, coarse_x, coarse_y, z_table_m)
             hover_ticks, z_hover_m, _ = self._compute_hover_ticks(chosen_arm, coarse_x, coarse_y, z_hover_m, z_descend_m)
@@ -3518,7 +3538,10 @@ class EtMcpExecutor:
             _t_hover = time.monotonic()
             open_tick_target = RIM_GRIPPER_OPEN_TICK if style == "rim" else GRIPPER_OPEN_TICK
             gripper_open_tick = self._open_gripper_wide(chosen_arm, open_tick_target)
-            self._move_arm_interpolated(chosen_arm, hover_ticks, speed=0.45, hold_after=True)
+            if style == "rim" and getattr(self, "_rim_hold_elevation", False):
+                self._move_rim_high_approach(chosen_arm, coarse_x, coarse_y, hover_ticks)
+            else:
+                self._move_arm_interpolated(chosen_arm, hover_ticks, speed=0.45, hold_after=True)
             self._snap_eval_room(run_dir, f"attempt_{attempt}_hover", eval_room_images)
             hover_move_sec = round(time.monotonic() - _t_hover, 3)
             _t_servo = time.monotonic()
@@ -3579,7 +3602,7 @@ class EtMcpExecutor:
                         new_hover, new_z_hover, _ = self._compute_hover_ticks(
                             chosen_arm, new_x, new_y, z_hover_m, new_z_desc
                         )
-                        self._move_arm_interpolated(chosen_arm, new_hover, speed=0.30, hold_after=True)
+                        self._move_arm_synchronized(chosen_arm, new_hover, speed=0.30, hold_after=True)
                         cur_x, cur_y = new_x, new_y
                         table_ticks, z_descend_m = new_table, new_z_desc
                         hover_ticks, z_hover_m = new_hover, new_z_hover
