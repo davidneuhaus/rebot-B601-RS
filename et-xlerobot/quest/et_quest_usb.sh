@@ -16,6 +16,7 @@
 #   or save the address permanently in ~/.et_quest_usb/wifi
 # Other overrides: ET_ADB=/path/to/adb, ET_QUEST_TELEOP=/path/to/et_quest_teleop.py,
 #                  ET_PYTHON=/path/to/python3, ET_QUEST_SERIAL=<adb serial>
+#                  ET_QUEST_AUTOVR=0  (skip the automatic VR / Passthrough start)
 #
 # Serial ports: this launcher NEVER stops or signals et_bridge.py.
 # This launcher starts et_quest_teleop.py --live by default. With --test it starts in TEST mode
@@ -543,6 +544,37 @@ open_browser() {
   return 0
 }
 
+# Start the immersive WebXR (Passthrough) session without a click in the headset.
+# Uses et_quest_autovr.py (CDP user-gesture click on #btnVR, ADB tap on the first-time
+# "immersive Erlebnisse" permission prompt). Never fatal: on failure the user can still tap in the headset.
+AUTO_VR_OK=0
+auto_vr() {
+  local helper="" candidate rc
+  AUTO_VR_OK=0
+  if [ "${ET_QUEST_AUTOVR:-1}" = 0 ]; then
+    echo "Auto-VR deaktiviert (ET_QUEST_AUTOVR=0)."
+    return 0
+  fi
+  for candidate in "$SCRIPT_DIR/et_quest_autovr.py" "$HOME/et_quest_autovr.py"; do
+    if [ -f "$candidate" ]; then helper=$candidate; break; fi
+  done
+  if [ -z "$helper" ]; then
+    warn "et_quest_autovr.py nicht gefunden; VR bitte in der Quest starten."
+    return 0
+  fi
+  find_python
+  # Give the browser a moment to load the teleop page.
+  sleep 2
+  "$PY" "$helper" --adb "$ADB" --serial "$DEV" --port "$PORT" --timeout 25 </dev/null
+  rc=$?
+  if [ "$rc" -eq 0 ]; then
+    AUTO_VR_OK=1
+  else
+    warn "VR / Passthrough konnte nicht automatisch gestartet werden (Quest schlaeft, Zertifikatswarnung oder Browser-Abfrage). Bitte in der Quest 'VR / Passthrough starten' antippen."
+  fi
+  return 0
+}
+
 start() {
   local url actual
   find_adb || { missing_adb; exit 1; }
@@ -570,9 +602,15 @@ start() {
   url="https://127.0.0.1:$PORT/"
   open_browser "$url" || die "Quest Browser konnte $url nicht öffnen. Zurücksetzen mit: $0 --stop"
 
+  auto_vr
+
   actual=$(server_mode "$PORT")
   echo "Bereit: $url ($(mode_label "$actual"))"
-  echo "Beim ersten Aufruf das lokale Zertifikat akzeptieren und in der Quest die VR-Steuerung starten."
+  if [ "$AUTO_VR_OK" -eq 1 ]; then
+    echo "VR / Passthrough wurde automatisch gestartet. Arme folgen nur, solange GRIP gehalten wird."
+  else
+    echo "Falls VR nicht automatisch gestartet ist: beim ersten Aufruf das lokale Zertifikat akzeptieren und in der Quest 'VR / Passthrough starten' antippen."
+  fi
   echo "Quest-Teleop nicht gleichzeitig mit Bridge-/Greiftests verwenden. Beenden: $0 --stop"
   if [ "$actual" != "$WANT_MODE" ]; then
     [ ! -f "$LOG" ] || tail -n 8 "$LOG" >&2
