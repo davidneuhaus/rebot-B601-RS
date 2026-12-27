@@ -556,7 +556,12 @@ class TestClosedLoopRetryAndRimGrasp(unittest.TestCase):
         _, res, _ = self._grasp("gruener Becher / green cup", self._fixed(), lambda n: 2360)
         r = res["result"]
         self.assertEqual(r["grasp_style_used"], "rim")
-        self.assertEqual(r["wrist_pitch_deg"]["table"], et_mcp_client.GRASP_RIM_PITCH_DEG)
+        # cup_v8: the rim pose holds David's taught WORLD gripper elevation; the IK
+        # wrist_pitch_deg depends on wrist radius (94.3 only at his taught wrist).
+        self.assertAlmostEqual(
+            et_mcp_client.so101_gripper_elevation_deg(r["table_ticks"]),
+            et_mcp_client.RIM_TAUGHT_GRIPPER_ELEV_DEG, delta=0.6,
+        )
         self.assertGreater(r["z_descend_m"], r["z_table_m"])
         self.assertTrue(r["grasp_detected"])
 
@@ -608,7 +613,12 @@ class TestClosedLoopRetryAndRimGrasp(unittest.TestCase):
         _, res, opens = self._grasp("Becher / cup", self._fixed(), lambda n: 2360, args={"grasp_style": "rim"})
         r = res["result"]
         self.assertEqual(r["grasp_style_used"], "rim")
-        self.assertEqual(r["wrist_pitch_deg"]["table"], et_mcp_client.GRASP_RIM_PITCH_DEG)
+        # cup_v8: the rim pose holds David's taught WORLD gripper elevation; the IK
+        # wrist_pitch_deg depends on wrist radius (94.3 only at his taught wrist).
+        self.assertAlmostEqual(
+            et_mcp_client.so101_gripper_elevation_deg(r["table_ticks"]),
+            et_mcp_client.RIM_TAUGHT_GRIPPER_ELEV_DEG, delta=0.6,
+        )
         self.assertAlmostEqual(et_mcp_client.GRASP_RIM_PITCH_DEG, 94.3)
         self.assertAlmostEqual(r["z_hover_m"], r["z_table_m"] + et_mcp_client.RIM_HOVER_ABOVE_TABLE_M, places=3)
         self.assertAlmostEqual(r["z_descend_m"], r["z_table_m"] + et_mcp_client.RIM_HEIGHT_ABOVE_TABLE_M, places=3)
@@ -1104,6 +1114,201 @@ class TestCupV6TopDownRimUpgrades(unittest.TestCase):
         r = res["result"]
         self.assertEqual(r["coarse_xy"], r["final_xy"])
         self.assertTrue(any(s.get("fallback") for s in r.get("servo_log", [])), r.get("servo_log"))
+
+
+class TestCupV8ReachPitchAndVerticalDescent(unittest.TestCase):
+    """cup_v8: taught-pose kinematics, constant taught gripper elevation, vertical descent, honest reach abort."""
+
+    TAUGHT = {1: 1755, 2: 2598, 3: 1315, 4: 3108, 5: 216, 6: 2113}
+    V7_HOVER = {1: 1777, 2: 2135, 3: 1660, 4: 3358, 5: 216}
+    V7_TABLE = {1: 1777, 2: 2608, 3: 1298, 4: 3115, 5: 216}
+
+    def setUp(self):
+        import et_body_model
+        self.model = et_body_model.get_body_model()
+        self.tmpdir = tempfile.mkdtemp(prefix="et_cupv8_")
+        self.cal_path = os.path.join(self.tmpdir, "cal.json")
+        for src in (
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), ".et_hand_eye_cal.json"),
+            os.path.expanduser("~/.et_hand_eye_cal.json"),
+        ):
+            if os.path.isfile(src):
+                shutil.copy(src, self.cal_path)
+                break
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _geom(self, ticks, length=0.11):
+        g = self.model.fk("right", ticks)
+        w = self.model.robot_to_arm("right", g.wrist)
+        cg, sg = math.cos(g.gripper_elev), math.sin(g.gripper_elev)
+        tip = (w[0] + length * cg * math.cos(g.yaw), w[1] + length * cg * math.sin(g.yaw), w[2] + length * sg)
+        return w, tip, math.degrees(g.gripper_elev)
+
+    def test_taught_pose_kinematics_and_tip_reach(self):
+        w, tip, elev = self._geom(self.TAUGHT)
+        rh = math.hypot(w[0], w[1])
+        r3 = math.sqrt(rh * rh + w[2] * w[2])
+        self.assertAlmostEqual(w[0], 0.2191, delta=0.001)
+        self.assertAlmostEqual(w[1], -0.1057, delta=0.001)
+        self.assertAlmostEqual(w[2], -0.0548, delta=0.001)
+        self.assertAlmostEqual(rh, 0.2433, delta=0.001)
+        self.assertAlmostEqual(r3, 0.2494, delta=0.001)
+        # David's taught wrist is INSIDE the rim envelope and the physical wrist reach.
+        self.assertLess(r3, et_mcp_client.RIM_REACH_R3D_MAX_M)
+        self.assertAlmostEqual(et_mcp_client.L1 + et_mcp_client.L2, 0.2509, places=4)
+        self.assertAlmostEqual(self.model._wrist_pitch_of(self.TAUGHT), 94.31, delta=0.05)
+        self.assertAlmostEqual(elev, -101.15, delta=0.05)
+        self.assertAlmostEqual(elev, et_mcp_client.RIM_TAUGHT_GRIPPER_ELEV_DEG, delta=0.01)
+        # The taught gripper leans past vertical: the 11 cm jaw tip is ~2 cm BEHIND the wrist.
+        fwd = (tip[0] - w[0]) * math.cos(math.atan2(w[1], w[0])) + (tip[1] - w[1]) * math.sin(math.atan2(w[1], w[0]))
+        self.assertLess(fwd, -0.015)
+        self.assertGreater(fwd, -0.025)
+
+        # cup_v7 reached essentially the same wrist radius as the taught pose.
+        for pose in (self.V7_HOVER, self.V7_TABLE):
+            wv, tipv, elevv = self._geom(pose)
+            self.assertAlmostEqual(math.hypot(wv[0], wv[1]), rh, delta=0.0015)
+        _, tip_table, elev_table = self._geom(self.V7_TABLE)
+        self.assertLess(math.hypot(tip_table[0] - tip[0], tip_table[1] - tip[1]), 0.010)
+        self.assertAlmostEqual(elev_table, elev, delta=1.0)
+
+        # z_hover does not shrink the horizontal limit below the rim-height limit.
+        ex = object.__new__(et_mcp_client.EtMcpExecutor)
+        lim_hover = math.sqrt(0.250 ** 2 - 0.05 ** 2)
+        lim_rim = math.sqrt(0.250 ** 2 - 0.055 ** 2)
+        self.assertGreater(lim_hover, lim_rim)
+        self.assertAlmostEqual(ex._rim_reach_limit_horiz(-0.055, 0.05), lim_rim - 0.001, places=4)
+
+    def test_pitch_78_is_not_the_taught_orientation(self):
+        # wrist_pitch_deg 78 on the taught branch tilts the gripper forward of the taught pose.
+        tk = et_mcp_client.compute_so101_ik(
+            "right", 0.2191, -0.1057, -0.0548, wrist_pitch_deg=78.0,
+            wrist_roll_deg=et_mcp_client.GRASP_RIM_ROLL_DEG, elbow_branch=-1)
+        _, _, elev = self._geom(tk)
+        self.assertGreater(elev, -90.0)
+        pitch = et_mcp_client.rim_pitch_for_elevation("right", 0.2191, -0.1057, -0.0548, -1)
+        self.assertAlmostEqual(pitch, 94.3, delta=0.2)
+
+    def _run(self, wrist_obs, stall=2262, retries=2):
+        def locate(img, target, camera):
+            if str(target).startswith("VERIFICATION QUESTION"):
+                return {"ok": True, "found": True, "note": "held", "confidence": 0.9}
+            if camera == "head":
+                return {"ok": True, "found": True, "label": target, "cx": 0.5135, "cy": 0.8505,
+                        "bbox": [0.464, 0.765, 0.563, 0.936], "confidence": 0.99}
+            if wrist_obs is None:
+                return {"ok": True, "found": False, "note": "wrist lost"}
+            return {"ok": True, "found": True, "cx": wrist_obs[0], "cy": wrist_obs[1], "confidence": 0.9}
+
+        adapter = et_mcp_client.SimHardwareAdapter(tick_sleep=0.0, locate_callback=locate)
+        adapter.read_current_units = lambda arm, sid: 1.5
+        writes = []
+        orig = adapter.write_arm_positions
+
+        def wrapped(arm, targets):
+            t = dict(targets)
+            if arm == "right" and 6 in t and t[6] <= et_mcp_client.GRIP_CLOSED_POS + 5 \
+                    and adapter.torque_limits[arm][6] <= et_mcp_client.SOFT_GRIP_TORQUE:
+                t[6] = stall
+            orig(arm, t)
+            if arm == "right":
+                writes.append(dict(adapter.arm_pos[arm]))
+        adapter.write_arm_positions = wrapped
+        ex = et_mcp_client.EtMcpExecutor(
+            adapter=adapter,
+            audit_log_path=os.path.join(self.tmpdir, "audit.jsonl"),
+            calibration_path=self.cal_path,
+            grasp_runs_dir=os.path.join(self.tmpdir, "runs"),
+        )
+        ex.hold_timeout_sec = 10.0
+        try:
+            res = ex.execute_tool("et_grasp_object", {
+                "target": "pinker Becher", "arm": "right", "max_retries": retries,
+                "verify_with_room_cam": False,
+            })
+        finally:
+            ex._cancel_watchdog()
+        self.assertTrue(res["ok"], res)
+        return res["result"], writes
+
+    def _descent_writes(self, r, writes):
+        hover = {int(k): v for k, v in r["hover_ticks"].items()}
+        table = {int(k): v for k, v in r["table_ticks"].items()}
+        i_h = next(i for i, w in enumerate(writes) if all(w.get(k) == hover[k] for k in (1, 2, 3, 4)))
+        i_t = next(i for i, w in enumerate(writes) if i > i_h and all(w.get(k) == table[k] for k in (1, 2, 3, 4)))
+        return writes[i_h:i_t + 1]
+
+    def test_constant_taught_elevation_and_vertical_descent(self):
+        if not os.path.isfile(self.cal_path):
+            self.skipTest("hand-eye calibration file not available")
+        for obs in (None, (0.446, 0.245)):
+            r, writes = self._run(obs)
+            self.assertEqual(r["grasp_style_used"], "rim")
+            path = r["attempt_logs"][0]["descent_path"]
+            self.assertGreaterEqual(len(path), 4, path)
+            self.assertEqual(path[0]["phase"], "hover")
+            self.assertEqual(path[-1]["phase"], "rim")
+            tips = []
+            for d in path:
+                w, tip, elev = self._geom(d["ticks"])
+                self.assertAlmostEqual(elev, et_mcp_client.RIM_TAUGHT_GRIPPER_ELEV_DEG, delta=0.6, msg=(obs, d))
+                tips.append(tip)
+            # Hover tips sit above the cup top and directly above the rim tips.
+            self.assertGreater(tips[0][2], tips[-1][2] + 0.08)
+            for tip in tips:
+                self.assertLess(math.hypot(tip[0] - tips[-1][0], tip[1] - tips[-1][1]), 0.003, (obs, tips))
+            zs = [d["z_m"] for d in path]
+            self.assertEqual(zs, sorted(zs, reverse=True))
+            # Every commanded servo write between hover and rim stays on the vertical tip line.
+            seg = self._descent_writes(r, writes)
+            self.assertGreater(len(seg), 10)
+            end_tip = self._geom(seg[-1])[1]
+            max_lat = 0.0
+            for w in seg:
+                _, tip, elev = self._geom(w)
+                max_lat = max(max_lat, math.hypot(tip[0] - end_tip[0], tip[1] - end_tip[1]))
+                self.assertAlmostEqual(elev, et_mcp_client.RIM_TAUGHT_GRIPPER_ELEV_DEG, delta=1.5)
+            self.assertLess(max_lat, 0.006, (obs, max_lat))
+
+    def test_rim_pose_matches_taught_ticks_at_taught_wrist(self):
+        ex = object.__new__(et_mcp_client.EtMcpExecutor)
+        ex._rim_hold_elevation = True
+        ticks, z = ex._compute_table_ticks("right", 0.2191, -0.1057, -0.0548)
+        for jid in (1, 2, 3, 4, 5):
+            self.assertLessEqual(abs(ticks[jid] - self.TAUGHT[jid]), 3, (jid, ticks))
+        self.assertEqual(ex._rim_table_branch_used, -1)
+
+    def test_honest_reach_abort_after_first_clipped_attempt(self):
+        if not os.path.isfile(self.cal_path):
+            self.skipTest("hand-eye calibration file not available")
+        r, _ = self._run((0.446, 0.245), retries=2)
+        self.assertEqual(r["attempts_used"], 1, r.get("attempt_logs"))
+        self.assertEqual(r["stage"], "retry_stopped")
+        self.assertIn("reach abort after attempt 1", r["stop_reason"])
+        abort = r["attempt_logs"][0]["reach_abort"]
+        self.assertGreater(abort["missing_cm"], 0.3)
+        self.assertIn(f"{abort['missing_cm']:.1f} cm", r["stop_reason"])
+        self.assertGreater(abort["requested_r_horiz_m"], abort["r_horiz_limit_m"])
+        self.assertTrue(r["parked_after_failure"])
+
+    def test_reachable_rim_miss_still_retries(self):
+        if not os.path.isfile(self.cal_path):
+            self.skipTest("hand-eye calibration file not available")
+        # Wrist view centred on the rim target: no clipping, so normal retries remain.
+        r, _ = self._run((et_mcp_client.RIM_WRIST_TARGET_CX, et_mcp_client.RIM_WRIST_TARGET_CY), retries=2)
+        self.assertEqual(r["attempts_used"], 3, r.get("stop_reason"))
+        self.assertFalse(any(a.get("reach_abort") for a in r["attempt_logs"]))
+
+    def test_genuinely_far_target_reports_missing_distance(self):
+        ex = object.__new__(et_mcp_client.EtMcpExecutor)
+        log = [{"reach_clipped": True, "requested_xy_m": [0.2620, -0.0900]}]
+        miss = ex._rim_honest_reach_miss(log, 0.2221, -0.0982, -0.055, 0.05)
+        self.assertIsNotNone(miss)
+        expected = (math.hypot(0.2620, -0.0900) - ex._rim_reach_limit_horiz(-0.055, 0.05)) * 100.0
+        self.assertAlmostEqual(miss["missing_cm"], round(expected, 1), places=1)
+        self.assertIsNone(ex._rim_honest_reach_miss([{"reach_clipped": False}], 0.22, -0.09, -0.055, 0.05))
 
 
 if __name__ == "__main__":

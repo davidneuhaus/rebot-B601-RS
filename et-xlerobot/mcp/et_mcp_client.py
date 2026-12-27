@@ -239,6 +239,19 @@ GRASP_RIM_PITCH_DEG = 94.3
 # gripper vertical drives ID4 past 3400. Hover therefore uses the default branch at a
 # height where the jaw tips clear a ~10-11 cm cup rim (tip z ~= -0.104 at z=0.05).
 GRASP_RIM_HOVER_PITCH_DEG = 106.0
+# cup_v8: David's taught pose has gripper elevation -101.15 deg (tips ~3 cm BEHIND the
+# wrist, not in front). wrist_pitch_deg is relative to the forearm, so holding the
+# taught wrist_pitch_deg constant while the wrist goes down rotates the gripper in the
+# world and sweeps the tips. cup_v8 instead holds the taught WORLD gripper elevation
+# through hover, wrist servoing and the straight descent; the IK wrist_pitch_deg is
+# solved per height (about 105 deg at hover z=+0.05 on the default branch, 94.3 deg at
+# the taught rim pose on the taught branch).
+RIM_TAUGHT_GRIPPER_ELEV_DEG = -101.15
+# Cartesian spacing of the straight vertical rim descent waypoints.
+RIM_DESCENT_WAYPOINT_STEP_M = 0.02
+# A clipped rim servo request this far (m) beyond the physical envelope counts as a
+# genuine reach miss; smaller overshoot is treated as alignment noise.
+RIM_REACH_ABORT_MARGIN_M = 0.003
 # Wrist z offsets above z_table_m. With the vertical gripper the jaw tips sit about
 # 0.155 m below the wrist, the same offset as at the table grasp pose, so tip height
 # above the table is ~= wrist_z - z_table_m. Hover 14.5 cm (above a 10-11 cm cup),
@@ -833,6 +846,40 @@ def compute_so101_ik(
     return ticks
 
 
+def so101_forearm_pitch_deg(ticks: Dict[int, int]) -> float:
+    """Forearm pitch from horizontal (deg, CCW = up), same tick mapping as the IK."""
+    tpr = 4096.0 / (2.0 * math.pi)
+    th1 = SO101_THETA1_HOME - (float(ticks[2]) - SO101_HOME_POS2) / tpr
+    th2 = SO101_THETA2_HOME + (float(ticks[3]) - SO101_HOME_POS3) / tpr
+    return math.degrees(th1 - th2)
+
+
+def so101_gripper_elevation_deg(ticks: Dict[int, int]) -> float:
+    """World gripper elevation (deg, -90 = straight down), identical to et_body_model."""
+    tpd = TICKS_PER_DEG
+    forearm = so101_forearm_pitch_deg(ticks)
+    wrist_pitch = (float(ticks[4]) - 2048.0) / tpd - (forearm - math.degrees(SO101_READY_FOREARM_RAD))
+    return forearm - wrist_pitch
+
+
+def rim_pitch_for_elevation(
+    arm: str,
+    x: float,
+    y: float,
+    z: float,
+    elbow_branch: int,
+    elev_deg: float = RIM_TAUGHT_GRIPPER_ELEV_DEG,
+) -> float:
+    """IK wrist_pitch_deg that puts the gripper at world elevation elev_deg at (x, y, z)."""
+    base = compute_so101_ik(
+        arm, x, y, z,
+        wrist_pitch_deg=0.0,
+        wrist_roll_deg=GRASP_RIM_ROLL_DEG,
+        elbow_branch=elbow_branch,
+    )
+    return so101_forearm_pitch_deg(base) - float(elev_deg)
+
+
 def validate_arm_ticks(arm: str, ticks: Dict[int, int]) -> None:
     for jid, val in ticks.items():
         if jid not in JOINT_LIMITS:
@@ -1189,6 +1236,48 @@ class EtMcpExecutor:
             return final
         finally:
             self._finish_move(arm, servo_ids, ok, hold_after, apply_hold_limit)
+
+    def _move_arm_synchronized(
+        self,
+        arm: str,
+        targets: Dict[int, int],
+        speed: float,
+        hold_after: bool = True,
+    ) -> Dict[int, int]:
+        """Joint move where all servos start and arrive together (straight joint-space line).
+
+        _move_arm_interpolated rate-limits every servo independently, so joints with a
+        small delta arrive early and the tool bends off the straight line between two
+        cartesian waypoints. The rim descent uses this synchronized version so the
+        gripper tips stay on the vertical line.
+        """
+        targets = {int(k): int(v) for k, v in targets.items()}
+        validate_arm_ticks(arm, targets)
+        current = {int(k): int(v) for k, v in self.adapter.read_arm_positions(arm).items()}
+        servo_ids = sorted(targets.keys())
+        start = {sid: int(current.get(sid, targets[sid])) for sid in servo_ids}
+        max_delta = max(abs(targets[sid] - start[sid]) for sid in servo_ids)
+        max_step = max(2, int(round(MAX_STEP_PER_TICK * speed)))
+        n = max(1, int(math.ceil(max_delta / float(max_step))))
+        ok = False
+        self._motion_started = True
+        self.adapter.set_torque_enable(arm, servo_ids, True)
+        try:
+            for i in range(1, n + 1):
+                if self.abort_event.is_set():
+                    raise InterruptedError("Motion aborted by et_stop")
+                frac = i / float(n)
+                cmd = {sid: int(round(start[sid] + (targets[sid] - start[sid]) * frac)) for sid in servo_ids}
+                self.adapter.write_arm_positions(arm, cmd)
+                if i < n:
+                    sleep_s = self._tick_sleep_sec()
+                    if sleep_s > 0:
+                        if self.abort_event.wait(sleep_s):
+                            raise InterruptedError("Motion aborted by et_stop")
+            ok = True
+            return self.adapter.read_arm_positions(arm)
+        finally:
+            self._finish_move(arm, servo_ids, ok, hold_after, True)
 
     def _move_head_interpolated(
         self,
@@ -1703,6 +1792,8 @@ class EtMcpExecutor:
     ) -> Tuple[Dict[int, int], float]:
         """Compute table-descent IK ticks strictly preserving z_table_m within WORKSPACE_R_MAX
         so visual servoing never trades away grasp depth for horizontal overshoot."""
+        if getattr(self, "_rim_hold_elevation", False) and float(z_table_m) > -0.15:
+            return self._compute_rim_table_ticks(arm, x, y, z_table_m)
         ticks = compute_so101_ik(
             arm, x, y, z_table_m,
             wrist_pitch_deg=getattr(self, "_grasp_table_pitch", GRASP_TABLE_PITCH_DEG),
@@ -1716,6 +1807,8 @@ class EtMcpExecutor:
         self, arm: str, x: float, y: float, z_hover_m: float, z_floor_m: float
     ) -> Tuple[Dict[int, int], float, Optional[float]]:
         """Compute hover IK ticks, stepping hover z downward if needed to stay inside [R_MIN, R_MAX]."""
+        if getattr(self, "_rim_hold_elevation", False):
+            return self._compute_rim_hover_ticks(arm, x, y, z_hover_m, z_floor_m)
         try:
             ticks = compute_so101_ik(
                 arm, x, y, z_hover_m,
@@ -1740,6 +1833,106 @@ class EtMcpExecutor:
                 except SafetyViolation:
                     z_try -= 0.01
             raise
+
+    def _compute_rim_table_ticks(
+        self, arm: str, x: float, y: float, z_rim: float
+    ) -> Tuple[Dict[int, int], float]:
+        """Rim grasp ticks holding David's taught world gripper elevation (-101.15 deg).
+
+        Prefers the taught elbow branch (-1), which reproduces David's taught ticks at
+        his taught wrist position. Where that branch cannot hold the elevation within
+        J4 <= 3400, the default branch (+1) reaches the same wrist with the same
+        gripper elevation, so the jaw tips land in the same place.
+        """
+        last: Optional[Exception] = None
+        for branch in (-1, 1):
+            try:
+                pitch = rim_pitch_for_elevation(arm, x, y, z_rim, branch)
+                ticks = compute_so101_ik(
+                    arm, x, y, z_rim,
+                    wrist_pitch_deg=pitch,
+                    wrist_roll_deg=GRASP_RIM_ROLL_DEG,
+                    elbow_branch=branch,
+                )
+                validate_arm_ticks(arm, ticks)
+                self._grasp_table_pitch = round(pitch, 2)
+                self._rim_table_pitch_used = round(pitch, 2)
+                self._rim_table_branch_used = branch
+                return ticks, round(z_rim, 4)
+            except SafetyViolation as exc:
+                last = exc
+        assert last is not None
+        raise last
+
+    def _rim_hover_pitch(self, arm: str, x: float, y: float, z: float) -> float:
+        """Hover wrist_pitch_deg on the default branch holding the taught gripper elevation."""
+        try:
+            return rim_pitch_for_elevation(arm, x, y, z, 1)
+        except SafetyViolation:
+            return GRASP_RIM_HOVER_PITCH_DEG
+
+    def _compute_rim_hover_ticks(
+        self, arm: str, x: float, y: float, z_hover_m: float, z_floor_m: float
+    ) -> Tuple[Dict[int, int], float, Optional[float]]:
+        """Rim hover on the default elbow branch with the taught world gripper elevation."""
+        def solve(z: float) -> Dict[int, int]:
+            pitch = rim_pitch_for_elevation(arm, x, y, z, 1)
+            ticks = compute_so101_ik(
+                arm, x, y, z,
+                wrist_pitch_deg=pitch,
+                wrist_roll_deg=GRASP_RIM_ROLL_DEG,
+                elbow_branch=1,
+            )
+            validate_arm_ticks(arm, ticks)
+            self._rim_hover_pitch_used = round(pitch, 2)
+            return ticks
+
+        try:
+            return solve(z_hover_m), round(z_hover_m, 4), None
+        except SafetyViolation:
+            z_try = z_hover_m - 0.01
+            while z_try >= z_floor_m + 0.03 - 1e-9:
+                try:
+                    return solve(z_try), round(z_try, 4), round(z_try, 4)
+                except SafetyViolation:
+                    z_try -= 0.01
+            raise
+
+    def _rim_descent_waypoints(
+        self, arm: str, x: float, y: float, z_hover_m: float, z_descend_m: float
+    ) -> List[Dict[str, Any]]:
+        """Straight vertical rim descent at constant taught gripper elevation.
+
+        Waypoints keep the wrist at (x, y) on the default elbow branch and only lower z.
+        The taught elbow branch (-1) cannot hold the taught elevation above about
+        z=-0.025 m (J4 would exceed 3400), so the branch change to David's taught pose
+        happens only at the rim height, where both branches give the same wrist and tip.
+        """
+        out: List[Dict[str, Any]] = []
+        span = float(z_hover_m) - float(z_descend_m)
+        if span <= 0.005:
+            return out
+        n = max(1, int(math.ceil(span / RIM_DESCENT_WAYPOINT_STEP_M)))
+        for i in range(1, n):
+            z = round(z_hover_m - span * i / n, 4)
+            try:
+                pitch = rim_pitch_for_elevation(arm, x, y, z, 1)
+                ticks = compute_so101_ik(
+                    arm, x, y, z,
+                    wrist_pitch_deg=pitch,
+                    wrist_roll_deg=GRASP_RIM_ROLL_DEG,
+                    elbow_branch=1,
+                )
+                validate_arm_ticks(arm, ticks)
+            except SafetyViolation:
+                continue
+            out.append({
+                "z_m": z,
+                "wrist_pitch_deg": round(pitch, 2),
+                "gripper_elev_deg": round(so101_gripper_elevation_deg(ticks), 2),
+                "ticks": ticks,
+            })
+        return out
 
     def _open_gripper_wide(self, arm: str, open_tick: Optional[int] = None) -> int:
         """Open gripper to open_tick (default GRIPPER_OPEN_TICK) and wait until it gets there.
@@ -1941,9 +2134,17 @@ class EtMcpExecutor:
             dx, dy = rim_topdown_wrist_delta(w_cx, w_cy)
             cand_x = round(cur_x + dx, 4)
             cand_y = round(cur_y + dy, 4)
+            req_x, req_y = cand_x, cand_y
             cand_x, cand_y, reach_clipped = self._clip_rim_servo_xy(
                 cur_x, cur_y, cand_x, cand_y, z_descend_m, z_hover_m
             )
+            clip_info: Dict[str, Any] = {}
+            if reach_clipped:
+                clip_info = {
+                    "requested_xy_m": [req_x, req_y],
+                    "requested_r_horiz_m": round(math.hypot(req_x, req_y), 4),
+                    "r_horiz_limit_m": round(self._rim_reach_limit_horiz(z_descend_m, z_hover_m), 4),
+                }
             dx = round(cand_x - cur_x, 4)
             dy = round(cand_y - cur_y, 4)
             if math.hypot(dx, dy) < 0.0015:
@@ -1952,6 +2153,7 @@ class EtMcpExecutor:
                     "reach_clipped": reach_clipped, "delta_xy_m": [dx, dy],
                     "xy_m": [round(cur_x, 4), round(cur_y, 4)], "moved": False,
                     "mode": "rim_topdown", "note": "step clipped to rim reach limit",
+                    **clip_info,
                 })
                 break
             try:
@@ -1986,7 +2188,8 @@ class EtMcpExecutor:
                 "xy_m": [round(cur_x, 4), round(cur_y, 4)],
                 "reach_clipped": reach_clipped, "moved": True, "mode": "rim_topdown",
                 "target_cx": RIM_WRIST_TARGET_CX, "target_cy": RIM_WRIST_TARGET_CY,
-                "hover_pitch_deg": hover_pitch,
+                "hover_pitch_deg": getattr(self, "_rim_hover_pitch_used", None) or hover_pitch,
+                **clip_info,
             })
         return cur_x, cur_y, centered, log
 
@@ -2032,6 +2235,44 @@ class EtMcpExecutor:
             "r_horiz_limit_m": round(rh_lim, 4),
         })
         return nx, ny, info
+
+    def _rim_honest_reach_miss(
+        self,
+        servo_log: List[Dict[str, Any]],
+        cur_x: float,
+        cur_y: float,
+        z_rim: float,
+        z_hover: float,
+    ) -> Optional[Dict[str, Any]]:
+        """Detect a rim attempt whose wrist alignment was clipped beyond physical reach.
+
+        Returns None when the requested alignment was reachable (then normal retries
+        apply). Otherwise returns the missing distance so the caller can stop after
+        attempt 1 instead of repeating blind misses.
+        """
+        clipped = [s for s in servo_log if s.get("reach_clipped") and s.get("requested_xy_m")]
+        if not clipped:
+            return None
+        req = clipped[-1]["requested_xy_m"]
+        req_rh = math.hypot(float(req[0]), float(req[1]))
+        lim = self._rim_reach_limit_horiz(z_rim, z_hover)
+        missing = req_rh - lim
+        if missing <= RIM_REACH_ABORT_MARGIN_M:
+            return None
+        achieved_rh = math.hypot(cur_x, cur_y)
+        return {
+            "requested_xy_m": [round(float(req[0]), 4), round(float(req[1]), 4)],
+            "requested_r_horiz_m": round(req_rh, 4),
+            "achieved_r_horiz_m": round(achieved_rh, 4),
+            "r_horiz_limit_m": round(lim, 4),
+            "missing_cm": round(missing * 100.0, 1),
+            "message": (
+                f"reach abort after attempt 1: wrist alignment requested r_horiz {req_rh:.4f} m, "
+                f"physical rim envelope allows {lim:.4f} m (achieved {achieved_rh:.4f} m); "
+                f"the requested wrist position is {missing * 100.0:.1f} cm beyond the envelope. "
+                f"Stopped after attempt 1 instead of blind retries."
+            ),
+        }
 
     def _rim_target_xy(self, x: float, y: float) -> Tuple[float, float]:
         """Shift the grasp point from the cup center toward the near rim (toward the arm base)
@@ -2134,6 +2375,8 @@ class EtMcpExecutor:
                 self._grasp_table_elbow = 1
             self._grasp_hover_pitch = hover_pitch
             self._grasp_table_pitch = table_pitch
+            self._rim_hold_elevation = style == "rim"
+            self._rim_hover_pitch_used = None
             z_hover_m = z_hover_default
             if style == "rim":
                 z_hover_m = min(WORKSPACE_Z_MAX - 0.01, z_table_m + RIM_HOVER_ABOVE_TABLE_M)
@@ -2286,6 +2529,7 @@ class EtMcpExecutor:
                     except SafetyViolation:
                         self._grasp_table_elbow = 1
                         self._grasp_table_pitch = GRASP_TABLE_PITCH_DEG
+                        self._rim_hold_elevation = False
                         table_ticks, z_descend_m = self._compute_table_ticks(chosen_arm, coarse_x, coarse_y, z_table_m)
                         rim_shift = {"fallback": "rim pose unreachable, side geometry", "parallax": parallax_info}
             else:
@@ -2461,20 +2705,43 @@ class EtMcpExecutor:
             wrist_servo_sec = round(time.monotonic() - _t_servo, 3)
             _t_desc = time.monotonic()
 
-            # Step 4: Clean 2-step vertical descent (hover -> mid -> z_descend), soft-grip, verify, lift
-            z_mid = round((z_hover_m + z_descend_m) / 2.0, 4)
-            pitch_mid = round((hover_pitch + table_pitch) / 2.0, 1)
-            try:
-                mid_ticks = compute_so101_ik(
-                    chosen_arm, cur_x, cur_y, z_mid,
-                    wrist_pitch_deg=pitch_mid,
-                    wrist_roll_deg=getattr(self, "_grasp_hover_roll", GRASP_WRIST_ROLL_DEG),
-                    elbow_branch=getattr(self, "_grasp_hover_elbow", 1),
-                )
-                validate_arm_ticks(chosen_arm, mid_ticks)
-                self._move_arm_interpolated(chosen_arm, mid_ticks, speed=0.35, hold_after=True)
-            except SafetyViolation:
-                pass
+            # Step 4: vertical descent, soft-grip, verify, lift
+            descent_path: List[Dict[str, Any]] = []
+            rim_vertical = style == "rim" and getattr(self, "_rim_hold_elevation", False)
+            if rim_vertical:
+                # cup_v8: straight vertical descent at the constant taught gripper
+                # elevation. cup_v7 went hover (106 deg) -> mid (100.2 deg) -> rim and
+                # switched elbow branch mid-descent, sweeping the tips ~2-3 cm back.
+                try:
+                    hover_now = self.adapter.read_arm_positions(chosen_arm)
+                    descent_path.append({
+                        "z_m": round(z_hover_m, 4),
+                        "gripper_elev_deg": round(so101_gripper_elevation_deg(hover_now), 2),
+                        "ticks": {int(k): int(v) for k, v in hover_now.items() if int(k) in (1, 2, 3, 4, 5)},
+                        "phase": "hover",
+                    })
+                except Exception:
+                    pass
+                for wp in self._rim_descent_waypoints(chosen_arm, cur_x, cur_y, z_hover_m, z_descend_m):
+                    if self.abort_event.is_set():
+                        raise InterruptedError("Grasp aborted by et_stop during descent.")
+                    self._move_arm_synchronized(chosen_arm, wp["ticks"], speed=0.30, hold_after=True)
+                    descent_path.append({**wp, "phase": "descent"})
+            else:
+                # Side grasp: 2-step vertical descent (hover -> mid -> z_descend)
+                z_mid = round((z_hover_m + z_descend_m) / 2.0, 4)
+                pitch_mid = round((hover_pitch + table_pitch) / 2.0, 1)
+                try:
+                    mid_ticks = compute_so101_ik(
+                        chosen_arm, cur_x, cur_y, z_mid,
+                        wrist_pitch_deg=pitch_mid,
+                        wrist_roll_deg=getattr(self, "_grasp_hover_roll", GRASP_WRIST_ROLL_DEG),
+                        elbow_branch=getattr(self, "_grasp_hover_elbow", 1),
+                    )
+                    validate_arm_ticks(chosen_arm, mid_ticks)
+                    self._move_arm_interpolated(chosen_arm, mid_ticks, speed=0.35, hold_after=True)
+                except SafetyViolation:
+                    pass
             # Keep the jaws wide open through descent; re-command if they sagged.
             try:
                 now6 = int(self.adapter.read_arm_positions(chosen_arm).get(6, open_tick_target))
@@ -2484,7 +2751,19 @@ class EtMcpExecutor:
                 raise
             except Exception:
                 pass
-            self._move_arm_interpolated(chosen_arm, table_ticks, speed=0.30, hold_after=True)
+            if rim_vertical:
+                self._move_arm_synchronized(chosen_arm, table_ticks, speed=0.30, hold_after=True)
+            else:
+                self._move_arm_interpolated(chosen_arm, table_ticks, speed=0.30, hold_after=True)
+            if rim_vertical:
+                descent_path.append({
+                    "z_m": round(z_descend_m, 4),
+                    "wrist_pitch_deg": round(float(getattr(self, "_rim_table_pitch_used", None) or table_pitch), 2),
+                    "elbow_branch": getattr(self, "_rim_table_branch_used", None),
+                    "gripper_elev_deg": round(so101_gripper_elevation_deg(table_ticks), 2),
+                    "ticks": {int(k): int(v) for k, v in table_ticks.items()},
+                    "phase": "rim",
+                })
             try:
                 d_snap = self.adapter.snap(wrist_cam)
                 saved_images[prefix + "wrist_at_descent"] = self._save_run_image(run_dir, prefix + "wrist_at_descent.jpg", d_snap)
@@ -2558,7 +2837,12 @@ class EtMcpExecutor:
                 "final_xy": [round(cur_x, 4), round(cur_y, 4)],
                 "z_descend_m": z_descend_m,
                 "z_hover_m": round(z_hover_m, 4),
-                "wrist_pitch_deg": {"hover": hover_pitch, "table": table_pitch},
+                "wrist_pitch_deg": {
+                    "hover": (self._rim_hover_pitch_used if style == "rim" and getattr(self, "_rim_hover_pitch_used", None) is not None else hover_pitch),
+                    "table": (getattr(self, "_rim_table_pitch_used", None) if style == "rim" and getattr(self, "_rim_hold_elevation", False) and getattr(self, "_rim_table_pitch_used", None) is not None else table_pitch),
+                },
+                "descent_path": descent_path if rim_vertical else None,
+                "servo_log": list(servo_log),
                 "gripper_open_tick": gripper_open_tick,
                 "gripper_final_tick": grip_tick,
                 "gripper_current_ma": current_ma,
@@ -2606,7 +2890,10 @@ class EtMcpExecutor:
                 "head_pose_source": self.calibration.head_pose_source,
                 "head_lock_ok": head_lock_ok,
                 "head_lock_attempts": head_lock_attempts,
-                "wrist_pitch_deg": {"hover": hover_pitch, "table": table_pitch},
+                "wrist_pitch_deg": {
+                    "hover": (self._rim_hover_pitch_used if style == "rim" and getattr(self, "_rim_hover_pitch_used", None) is not None else hover_pitch),
+                    "table": (getattr(self, "_rim_table_pitch_used", None) if style == "rim" and getattr(self, "_rim_hold_elevation", False) and getattr(self, "_rim_table_pitch_used", None) is not None else table_pitch),
+                },
                 "wrist_roll_deg": getattr(self, "_grasp_roll", GRASP_WRIST_ROLL_DEG),
                 "hover_ticks": hover_ticks,
                 "table_ticks": table_ticks,
@@ -2619,6 +2906,13 @@ class EtMcpExecutor:
                 break
             if self.abort_event.is_set():
                 raise InterruptedError("Grasp aborted by et_stop after empty close.")
+            if style == "rim" and attempt == 1 and attempt <= max_retries:
+                reach_miss = self._rim_honest_reach_miss(servo_log, cur_x, cur_y, z_descend_m, z_hover_m)
+                if reach_miss is not None:
+                    stop_reason = reach_miss["message"]
+                    attempt_logs[-1]["reach_abort"] = reach_miss
+                    retry_reasons.append(f"attempt {attempt}: {grasp_reason}")
+                    break
             if attempt <= max_retries:
                 retry_reasons.append(f"attempt {attempt}: {grasp_reason}")
                 # Release, open wide and retract to the ready/observe pose so the head camera
