@@ -269,13 +269,13 @@ RIM_REACH_ABORT_MARGIN_M = 0.003
 # above the table is ~= wrist_z - z_table_m. Hover 14.5 cm (above a 10-11 cm cup),
 # rim grasp 9.0 cm above the table.
 # Taught grasp wrist z = -0.0548 m = z_table_m + 0.162 m.
-RIM_HEIGHT_ABOVE_TABLE_M = 0.227  # cup_v26e: wrist z=+0.010 m; jaw tips only ~3-4 cm below the cup rim
+RIM_HEIGHT_ABOVE_TABLE_M = 0.197  # cup_v26f: wrist z=-0.020 m; 3 cm lower than cup_v26e per David
 # z_table_m + 0.267 m = +0.050 m, high enough that vertical jaw tips clear the cup rim.
 # z=-0.010 leaves the tips near z=-0.166, still below a 10 cm rim.
 # cup_v26c: the jaw tip is 0.157 m from the wrist. At the old hover z=0 the tip was
 # as low as z=-0.157, below a 10-11 cm cup rim (z=-0.117..-0.107).
 # New hover z=+0.080 puts even a vertical tip ~3 cm above an 11 cm cup.
-CUP_GRASP_VERSION = "cup_v26e"
+CUP_GRASP_VERSION = "cup_v26f"
 RIM_HOVER_ABOVE_TABLE_M = 0.297  # z_table -0.217 + 0.297 = hover z +0.080
 # Tall-cup parallax: the visible cup body sits lower in the head image than the
 # table-plane projection of the taught grasp. Ground the rim target above the bbox top.
@@ -413,7 +413,8 @@ CUP_V25_PLACE_Y_M = -0.095
 # Set-down is fully compensated (+6 cm). Transit/above/retreat are raised as far as
 # the vertical wrist allows with J4 margin; horizontal placement coordinates are unchanged.
 CUP_V25_ABOVE_Z_M = 0.128
-CUP_V25_SET_DOWN_Z_M = 0.088
+# cup_v26f: grasp is 3 cm lower; lower only the set-down by 3 cm and keep high transit/retreat.
+CUP_V25_SET_DOWN_Z_M = 0.058
 CUP_V25_RETREAT_Z_M = 0.128
 CUP_V25_PLACE_ELEV_DEG = -90.0
 CUP_V25_PLACE_TARGETS = ("cupholder",)
@@ -481,7 +482,7 @@ RIM_HOVER_Z_M = 0.080
 # Far cup: vertical wrist at r=0.25 m and z=-0.055 m has r_3d 0.256 m > 0.2505 m.
 # Raise the rim wrist to -0.010 m so r_3d stays inside the workspace.
 RIM_FAR_DESCEND_R_M = 0.245
-RIM_FAR_DESCEND_Z_M = 0.0
+RIM_FAR_DESCEND_Z_M = -0.020
 # Wrist-camera snap (bridge helper timeout 10 s) failed transiently on cup_v8
 # attempts 1-2. Retry with a short backoff before falling back.
 CAM_SNAP_RETRIES = 2
@@ -4089,13 +4090,34 @@ class EtMcpExecutor:
                 break
             if self.abort_event.is_set():
                 raise InterruptedError("Grasp aborted by et_stop after empty close.")
-            if style == "rim" and attempt == 1 and attempt <= max_retries:
+            if style == "rim" and attempt <= max_retries:
                 reach_miss = self._rim_honest_reach_miss(servo_log, cur_x, cur_y, z_descend_m, z_hover_m)
                 if reach_miss is not None:
-                    stop_reason = reach_miss["message"]
-                    attempt_logs[-1]["reach_abort"] = reach_miss
-                    retry_reasons.append(f"attempt {attempt}: {grasp_reason}")
-                    break
+                    # cup_v26f: wrist alignment hitting the reach limit does not prove the
+                    # cup itself is unreachable. Retract and re-detect with the head camera
+                    # when that camera placed the cup inside the reachable envelope.
+                    head_reach = (rim_shift or {}).get("reach") or {}
+                    head_r = math.hypot(float(coarse_x), float(coarse_y))
+                    head_reachable = (
+                        not head_reach.get("pulled")
+                        and not head_reach.get("refused")
+                        and head_r <= self._rim_reach_limit_horiz(z_descend_m, z_hover_m)
+                    )
+                    if head_reachable:
+                        reach_miss = dict(reach_miss)
+                        reach_miss["message"] = (
+                            f"wrist alignment reached the rim reach limit on attempt {attempt}; "
+                            "retrying with a fresh head-camera detection."
+                        )
+                        reach_miss["retry_with_fresh_head_detection"] = True
+                        attempt_logs[-1]["reach_retry"] = reach_miss
+                    else:
+                        stop_reason = reach_miss["message"].replace(
+                            "reach abort after attempt 1", f"reach abort after attempt {attempt}"
+                        )
+                        attempt_logs[-1]["reach_abort"] = reach_miss
+                        retry_reasons.append(f"attempt {attempt}: {grasp_reason}")
+                        break
             if attempt <= max_retries:
                 retry_reasons.append(f"attempt {attempt}: {grasp_reason}")
                 # Release, open wide and retract to the ready/observe pose so the head camera

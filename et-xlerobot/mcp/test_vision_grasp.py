@@ -1168,7 +1168,7 @@ class TestCupV6TopDownRimUpgrades(unittest.TestCase):
                     self.assertNotIn("retry_kept_previous", reach)
                     if i:
                         self.assertIn("retry_fresh_head_detection", reach)
-                    self.assertAlmostEqual(log["z_descend_m"], 0.010, places=4)
+                    self.assertAlmostEqual(log["z_descend_m"], -0.020, places=4)
 
     def test_wrist_not_found_falls_back(self):
         def locate(img, target, camera):
@@ -1376,17 +1376,29 @@ class TestCupV8ReachPitchAndVerticalDescent(unittest.TestCase):
     def test_honest_reach_abort_after_first_clipped_attempt(self):
         if not os.path.isfile(self.cal_path):
             self.skipTest("hand-eye calibration file not available")
-        # cup_v17: after the lateral bias and the J5=928 wrist matrix, (0.446, 0.245)
-        # no longer clips on attempt 1. (0.2, 0.05) requests a wrist position beyond
-        # the rim envelope on attempt 1, which is the honest-abort case.
+        # The head camera sees a reachable cup, but wrist alignment requests a point
+        # beyond the rim envelope. Retry from fresh head detections, within the retry limit.
         r, _ = self._run((0.2, 0.05), retries=2)
-        self.assertEqual(r["attempts_used"], 1, r.get("attempt_logs"))
-        self.assertEqual(r["stage"], "retry_stopped")
+        self.assertEqual(r["attempts_used"], 3, r.get("attempt_logs"))
+        retry = r["attempt_logs"][0]["reach_retry"]
+        self.assertGreater(retry["missing_cm"], 0.3)
+        self.assertTrue(retry["retry_with_fresh_head_detection"])
+        self.assertGreater(retry["requested_r_horiz_m"], retry["r_horiz_limit_m"])
+        for log in r["attempt_logs"][1:]:
+            self.assertIn("retry_fresh_head_detection", log["rim_shift"]["reach"])
+        self.assertTrue(r["parked_after_failure"])
+
+    def test_unreachable_head_target_stops_after_clipped_attempt(self):
+        if not os.path.isfile(self.cal_path):
+            self.skipTest("hand-eye calibration file not available")
+        m = et_mcp_client
+        def project(*args, **kwargs):
+            return 0.30, -m.RIM_HEAD_LATERAL_BIAS_M, {"used": True}
+        with unittest.mock.patch.object(m.EtMcpExecutor, "_tall_object_table_xy", side_effect=project):
+            r, _ = self._run((0.2, 0.05), retries=2)
+        self.assertEqual(r["attempts_used"], 1, r)
+        self.assertEqual(r["stage"], "retry_stopped", r)
         self.assertIn("reach abort after attempt 1", r["stop_reason"])
-        abort = r["attempt_logs"][0]["reach_abort"]
-        self.assertGreater(abort["missing_cm"], 0.3)
-        self.assertIn(f"{abort['missing_cm']:.1f} cm", r["stop_reason"])
-        self.assertGreater(abort["requested_r_horiz_m"], abort["r_horiz_limit_m"])
         self.assertTrue(r["parked_after_failure"])
 
     def test_reachable_rim_miss_still_retries(self):
