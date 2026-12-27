@@ -252,11 +252,13 @@ RIM_HOVER_ABOVE_TABLE_M = 0.267
 # head image (bottom clipped by the frame) to (0.246, -0.098), r_horiz 0.265 m.
 # 0.40 keeps cup_v3 and cup_v4 inside the reachable rim band (~0.21-0.235 m).
 RIM_PARALLAX_ABOVE_TOP_FRAC = 0.40
+# cup_v5: limit the upward parallax shift when the detected bbox sits too high.
+RIM_PARALLAX_MIN_CY = 0.67
 # Rim reach envelope: 3D reach of the wrist at z_rim and z_hover must stay <= 0.245 m.
 RIM_REACH_R3D_MAX_M = 0.245
 # Mild overshoot (parallax / homography) up to this horizontal radius is pulled inward;
 # anything farther is genuinely out of reach and stays refused.
-RIM_PULL_IN_MAX_HORIZ_M = 0.29
+RIM_PULL_IN_MAX_HORIZ_M = 0.36
 GRIPPER_OPEN_SETTLE_SEC = 1.2
 RIM_RADIAL_OFFSET_M = 0.028
 
@@ -1627,6 +1629,13 @@ class EtMcpExecutor:
         cy_g = y1 - RIM_PARALLAX_ABOVE_TOP_FRAC * (y2 - y1)
         cy_g = max(0.0, min(1.0, cy_g))
         x, y, _ = self.calibration.image_to_table(cx, cy_g)
+        if cy_g < RIM_PARALLAX_MIN_CY:
+            # Correct only mild overshoot; preserve the original projection of far targets
+            # so the reach check still refuses them.
+            if (x > 0.02 and abs(y) < 0.22
+                    and math.hypot(x, y) <= RIM_PULL_IN_MAX_HORIZ_M):
+                cy_g = RIM_PARALLAX_MIN_CY
+                x, y, _ = self.calibration.image_to_table(cx, cy_g)
         info = {
             "used": True,
             "cx": round(cx, 4),
@@ -1775,7 +1784,7 @@ class EtMcpExecutor:
         }
         if rh < 1e-6 or (r3_rim <= lim and r3_hover <= lim):
             return x, y, info
-        if rh > RIM_PULL_IN_MAX_HORIZ_M or x <= 0.02:
+        if rh > RIM_PULL_IN_MAX_HORIZ_M or x <= 0.02 or abs(y) >= 0.22:
             info["refused"] = True
             return x, y, info
         rh_lim = min(
@@ -1971,7 +1980,7 @@ class EtMcpExecutor:
                 _rh = math.hypot(coarse_x, coarse_y)
                 _rl = math.sqrt(max(0.0, WORKSPACE_R_MAX * WORKSPACE_R_MAX - reach_z * reach_z)) * 0.92
                 _rh_max = RIM_PULL_IN_MAX_HORIZ_M if style == "rim" else 0.25
-                pull_possible = _rh > 1e-6 and _rl > 0.04 and _rh <= _rh_max and (style != "rim" or coarse_x > 0.02)
+                pull_possible = _rh > 1e-6 and _rl > 0.04 and _rh <= _rh_max and (style != "rim" or (coarse_x > 0.02 and abs(coarse_y) < 0.22))
             if attempt > 1 and located_r3 > WORKSPACE_R_MAX and not pull_possible:
                 stop_reason = (
                     f"target moved outside safe reach on attempt {attempt}: "
@@ -1994,7 +2003,7 @@ class EtMcpExecutor:
             rim_reach = None
             if style == "rim":
                 # Rim: judge reach at the rim/hover wrist heights and pull mild overshoot
-                # (r_horiz <= 0.29 m, in front of E.T.) onto the reachable rim envelope.
+                # (r_horiz <= 0.36 m, in front of E.T.) onto the reachable rim envelope.
                 _z_rim_pre = round(min(z_table_m + RIM_HEIGHT_ABOVE_TABLE_M, z_hover_m - 0.03), 4)
                 coarse_x, coarse_y, rim_reach = self._clamp_rim_reach_xy(
                     coarse_x, coarse_y, _z_rim_pre, z_hover_m

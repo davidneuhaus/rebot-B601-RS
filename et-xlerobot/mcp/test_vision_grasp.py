@@ -848,7 +848,7 @@ class TestCupV4RimReachRefusal(unittest.TestCase):
     def test_far_rim_target_is_still_refused(self):
         import math
         ux, uy = 0.246 / 0.2648, -0.098 / 0.2648
-        for rh in (0.30, 0.33):
+        for rh in (0.37, 0.38):
             x, y, reach = self.ex._clamp_rim_reach_xy(rh * ux, rh * uy, self.z_rim, self.z_hover)
             self.assertFalse(reach["pulled"], reach)
             self.assertTrue(reach.get("refused"), reach)
@@ -858,6 +858,37 @@ class TestCupV4RimReachRefusal(unittest.TestCase):
                     "right", x, y, self.z_rim,
                     wrist_pitch_deg=et_mcp_client.GRASP_RIM_PITCH_DEG,
                     wrist_roll_deg=et_mcp_client.GRASP_RIM_ROLL_DEG, elbow_branch=-1)
+
+    def test_cup_v5_high_bbox_grounds_and_solves_hover_and_rim(self):
+        import math
+        if not self.cal.calibrated:
+            self.skipTest("hand-eye calibration file not available")
+        bbox = [0.47, 0.67, 0.57, 0.87]
+        x, y, info = self.ex._tall_object_table_xy({"bbox": bbox}, 0.52, 0.77)
+        self.assertTrue(info["used"])
+        self.assertAlmostEqual(info["cy_ground"], 0.67, places=4)
+        x, y, reach = self.ex._clamp_rim_reach_xy(x, y, self.z_rim, self.z_hover)
+        self.assertFalse(reach.get("refused", False), reach)
+        self.assertLessEqual(math.hypot(x, y), 0.2385, (x, y, reach))
+        self.assertLess(y, 0.0)
+        self._assert_rim_ik_ok(x, y)
+
+        # The actual point refused during cup_v5 is now pulled onto the same envelope.
+        x, y, reach = self.ex._clamp_rim_reach_xy(0.301, -0.107, self.z_rim, self.z_hover)
+        self.assertTrue(reach["pulled"], reach)
+        self.assertLessEqual(math.hypot(x, y), 0.2385)
+        self._assert_rim_ik_ok(x, y)
+
+    def test_lateral_and_far_image_rim_targets_are_still_refused(self):
+        for y in (-0.22, 0.22):
+            x2, y2, reach = self.ex._clamp_rim_reach_xy(0.20, y, self.z_rim, self.z_hover)
+            self.assertFalse(reach["pulled"], reach)
+            self.assertTrue(reach.get("refused"), reach)
+            self.assertEqual((x2, y2), (0.20, y))
+        if self.cal.calibrated:
+            _, _, reach, _ = self._ground([0.47, 0.40, 0.57, 0.60], 0.52)
+            self.assertFalse(reach["pulled"], reach)
+            self.assertTrue(reach.get("refused"), reach)
 
     def _sim_grasp(self, bbox, cx, cy):
         def locate(img, target, camera):
