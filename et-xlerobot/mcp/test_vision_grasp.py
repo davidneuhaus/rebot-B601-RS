@@ -1060,7 +1060,7 @@ class TestCupV6TopDownRimUpgrades(unittest.TestCase):
         return res, opens
 
     def test_narrow_rim_open_tick_vs_side(self):
-        self.assertEqual(et_mcp_client.RIM_GRIPPER_OPEN_TICK, 2800)
+        self.assertEqual(et_mcp_client.RIM_GRIPPER_OPEN_TICK, 2700)
         self.assertEqual(et_mcp_client.GRIPPER_OPEN_TICK, 3180)
 
         def locate_rim(img, target, camera):
@@ -1075,8 +1075,8 @@ class TestCupV6TopDownRimUpgrades(unittest.TestCase):
         self.assertTrue(res["ok"], res)
         r = res["result"]
         self.assertEqual(r["grasp_style_used"], "rim")
-        self.assertEqual(r["gripper_open_target_tick"], 2800)
-        self.assertIn(2800, opens)
+        self.assertEqual(r["gripper_open_target_tick"], 2700)
+        self.assertIn(2700, opens)
         self.assertNotIn(3180, opens)
         moved = [s for s in r.get("servo_log", []) if s.get("moved")]
         self.assertTrue(moved, r.get("servo_log"))
@@ -1093,6 +1093,42 @@ class TestCupV6TopDownRimUpgrades(unittest.TestCase):
         self.assertEqual(res["result"]["grasp_style_used"], "side")
         self.assertEqual(res["result"]["gripper_open_target_tick"], 3180)
         self.assertIn(3180, opens)
+
+    def test_cup_v26d_left_only_inward_shift(self):
+        m = et_mcp_client
+
+        def locate(img, target, camera):
+            if str(target).startswith("VERIFICATION QUESTION"):
+                return {"ok": True, "found": True, "note": "held", "cx": 0.5, "cy": 0.5, "confidence": 0.99}
+            if camera == "head":
+                return {"ok": True, "found": True, "label": "pinker Becher", "cx": 0.268, "cy": 0.928,
+                        "bbox": [0.232, 0.857, 0.304, 0.999], "confidence": 0.99}
+            return {"ok": True, "found": False, "confidence": 0.0}
+
+        def run(arm):
+            raw_y = -0.145 if arm == "left" else 0.050
+            with unittest.mock.patch.object(m.EtMcpExecutor, "_tall_object_table_xy",
+                                            return_value=(0.1709, raw_y, {"used": True})):
+                res, opens = self._run(locate, lambda n: 2360,
+                                       args={"arm": arm, "grasp_style": "rim", "max_retries": 0, "max_servo_steps": 0})
+            self.assertTrue(res["ok"], res)
+            r = res["result"]
+            self.assertEqual(r["gripper_open_target_tick"], 2700)
+            return r["attempt_logs"][0]["rim_shift"]["parallax"]
+
+        for arm, expected in (("left", 0.070), ("right", -0.050)):
+            new = run(arm)
+            with unittest.mock.patch.object(m, "RIM_LEFT_INWARD_CORRECTION_M", 0.0):
+                old = run(arm)
+            self.assertAlmostEqual(new["lateral_bias_correction_m"], expected, places=4)
+            self.assertAlmostEqual(new["y_after_lateral_bias_m"] - old["y_after_lateral_bias_m"],
+                                   0.020 if arm == "left" else 0.0, places=4)
+
+        dx, dy = m.rim_topdown_wrist_delta(m.RIM_WRIST_TARGET_CX, m.RIM_WRIST_TARGET_CY,
+                                           m.RIM_LEFT_WRIST_TARGET_CX, m.RIM_LEFT_WRIST_TARGET_CY)
+        self.assertAlmostEqual(dx, 0.0, places=6)
+        self.assertAlmostEqual(dy, 0.020, places=6)
+        self.assertAlmostEqual(m.RIM_HEAD_LATERAL_BIAS_M, -0.050, places=6)
 
     def test_retry_does_not_pull_inward_after_short_rim_miss(self):
         heads = {"n": 0}
@@ -1812,8 +1848,8 @@ class TestCupV11GripperClose(unittest.TestCase):
 class TestCupV12StraddleAtReachLimit(unittest.TestCase):
     """cup_v12: wider rim opening and lateral straddle yaw kept at the reach limit."""
 
-    def test_rim_open_tick_widened_to_2800(self):
-        self.assertEqual(et_mcp_client.RIM_GRIPPER_OPEN_TICK, 2800)
+    def test_rim_open_tick_narrowed_to_2700(self):
+        self.assertEqual(et_mcp_client.RIM_GRIPPER_OPEN_TICK, 2700)
         lo, hi = et_mcp_client.JOINT_LIMITS[6]
         self.assertGreaterEqual(et_mcp_client.RIM_GRIPPER_OPEN_TICK, lo)
         self.assertLessEqual(et_mcp_client.RIM_GRIPPER_OPEN_TICK, hi)

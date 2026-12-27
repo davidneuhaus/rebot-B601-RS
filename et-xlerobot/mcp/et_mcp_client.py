@@ -131,7 +131,9 @@ GRIP_OPEN_POS = 3000
 GRIPPER_OPEN_TICK = 3180
 # Rim grasp only needs to straddle a thin cup rim instead of the full ~9 cm opening.
 # cup_v12: 2650 (~2.5 cm) landed a jaw on the rim edge in cup_v11 attempt 1; 2800 opens ~4 cm.
-RIM_GRIPPER_OPEN_TICK = 2800
+# cup_v26d: narrower rim opening, approximately 3 cm (interpolated between the
+# recorded 2650 ~= 2.5 cm and 2800 ~= 4 cm), to keep the moving jaw near the rim.
+RIM_GRIPPER_OPEN_TICK = 2700
 GRIP_CLOSED_POS = 2000
 # cup_v10: close further on a thin cup rim; 1900 is the inclusive lower bound of JOINT_LIMITS[6].
 GRIP_RIM_CLOSED_POS = 1900
@@ -273,7 +275,7 @@ RIM_HEIGHT_ABOVE_TABLE_M = 0.167  # cup_v26b: +5 mm to avoid knocking the cup ov
 # cup_v26c: the jaw tip is 0.157 m from the wrist. At the old hover z=0 the tip was
 # as low as z=-0.157, below a 10-11 cm cup rim (z=-0.117..-0.107).
 # New hover z=+0.080 puts even a vertical tip ~3 cm above an 11 cm cup.
-CUP_GRASP_VERSION = "cup_v26c"
+CUP_GRASP_VERSION = "cup_v26d"
 RIM_HOVER_ABOVE_TABLE_M = 0.297  # z_table -0.217 + 0.297 = hover z +0.080
 # Tall-cup parallax: the visible cup body sits lower in the head image than the
 # table-plane projection of the taught grasp. Ground the rim target above the bbox top.
@@ -374,6 +376,12 @@ RIM_WRIST_SERVO_MAX_STEPS = 4
 # finished ~5 cm too far right, so the cup is near y=-0.135 m. -0.085 + (-0.050) = -0.135.
 # Right arm: add the negative bias. Left arm is mirrored (inward is +Y), so subtract it.
 RIM_HEAD_LATERAL_BIAS_M = -0.050
+# cup_v26d: David observed the left gripper 2.0-2.5 cm too far to E.T.'s left.
+# +y in the arm frame moves toward E.T.'s right/centre. Right arm is unchanged.
+RIM_LEFT_INWARD_CORRECTION_M = 0.020
+_det = RIM_WRIST_DX_DCX * RIM_WRIST_DY_DCY - RIM_WRIST_DX_DCY * RIM_WRIST_DY_DCX
+RIM_LEFT_WRIST_TARGET_CX = RIM_WRIST_TARGET_CX - RIM_WRIST_DX_DCY * RIM_LEFT_INWARD_CORRECTION_M / _det
+RIM_LEFT_WRIST_TARGET_CY = RIM_WRIST_TARGET_CY + RIM_WRIST_DX_DCX * RIM_LEFT_INWARD_CORRECTION_M / _det
 RIM_WRIST_SERVO_MAX_STEP_M = 0.045
 # cup_v19: after a rim grasp, lift higher than the approach hover (z=0.00) so the head
 # camera sees the cup clearly off the cardboard. z=0.040 is ~9.5 cm above the rim wrist
@@ -2824,6 +2832,25 @@ class EtMcpExecutor:
     def _apply_rim_tip_offset(
         self, arm: str, tip_x: float, tip_y: float, z_rim: float, z_hover: float
     ) -> Tuple[float, float, Dict[str, Any]]:
+        """Translate the calibrated left rim grasp inward, preserving its elevation."""
+        if str(arm) != "left" or not RIM_LEFT_INWARD_CORRECTION_M:
+            return self._apply_rim_tip_offset_base(arm, tip_x, tip_y, z_rim, z_hover)
+        shift = RIM_LEFT_INWARD_CORRECTION_M
+        x, y, info = self._apply_rim_tip_offset_base(arm, tip_x, tip_y - shift, z_rim, z_hover)
+        y = round(float(y) + shift, 4)
+        # Never silently drop the requested correction or lower the hover.
+        self._compute_table_ticks(arm, x, y, z_rim)
+        self._compute_hover_ticks(arm, x, y, z_hover, z_rim)
+        info["tip_xy_m"] = [round(tip_x, 4), round(tip_y, 4)]
+        info["tip_r_horiz_m"] = round(math.hypot(tip_x, tip_y), 4)
+        info["wrist_xy_m"] = [round(x, 4), round(y, 4)]
+        info["wrist_r_horiz_m"] = round(math.hypot(x, y), 4)
+        info["left_inward_correction_m"] = shift
+        return x, y, info
+
+    def _apply_rim_tip_offset_base(
+        self, arm: str, tip_x: float, tip_y: float, z_rim: float, z_hover: float
+    ) -> Tuple[float, float, Dict[str, Any]]:
         """Move the wrist so the 11 cm jaw point, not the wrist, sits on the cup point.
 
         cup_v14: the placement uses the same forward elevation (-85..-75 deg) that the
@@ -2958,8 +2985,11 @@ class EtMcpExecutor:
                 log.append({"step": step, "found": True, "fallback": "wrist pixel missing",
                             "xy_m": [round(cur_x, 4), round(cur_y, 4)], "moved": False, "mode": "rim_topdown"})
                 break
-            err_x = w_cx - RIM_WRIST_TARGET_CX
-            err_y = w_cy - RIM_WRIST_TARGET_CY
+            rim_target_cx, rim_target_cy = RIM_WRIST_TARGET_CX, RIM_WRIST_TARGET_CY
+            if str(arm) == "left":
+                rim_target_cx, rim_target_cy = RIM_LEFT_WRIST_TARGET_CX, RIM_LEFT_WRIST_TARGET_CY
+            err_x = w_cx - rim_target_cx
+            err_y = w_cy - rim_target_cy
             if abs(err_x) < RIM_WRIST_SERVO_TOL and abs(err_y) < RIM_WRIST_SERVO_TOL:
                 centered = True
                 log.append({
@@ -2968,7 +2998,7 @@ class EtMcpExecutor:
                     "moved": False, "mode": "rim_topdown",
                 })
                 break
-            dx, dy = rim_topdown_wrist_delta(w_cx, w_cy)
+            dx, dy = rim_topdown_wrist_delta(w_cx, w_cy, rim_target_cx, rim_target_cy)
             cand_x = round(cur_x + dx, 4)
             cand_y = round(cur_y + dy, 4)
             req_x, req_y = cand_x, cand_y
@@ -3024,7 +3054,7 @@ class EtMcpExecutor:
                 "delta_xy_m": [round(dx, 4), round(dy, 4)],
                 "xy_m": [round(cur_x, 4), round(cur_y, 4)],
                 "reach_clipped": reach_clipped, "moved": True, "mode": "rim_topdown",
-                "target_cx": RIM_WRIST_TARGET_CX, "target_cy": RIM_WRIST_TARGET_CY,
+                "target_cx": rim_target_cx, "target_cy": rim_target_cy,
                 "hover_pitch_deg": getattr(self, "_rim_hover_pitch_used", None) or hover_pitch,
                 **clip_info,
             })
@@ -3426,7 +3456,7 @@ class EtMcpExecutor:
                 # cup_v18: right arm -y is toward the basket centre; left arm is mirrored.
                 bias = float(RIM_HEAD_LATERAL_BIAS_M)
                 if str(chosen_arm) == "left":
-                    bias = -bias
+                    bias = -bias + RIM_LEFT_INWARD_CORRECTION_M
                 coarse_y = float(coarse_y) + bias
                 parallax_info = dict(parallax_info or {})
                 parallax_info["lateral_bias_correction_m"] = round(bias, 4)
@@ -3507,7 +3537,8 @@ class EtMcpExecutor:
                 z_rim = round(min(z_table_m + RIM_HEIGHT_ABOVE_TABLE_M, z_hover_m - 0.03), 4)
                 z_rim = round(rim_descend_z_for_cup(math.hypot(coarse_x, coarse_y), z_rim), 4)
                 # cup_v16: choose the demonstrated backward lean from the cup radius before the hover.
-                self._set_rim_elevation_for_cup(coarse_x, coarse_y)
+                elevation_y = coarse_y - (RIM_LEFT_INWARD_CORRECTION_M if str(chosen_arm) == "left" else 0.0)
+                self._set_rim_elevation_for_cup(coarse_x, elevation_y)
                 # Taught wrist is already the rim-grasp wrist. Do not shift radially inward:
                 # cup_v3 moved x from 0.099 to 0.078, away from the taught wrist x=0.219.
                 rx, ry = round(coarse_x, 4), round(coarse_y, 4)
