@@ -1814,5 +1814,113 @@ class TestCupV12StraddleAtReachLimit(unittest.TestCase):
         self.assertIsNone(info_in.get("fallback"), info_in)
 
 
+class TestCupV13WristOverridesHeadFalseNegative(unittest.TestCase):
+    """cup_v13: confident wrist 'held' + holding current beats a head top-down false negative."""
+
+    setUp = TestCupV10GripperClose.setUp
+    tearDown = TestCupV10GripperClose.tearDown
+
+    def _run_views(self, views, stall=2000, current_units=115.0, target="pinker Becher"):
+        """views: camera -> verification answer dict (or None to make that camera fail)."""
+        checks = []
+
+        def locate(img, question, camera):
+            if str(question).startswith("VERIFICATION QUESTION"):
+                checks.append(camera)
+                ans = views.get(camera)
+                if ans is None:
+                    raise RuntimeError(f"{camera} unavailable")
+                return dict(ans)
+            if camera == "head":
+                return {"ok": True, "found": True, "label": "cup", "cx": 0.476, "cy": 0.844,
+                        "bbox": [0.42, 0.79, 0.53, 0.90], "confidence": 0.99}
+            return {"ok": True, "found": True, "cx": et_mcp_client.RIM_WRIST_TARGET_CX,
+                    "cy": et_mcp_client.RIM_WRIST_TARGET_CY, "confidence": 0.99}
+
+        adapter = et_mcp_client.SimHardwareAdapter(tick_sleep=0.0, locate_callback=locate)
+        ex = et_mcp_client.EtMcpExecutor(
+            adapter=adapter,
+            audit_log_path=os.path.join(self.tmpdir, "audit.jsonl"),
+            calibration_path=os.path.join(self.tmpdir, "cal.json"),
+            grasp_runs_dir=os.path.join(self.tmpdir, "runs"),
+        )
+        ex.hold_timeout_sec = 10.0
+        state = {"closing": False}
+        orig_write = adapter.write_arm_positions
+
+        def write(arm, targets):
+            t = dict(targets)
+            if 6 in t and t[6] <= et_mcp_client.GRIP_CLOSED_POS:
+                state["closing"] = True
+            if state["closing"] and 6 in t and stall is not None and t[6] < stall:
+                t[6] = stall
+            orig_write(arm, t)
+
+        adapter.write_arm_positions = write
+        adapter.read_current_units = lambda arm, sid: current_units
+        try:
+            res = ex.execute_tool("et_grasp_object", {
+                "target": target, "arm": "right", "max_retries": 0, "verify_with_room_cam": False,
+            })
+        finally:
+            ex._cancel_watchdog()
+        self.assertTrue(res["ok"], res)
+        return res["result"], checks
+
+    HELD = {"ok": True, "found": True, "note": "lifted off the table and held", "confidence": 0.9}
+    NOT_HELD = {"ok": True, "found": False, "note": "still on table", "confidence": 0.9}
+
+    def test_sensor_wrist_held_head_not_held_confirms_grasp(self):
+        r, checks = self._run_views({"head": self.NOT_HELD, "wrist_right": self.HELD})
+        a = r["attempt_logs"][0]
+        self.assertIn("wrist_right", checks)
+        self.assertGreaterEqual(a["gripper_current_ma"], et_mcp_client.GRASP_CURRENT_MIN_MA)
+        self.assertTrue(r["grasp_detected"], r)
+        self.assertIn("head camera top-down false-negative ignored", a["grasp_reason"])
+        self.assertTrue(a["post_lift_vision"]["held"])
+        self.assertEqual(a["post_lift_vision"]["override"], "wrist_vision_and_holding_current")
+        self.assertEqual(r["attempts_used"], 1)
+
+    def test_sensor_wrist_not_held_head_not_held_rejects_grasp(self):
+        r, checks = self._run_views({"head": self.NOT_HELD, "wrist_right": self.NOT_HELD})
+        self.assertTrue(checks)
+        self.assertFalse(r["grasp_detected"], r)
+        self.assertIn("still on table", r["attempt_logs"][0]["grasp_reason"])
+
+    def test_no_sensor_grasp_is_not_confirmed_by_wrist_vision(self):
+        # Empty soft close: tick in the empty band and low current -> sensor says no grasp.
+        r, checks = self._run_views({"head": self.NOT_HELD, "wrist_right": self.HELD},
+                                    stall=2178, current_units=2)
+        self.assertFalse(r["grasp_detected"], r)
+        self.assertFalse(checks)
+        self.assertIsNone(r["attempt_logs"][0]["post_lift_vision"])
+
+    def test_low_current_sensor_grasp_does_not_override_head(self):
+        # Thin-rim candidate (26 mA) is sensor-positive, but below 80 mA the head veto stays.
+        r, checks = self._run_views({"head": self.NOT_HELD, "wrist_right": self.HELD},
+                                    stall=2080, current_units=4)
+        self.assertTrue(checks)
+        self.assertFalse(r["grasp_detected"], r)
+
+    def test_low_confidence_wrist_held_does_not_override_head(self):
+        weak = dict(self.HELD, confidence=0.4)
+        r, _ = self._run_views({"head": self.NOT_HELD, "wrist_right": weak})
+        self.assertFalse(r["grasp_detected"], r)
+
+    def test_wrist_unavailable_falls_back_to_head(self):
+        r, _ = self._run_views({"head": self.HELD, "wrist_right": None})
+        self.assertTrue(r["grasp_detected"], r)
+        r, _ = self._run_views({"head": self.NOT_HELD, "wrist_right": None})
+        self.assertFalse(r["grasp_detected"], r)
+
+    def test_combine_views_reports_per_camera_verdicts(self):
+        ex = object.__new__(et_mcp_client.EtMcpExecutor)
+        c = ex._combine_post_lift_views({"head": self.NOT_HELD, "wrist_right": self.HELD}, "wrist_right")
+        self.assertEqual((c["held"], c["head_held"], c["wrist_held"], c["wrist_confirms_held"]),
+                         (False, False, True, True))
+        c = ex._combine_post_lift_views({"head": self.HELD, "wrist_right": {"error": "timeout"}}, "wrist_right")
+        self.assertEqual((c["held"], c["wrist_held"], c["wrist_confirms_held"]), (True, None, False))
+
+
 if __name__ == "__main__":
     unittest.main()

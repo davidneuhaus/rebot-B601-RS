@@ -310,6 +310,8 @@ RIM_WRIST_SERVO_MAX_STEPS = 2
 RIM_WRIST_SERVO_MAX_STEP_M = 0.045
 RIM_WRIST_SERVO_TOL = 0.045
 RIM_WRIST_MIN_CONFIDENCE = 0.45
+# cup_v13: minimum wrist-camera confidence for a post-lift "held" to override the head camera.
+POST_LIFT_WRIST_MIN_CONFIDENCE = 0.6
 # cup_v9: David's rim photo (wrist_right, left jaw INSIDE the pink cup, right jaw outside)
 # shows the cup-opening centre at about (0.347, 0.652); the rim wall passes between the
 # jaws at x ~= 0.52. That photo is taken AT the rim. Hover wrist frames see the same cup
@@ -2122,15 +2124,56 @@ class EtMcpExecutor:
                 out["checked"] = True
             except Exception as exc:
                 out["views"][cam] = {"error": str(exc)[:200]}
-        notes = " ".join(str(v.get("note", "")).lower() for v in out["views"].values())
-        head = out["views"].get("head") or {}
-        if "still on table" in notes or "still sitting" in notes or "not held" in notes or "not lifted" in notes:
-            out["held"] = False
-        elif head.get("found") is False:
-            out["held"] = False
-        elif head.get("found") is True:
-            out["held"] = True
+        out.update(self._combine_post_lift_views(out["views"], wrist_cam))
         return out
+
+    @staticmethod
+    def _post_lift_view_verdict(view: Optional[Dict[str, Any]]) -> Optional[bool]:
+        """Per-camera post-lift verdict: True held, False not held, None unavailable."""
+        if not isinstance(view, dict) or "error" in view or "found" not in view:
+            return None
+        note = str(view.get("note", "")).lower()
+        if any(k in note for k in ("still on table", "still sitting", "not held", "not lifted")):
+            return False
+        if view.get("found") is False:
+            return False
+        if view.get("found") is True:
+            return True
+        return None
+
+    def _combine_post_lift_views(self, views: Dict[str, Any], wrist_cam: str) -> Dict[str, Any]:
+        """cup_v13: combine head and wrist post-lift verdicts.
+
+        The legacy verdict (any negative note, else the head camera) is kept in
+        "held". "wrist_confirms_held" is True only when the active wrist camera
+        clearly sees the target held; the caller may then override a head-camera
+        top-down false negative when the gripper current also confirms holding.
+        """
+        notes = " ".join(str(v.get("note", "")).lower() for v in views.values())
+        head = views.get("head") or {}
+        held: Optional[bool] = None
+        if "still on table" in notes or "still sitting" in notes or "not held" in notes or "not lifted" in notes:
+            held = False
+        elif head.get("found") is False:
+            held = False
+        elif head.get("found") is True:
+            held = True
+        head_verdict = self._post_lift_view_verdict(views.get("head"))
+        wrist_view = views.get(wrist_cam)
+        wrist_verdict = self._post_lift_view_verdict(wrist_view)
+        wrist_confirms = False
+        if wrist_verdict is True:
+            conf = (wrist_view or {}).get("confidence")
+            try:
+                wrist_confirms = conf is None or float(conf) >= POST_LIFT_WRIST_MIN_CONFIDENCE
+            except (TypeError, ValueError):
+                wrist_confirms = False
+        return {
+            "held": held,
+            "head_held": head_verdict,
+            "wrist_held": wrist_verdict,
+            "wrist_confirms_held": wrist_confirms,
+        }
 
     def _grasp_style_for(self, target: str, grasp_style: str, attempt: int) -> str:
         if grasp_style == "rim":
@@ -3114,7 +3157,22 @@ class EtMcpExecutor:
             post_lift = None
             if grasp_detected:
                 post_lift = self._post_lift_vision_check(target, wrist_cam, run_dir, prefix, saved_images)
-                if post_lift.get("held") is False:
+                if (
+                    post_lift.get("held") is False
+                    and post_lift.get("wrist_confirms_held")
+                    and current_ma >= GRASP_CURRENT_MIN_MA
+                ):
+                    # cup_v13: the head camera looks down from above and can see the lifted
+                    # cup overlapping the box/table. A confident wrist "held" plus a real
+                    # holding current confirms the grasp despite that false negative.
+                    post_lift["held"] = True
+                    post_lift["override"] = "wrist_vision_and_holding_current"
+                    grasp_reason = (
+                        "post-lift wrist vision + holding current confirmed grasp "
+                        "(head camera top-down false-negative ignored) "
+                        f"(sensor said: {grasp_reason})"
+                    )
+                elif post_lift.get("held") is False:
                     grasp_detected = False
                     grasp_reason = (
                         "post-lift vision: target still on table, not held in gripper "
