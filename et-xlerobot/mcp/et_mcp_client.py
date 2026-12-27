@@ -126,6 +126,9 @@ HEAD_PRESETS: Dict[str, Tuple[int, int]] = {
 }
 
 GRIP_OPEN_POS = 3000
+# Wider safe opening used for grasp approaches (SO-101 jaw; JOINT_LIMITS[6] max is 3200).
+# 3000 opened only ~1/2-2/3 of the green cup diameter (cup test 2026-12-27).
+GRIPPER_OPEN_TICK = 3180
 GRIP_CLOSED_POS = 2000
 SOFT_GRIP_TORQUE = 500
 FULL_TORQUE = 1000
@@ -209,6 +212,14 @@ GRIPPER_SETTLE_SEC = 0.5
 # Real grasp = gripper motor draws holding current against the object.
 # Empty soft-close measured 26 mA with the jaw stalled at tick 2178 (false positive via tick).
 GRASP_CURRENT_MIN_MA = 80.0
+# Empty soft-close stalls at ~2178..2188. A held light object stops wider (white box 2245).
+EMPTY_CLOSED_TICK_THRESHOLD = 2205
+CUP_TARGET_KEYWORDS = ("becher", "cup", "mug", "glas", "glass", "tasse")
+# Top-down rim grasp: steeper downward pitch, jaws at rim height, shifted to the near rim.
+GRASP_RIM_HOVER_PITCH_DEG = 55.0
+GRASP_RIM_PITCH_DEG = 48.0
+RIM_HEIGHT_ABOVE_TABLE_M = 0.055
+RIM_RADIAL_OFFSET_M = 0.028
 
 
 def normalize_camera_name(camera: Any) -> str:
@@ -1536,7 +1547,7 @@ class EtMcpExecutor:
         so visual servoing never trades away grasp depth for horizontal overshoot."""
         ticks = compute_so101_ik(
             arm, x, y, z_table_m,
-            wrist_pitch_deg=GRASP_TABLE_PITCH_DEG,
+            wrist_pitch_deg=getattr(self, "_grasp_table_pitch", GRASP_TABLE_PITCH_DEG),
             wrist_roll_deg=GRASP_WRIST_ROLL_DEG,
         )
         validate_arm_ticks(arm, ticks)
@@ -1549,7 +1560,7 @@ class EtMcpExecutor:
         try:
             ticks = compute_so101_ik(
                 arm, x, y, z_hover_m,
-                wrist_pitch_deg=GRASP_HOVER_PITCH_DEG,
+                wrist_pitch_deg=getattr(self, "_grasp_hover_pitch", GRASP_HOVER_PITCH_DEG),
                 wrist_roll_deg=GRASP_WRIST_ROLL_DEG,
             )
             validate_arm_ticks(arm, ticks)
@@ -1560,7 +1571,7 @@ class EtMcpExecutor:
                 try:
                     ticks = compute_so101_ik(
                         arm, x, y, z_try,
-                        wrist_pitch_deg=GRASP_HOVER_PITCH_DEG,
+                        wrist_pitch_deg=getattr(self, "_grasp_hover_pitch", GRASP_HOVER_PITCH_DEG),
                         wrist_roll_deg=GRASP_WRIST_ROLL_DEG,
                     )
                     validate_arm_ticks(arm, ticks)
@@ -1568,6 +1579,29 @@ class EtMcpExecutor:
                 except SafetyViolation:
                     z_try -= 0.01
             raise
+
+    def _grasp_style_for(self, target: str, grasp_style: str, attempt: int) -> str:
+        if grasp_style == "rim":
+            return "rim"
+        if grasp_style == "side":
+            return "side"
+        low = target.lower()
+        if any(k in low for k in CUP_TARGET_KEYWORDS):
+            return "rim"
+        # After an empty close, switch to the top-down rim strategy on the retry.
+        if attempt > 1:
+            return "rim"
+        return "side"
+
+    def _rim_target_xy(self, x: float, y: float) -> Tuple[float, float]:
+        """Shift the grasp point from the cup center toward the near rim (toward the arm base)
+        so one jaw drops inside the cup and the other stays outside."""
+        rh = math.hypot(x, y)
+        if rh < 1e-6:
+            return x, y
+        new_rh = max(WORKSPACE_R_MIN + 0.01, rh - RIM_RADIAL_OFFSET_M)
+        scale = new_rh / rh
+        return round(x * scale, 4), round(y * scale, 4)
 
     def _tool_grasp_object(self, args: Dict[str, Any]) -> Dict[str, Any]:
         _t_grasp_start = time.monotonic()
@@ -1588,7 +1622,11 @@ class EtMcpExecutor:
         )
         max_servo_steps = int(_validate_range("max_servo_steps", args.get("max_servo_steps", 4), 0, 6))
         verify_with_room_cam = bool(args.get("verify_with_room_cam", True))
-        z_hover_m = max(z_table_m + 0.04, min(WORKSPACE_Z_MAX - 0.01, self.calibration.z_hover_m))
+        z_hover_default = max(z_table_m + 0.04, min(WORKSPACE_Z_MAX - 0.01, self.calibration.z_hover_m))
+        max_retries = int(_validate_range("max_retries", args.get("max_retries", 2), 0, 3))
+        grasp_style = str(args.get("grasp_style", "auto")).strip().lower()
+        if grasp_style not in ("auto", "side", "rim"):
+            raise SafetyViolation(f"Refused grasp_style={grasp_style!r}: must be 'auto', 'side', or 'rim'.")
 
         # Prepare run directory for images & telemetry
         ts_slug = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d_%H%M%S")
@@ -1623,160 +1661,196 @@ class EtMcpExecutor:
 
         _timings["head_lock_sec"] = round(time.monotonic() - _t_grasp_start, 3)
 
-        # Step 1: Coarse head-camera localization
-        _t0 = time.monotonic()
-        head_snap = self.adapter.snap("head")
-        _timings["head_snap_sec"] = round(time.monotonic() - _t0, 3)
-        saved_images["head"] = self._save_run_image(run_dir, "head.jpg", head_snap)
-        head_b64 = head_snap.get("image_base64") or ""
-        if not head_b64:
-            raise RuntimeError("Head camera returned no image_base64 payload.")
-        _t0 = time.monotonic()
-        head_loc = self.adapter.locate_object(head_b64, target, "head")
-        _timings["head_vision_sec"] = round(time.monotonic() - _t0, 3)
-        if not head_loc.get("found"):
-            telemetry = {
-                "ok": False,
-                "stage": "head_locate",
-                "target": target,
-                "head_locate": head_loc,
-                "saved_images": saved_images,
-            }
-            with open(os.path.join(run_dir, "telemetry.json"), "w", encoding="utf-8") as fh:
-                json.dump(telemetry, fh, indent=2, ensure_ascii=False)
-            return {
-                "ok": False,
-                "stage": "head_locate",
-                "target": target,
-                "error": f"Target '{target}' not found in head camera.",
-                "head_locate": head_loc,
-                "run_dir": run_dir,
-            }
+        attempt_logs: List[Dict[str, Any]] = []
+        retry_reasons: List[str] = []
+        stop_reason: Optional[str] = None
+        summary: Optional[Dict[str, Any]] = None
+        head_loc: Dict[str, Any] = {}
+        chosen_arm: Optional[str] = None
+        attempts_used = 0
 
-        cx_head = float(head_loc.get("cx", 0.5))
-        cy_head = float(head_loc.get("cy", 0.5))
-        coarse_x, coarse_y, is_calibrated = self.calibration.image_to_table(cx_head, cy_head)
-        chosen_arm = ("left" if coarse_y >= 0.0 else "right") if arm_arg == "auto" else arm_arg
+        for attempt in range(1, max_retries + 2):
+            attempts_used = attempt
+            _t_attempt = time.monotonic()
+            style = self._grasp_style_for(target, grasp_style, attempt)
+            if style == "rim":
+                hover_pitch = GRASP_RIM_HOVER_PITCH_DEG
+                table_pitch = GRASP_RIM_PITCH_DEG
+            else:
+                hover_pitch = GRASP_HOVER_PITCH_DEG
+                table_pitch = GRASP_TABLE_PITCH_DEG
+            self._grasp_hover_pitch = hover_pitch
+            self._grasp_table_pitch = table_pitch
+            z_hover_m = z_hover_default
+            prefix = "" if attempt == 1 else f"attempt_{attempt}_"
 
-        # Pre-flight voltage & workspace validation (refuse-not-clip BEFORE moving!)
-        self._check_voltage([chosen_arm])
-        # If coarse homography (calibrated at a shallower plane) projects beyond the
-        # spherical reach envelope at z_table_m, radially pull onto the reachable z_table_m disk
-        # (preserving yaw) so visual servoing starts directly over the reachable grasp zone.
-        r3_table = math.sqrt(coarse_x * coarse_x + coarse_y * coarse_y + z_table_m * z_table_m)
-        if r3_table > WORKSPACE_R_MAX and abs(z_table_m) < WORKSPACE_R_MAX - 0.01:
-            r_horiz_cur = math.hypot(coarse_x, coarse_y)
-            r_horiz_lim = math.sqrt(max(0.0, WORKSPACE_R_MAX * WORKSPACE_R_MAX - z_table_m * z_table_m)) * 0.92
-            if r_horiz_cur > 1e-6 and r_horiz_lim > 0.04 and r_horiz_cur <= 0.25:
-                scale = r_horiz_lim / r_horiz_cur
-                coarse_x = round(coarse_x * scale, 4)
-                coarse_y = round(coarse_y * scale, 4)
-        table_ticks, z_descend_m = self._compute_table_ticks(chosen_arm, coarse_x, coarse_y, z_table_m)
-        hover_ticks, z_hover_m, _ = self._compute_hover_ticks(chosen_arm, coarse_x, coarse_y, z_hover_m, z_descend_m)
-
-        # Step 2: Open gripper & move to pre-grasp hover
-        _timings["first_arm_motion_from_start_sec"] = round(time.monotonic() - _t_grasp_start, 3)
-        _t_hover = time.monotonic()
-        self.adapter.set_torque_limit(chosen_arm, 6, FULL_TORQUE)
-        self._move_arm_interpolated(chosen_arm, {6: GRIP_OPEN_POS}, speed=0.55, hold_after=True, apply_hold_limit=False)
-        self._gripper_state[chosen_arm] = "open"
-        self._move_arm_interpolated(chosen_arm, hover_ticks, speed=0.45, hold_after=True)
-        _timings["hover_move_sec"] = round(time.monotonic() - _t_hover, 3)
-        _t_servo = time.monotonic()
-        _wrist_vision_sec = 0.0
-
-        # Step 3: Fine eye-in-hand wrist-camera visual servoing
-        wrist_cam = "wrist_left" if chosen_arm == "left" else "wrist_right"
-        cur_x, cur_y = coarse_x, coarse_y
-        servo_cfg = self.calibration.wrist_servo.get(chosen_arm, {})
-        gain_x = float(servo_cfg.get("gain_x", WRIST_SERVO_DEFAULT_GAIN))
-        gain_y = float(servo_cfg.get("gain_y", WRIST_SERVO_DEFAULT_GAIN))
-        sign_x = float(servo_cfg.get("sign_x", -1.0))
-        sign_y = float(servo_cfg.get("sign_y", 1.0))
-        target_cx = float(servo_cfg.get("target_cx", WRIST_SERVO_TARGET_CX))
-        target_cy = float(servo_cfg.get("target_cy", WRIST_SERVO_TARGET_CY))
-
-        servo_log: List[Dict[str, Any]] = []
-        centered = False
-        for step in range(1, max_servo_steps + 1):
-            if self.abort_event.is_set():
-                raise InterruptedError("Grasp aborted by et_stop during visual servoing.")
-            w_snap = self.adapter.snap(wrist_cam)
-            w_img_path = self._save_run_image(run_dir, f"wrist_step_{step}.jpg", w_snap)
-            saved_images[f"wrist_step_{step}"] = w_img_path
-            w_b64 = w_snap.get("image_base64") or ""
-            _twv = time.monotonic()
-            w_loc = self.adapter.locate_object(w_b64, target, wrist_cam) if w_b64 else {"found": False}
-            _wrist_vision_sec += time.monotonic() - _twv
-            # Grasp Test #2: gpt-4.1 once reported the visible white box as "not visible" in the
-            # wrist view; re-snap and re-ask before giving up on visual servoing.
-            retries = 0
-            while not w_loc.get("found") and retries < WRIST_LOCATE_RETRIES:
-                retries += 1
-                self._interruptible_pause(0.2)
-                w_snap = self.adapter.snap(wrist_cam)
-                w_img_path = self._save_run_image(run_dir, f"wrist_step_{step}_retry_{retries}.jpg", w_snap)
-                saved_images[f"wrist_step_{step}_retry_{retries}"] = w_img_path
-                w_b64 = w_snap.get("image_base64") or ""
-                if w_b64:
-                    w_loc = self.adapter.locate_object(w_b64, target, wrist_cam)
-            if not w_loc.get("found"):
-                servo_log.append({
-                    "step": step,
-                    "found": False,
-                    "xy_m": [round(cur_x, 4), round(cur_y, 4)],
-                    "note": w_loc.get("note", "wrist_lost"),
+            # Step 1: Coarse head-camera localization (fresh photo on every attempt)
+            _t0 = time.monotonic()
+            head_snap = self.adapter.snap("head")
+            head_snap_sec = round(time.monotonic() - _t0, 3)
+            saved_images[prefix + "head"] = self._save_run_image(run_dir, prefix + "head.jpg", head_snap)
+            head_b64 = head_snap.get("image_base64") or ""
+            if not head_b64:
+                raise RuntimeError("Head camera returned no image_base64 payload.")
+            _t0 = time.monotonic()
+            head_loc = self.adapter.locate_object(head_b64, target, "head")
+            head_vision_sec = round(time.monotonic() - _t0, 3)
+            if attempt == 1:
+                _timings["head_snap_sec"] = head_snap_sec
+                _timings["head_vision_sec"] = head_vision_sec
+            if not head_loc.get("found"):
+                if attempt == 1:
+                    telemetry = {
+                        "ok": False,
+                        "stage": "head_locate",
+                        "target": target,
+                        "head_locate": head_loc,
+                        "saved_images": saved_images,
+                    }
+                    with open(os.path.join(run_dir, "telemetry.json"), "w", encoding="utf-8") as fh:
+                        json.dump(telemetry, fh, indent=2, ensure_ascii=False)
+                    return {
+                        "ok": False,
+                        "stage": "head_locate",
+                        "target": target,
+                        "error": f"Target '{target}' not found in head camera.",
+                        "head_locate": head_loc,
+                        "run_dir": run_dir,
+                    }
+                stop_reason = f"target '{target}' no longer found in fresh head photo on attempt {attempt}"
+                attempt_logs.append({
+                    "attempt": attempt,
+                    "style": style,
+                    "head_locate": head_loc,
+                    "grasp_detected": False,
+                    "stop_reason": stop_reason,
+                    "duration_sec": round(time.monotonic() - _t_attempt, 3),
                 })
                 break
 
-            w_cx = float(w_loc.get("cx", target_cx))
-            w_cy = float(w_loc.get("cy", target_cy))
-            err_x = w_cx - target_cx
-            err_y = w_cy - target_cy
-            if abs(err_x) < WRIST_SERVO_CENTER_TOL and abs(err_y) < WRIST_SERVO_CENTER_TOL:
-                centered = True
-                servo_log.append({
-                    "step": step,
-                    "found": True,
-                    "cx": round(w_cx, 4),
-                    "cy": round(w_cy, 4),
-                    "err_x": round(err_x, 4),
-                    "err_y": round(err_y, 4),
-                    "centered": True,
-                    "xy_m": [round(cur_x, 4), round(cur_y, 4)],
-                })
-                break
+            cx_head = float(head_loc.get("cx", 0.5))
+            cy_head = float(head_loc.get("cy", 0.5))
+            coarse_x, coarse_y, is_calibrated = self.calibration.image_to_table(cx_head, cy_head)
+            if chosen_arm is None:
+                chosen_arm = ("left" if coarse_y >= 0.0 else "right") if arm_arg == "auto" else arm_arg
 
-            dx = max(-WRIST_SERVO_MAX_STEP_M, min(WRIST_SERVO_MAX_STEP_M, -gain_y * err_y * sign_y))
-            dy = max(-WRIST_SERVO_MAX_STEP_M, min(WRIST_SERVO_MAX_STEP_M, -gain_x * err_x * sign_x))
-            cand_x = round(cur_x + dx, 4)
-            cand_y = round(cur_y + dy, 4)
-            hover_lowered_to = None
-            try:
-                cand_table, cand_z_descend = self._compute_table_ticks(chosen_arm, cand_x, cand_y, z_table_m)
-                cand_hover, cand_z_hover, hover_lowered_to = self._compute_hover_ticks(
-                    chosen_arm, cand_x, cand_y, z_hover_m, cand_z_descend
+            # Pre-flight voltage & workspace validation (refuse-not-clip BEFORE moving!)
+            self._check_voltage([chosen_arm])
+            located_r3 = math.sqrt(coarse_x * coarse_x + coarse_y * coarse_y + z_table_m * z_table_m)
+            # Same reach rule as attempt 1: a coarse projection slightly beyond the envelope
+            # (r_horiz <= 0.25 m) is radially pulled onto the reachable disk; only a target
+            # that cannot be pulled in counts as moved outside safe reach.
+            pull_possible = False
+            if located_r3 > WORKSPACE_R_MAX and abs(z_table_m) < WORKSPACE_R_MAX - 0.01:
+                _rh = math.hypot(coarse_x, coarse_y)
+                _rl = math.sqrt(max(0.0, WORKSPACE_R_MAX * WORKSPACE_R_MAX - z_table_m * z_table_m)) * 0.92
+                pull_possible = _rh > 1e-6 and _rl > 0.04 and _rh <= 0.25
+            if attempt > 1 and located_r3 > WORKSPACE_R_MAX and not pull_possible:
+                stop_reason = (
+                    f"target moved outside safe reach on attempt {attempt}: "
+                    f"r={located_r3:.4f} m > {WORKSPACE_R_MAX} m"
                 )
-            except SafetyViolation as exc:
-                scaled = None
-                scaled_hover_lowered = None
-                for frac_i in range(9, 0, -1):
-                    frac = frac_i / 10.0
-                    sx = round(cur_x + dx * frac, 4)
-                    sy = round(cur_y + dy * frac, 4)
-                    if abs(sx - cur_x) < 0.002 and abs(sy - cur_y) < 0.002:
-                        continue
-                    try:
-                        st_table, st_z_descend = self._compute_table_ticks(chosen_arm, sx, sy, z_table_m)
-                        st_hover, st_z_hover, st_lowered = self._compute_hover_ticks(
-                            chosen_arm, sx, sy, z_hover_m, st_z_descend
-                        )
-                        scaled = (frac, sx, sy, st_table, st_z_descend, st_hover, st_z_hover)
-                        scaled_hover_lowered = st_lowered
-                        break
-                    except SafetyViolation:
-                        continue
-                if scaled is None:
+                attempt_logs.append({
+                    "attempt": attempt,
+                    "style": style,
+                    "coarse_xy": [round(coarse_x, 4), round(coarse_y, 4)],
+                    "located_r_m": round(located_r3, 4),
+                    "grasp_detected": False,
+                    "stop_reason": stop_reason,
+                    "duration_sec": round(time.monotonic() - _t_attempt, 3),
+                })
+                break
+            # If coarse homography (calibrated at a shallower plane) projects beyond the
+            # spherical reach envelope at z_table_m, radially pull onto the reachable z_table_m disk
+            # (preserving yaw) so visual servoing starts directly over the reachable grasp zone.
+            r3_table = located_r3
+            if r3_table > WORKSPACE_R_MAX and abs(z_table_m) < WORKSPACE_R_MAX - 0.01:
+                r_horiz_cur = math.hypot(coarse_x, coarse_y)
+                r_horiz_lim = math.sqrt(max(0.0, WORKSPACE_R_MAX * WORKSPACE_R_MAX - z_table_m * z_table_m)) * 0.92
+                if r_horiz_cur > 1e-6 and r_horiz_lim > 0.04 and r_horiz_cur <= 0.25:
+                    scale = r_horiz_lim / r_horiz_cur
+                    coarse_x = round(coarse_x * scale, 4)
+                    coarse_y = round(coarse_y * scale, 4)
+
+            rim_shift = None
+            if style == "rim":
+                z_rim = round(min(z_table_m + RIM_HEIGHT_ABOVE_TABLE_M, z_hover_m - 0.015), 4)
+                rx, ry = self._rim_target_xy(coarse_x, coarse_y)
+                try:
+                    table_ticks, z_descend_m = self._compute_table_ticks(chosen_arm, rx, ry, z_rim)
+                    rim_shift = {"from_xy": [round(coarse_x, 4), round(coarse_y, 4)], "rim_xy": [rx, ry], "z_rim_m": z_rim}
+                    coarse_x, coarse_y = rx, ry
+                except SafetyViolation:
+                    # Rim pose unreachable: keep the side-grasp geometry but with the steeper rim pitch.
+                    table_ticks, z_descend_m = self._compute_table_ticks(chosen_arm, coarse_x, coarse_y, z_table_m)
+                    rim_shift = {"fallback": "rim pose unreachable, side geometry with rim pitch"}
+            else:
+                table_ticks, z_descend_m = self._compute_table_ticks(chosen_arm, coarse_x, coarse_y, z_table_m)
+            hover_ticks, z_hover_m, _ = self._compute_hover_ticks(chosen_arm, coarse_x, coarse_y, z_hover_m, z_descend_m)
+
+            # Step 2: Open gripper wide & move to pre-grasp hover
+            if attempt == 1:
+                _timings["first_arm_motion_from_start_sec"] = round(time.monotonic() - _t_grasp_start, 3)
+            _t_hover = time.monotonic()
+            self.adapter.set_torque_limit(chosen_arm, 6, FULL_TORQUE)
+            open_final = self._move_arm_interpolated(chosen_arm, {6: GRIPPER_OPEN_TICK}, speed=0.55, hold_after=True, apply_hold_limit=False)
+            gripper_open_tick = int(open_final.get(6, GRIPPER_OPEN_TICK))
+            self._gripper_state[chosen_arm] = "open"
+            self._move_arm_interpolated(chosen_arm, hover_ticks, speed=0.45, hold_after=True)
+            hover_move_sec = round(time.monotonic() - _t_hover, 3)
+            _t_servo = time.monotonic()
+            _wrist_vision_sec = 0.0
+
+            # Step 3: Fine eye-in-hand wrist-camera visual servoing
+            wrist_cam = "wrist_left" if chosen_arm == "left" else "wrist_right"
+            cur_x, cur_y = coarse_x, coarse_y
+            servo_cfg = self.calibration.wrist_servo.get(chosen_arm, {})
+            gain_x = float(servo_cfg.get("gain_x", WRIST_SERVO_DEFAULT_GAIN))
+            gain_y = float(servo_cfg.get("gain_y", WRIST_SERVO_DEFAULT_GAIN))
+            sign_x = float(servo_cfg.get("sign_x", -1.0))
+            sign_y = float(servo_cfg.get("sign_y", 1.0))
+            target_cx = float(servo_cfg.get("target_cx", WRIST_SERVO_TARGET_CX))
+            target_cy = float(servo_cfg.get("target_cy", WRIST_SERVO_TARGET_CY))
+
+            servo_log: List[Dict[str, Any]] = []
+            centered = False
+            for step in range(1, max_servo_steps + 1):
+                if self.abort_event.is_set():
+                    raise InterruptedError("Grasp aborted by et_stop during visual servoing.")
+                w_snap = self.adapter.snap(wrist_cam)
+                w_img_path = self._save_run_image(run_dir, f"{prefix}wrist_step_{step}.jpg", w_snap)
+                saved_images[f"{prefix}wrist_step_{step}"] = w_img_path
+                w_b64 = w_snap.get("image_base64") or ""
+                _twv = time.monotonic()
+                w_loc = self.adapter.locate_object(w_b64, target, wrist_cam) if w_b64 else {"found": False}
+                _wrist_vision_sec += time.monotonic() - _twv
+                # Grasp Test #2: gpt-4.1 once reported the visible white box as "not visible" in the
+                # wrist view; re-snap and re-ask before giving up on visual servoing.
+                retries = 0
+                while not w_loc.get("found") and retries < WRIST_LOCATE_RETRIES:
+                    retries += 1
+                    self._interruptible_pause(0.2)
+                    w_snap = self.adapter.snap(wrist_cam)
+                    w_img_path = self._save_run_image(run_dir, f"{prefix}wrist_step_{step}_retry_{retries}.jpg", w_snap)
+                    saved_images[f"{prefix}wrist_step_{step}_retry_{retries}"] = w_img_path
+                    w_b64 = w_snap.get("image_base64") or ""
+                    if w_b64:
+                        w_loc = self.adapter.locate_object(w_b64, target, wrist_cam)
+                if not w_loc.get("found"):
+                    servo_log.append({
+                        "step": step,
+                        "found": False,
+                        "xy_m": [round(cur_x, 4), round(cur_y, 4)],
+                        "note": w_loc.get("note", "wrist_lost"),
+                    })
+                    break
+
+                w_cx = float(w_loc.get("cx", target_cx))
+                w_cy = float(w_loc.get("cy", target_cy))
+                err_x = w_cx - target_cx
+                err_y = w_cy - target_cy
+                if abs(err_x) < WRIST_SERVO_CENTER_TOL and abs(err_y) < WRIST_SERVO_CENTER_TOL:
+                    centered = True
                     servo_log.append({
                         "step": step,
                         "found": True,
@@ -1784,98 +1858,240 @@ class EtMcpExecutor:
                         "cy": round(w_cy, 4),
                         "err_x": round(err_x, 4),
                         "err_y": round(err_y, 4),
-                        "bounds_clamped": str(exc),
+                        "centered": True,
                         "xy_m": [round(cur_x, 4), round(cur_y, 4)],
                     })
                     break
-                frac, cand_x, cand_y, cand_table, cand_z_descend, cand_hover, cand_z_hover = scaled
-                hover_lowered_to = scaled_hover_lowered
-                dx = round(cand_x - cur_x, 4)
-                dy = round(cand_y - cur_y, 4)
-                reach_scaled = frac
-            else:
-                reach_scaled = None
 
-            cur_x, cur_y = cand_x, cand_y
-            table_ticks = cand_table
-            z_descend_m = cand_z_descend
-            hover_ticks = cand_hover
-            if hover_lowered_to is not None:
-                z_hover_m = hover_lowered_to
-            self._move_arm_interpolated(chosen_arm, hover_ticks, speed=0.35, hold_after=True)
-            servo_log.append({
-                "step": step,
-                "found": True,
-                "cx": round(w_cx, 4),
-                "cy": round(w_cy, 4),
-                "err_x": round(err_x, 4),
-                "err_y": round(err_y, 4),
-                "delta_xy_m": [round(dx, 4), round(dy, 4)],
-                "xy_m": [round(cur_x, 4), round(cur_y, 4)],
-                "hover_lowered_to": hover_lowered_to,
-                "reach_scaled": reach_scaled,
+                dx = max(-WRIST_SERVO_MAX_STEP_M, min(WRIST_SERVO_MAX_STEP_M, -gain_y * err_y * sign_y))
+                dy = max(-WRIST_SERVO_MAX_STEP_M, min(WRIST_SERVO_MAX_STEP_M, -gain_x * err_x * sign_x))
+                cand_x = round(cur_x + dx, 4)
+                cand_y = round(cur_y + dy, 4)
+                hover_lowered_to = None
+                z_goal_descend = z_descend_m
+                try:
+                    cand_table, cand_z_descend = self._compute_table_ticks(chosen_arm, cand_x, cand_y, z_goal_descend)
+                    cand_hover, cand_z_hover, hover_lowered_to = self._compute_hover_ticks(
+                        chosen_arm, cand_x, cand_y, z_hover_m, cand_z_descend
+                    )
+                except SafetyViolation as exc:
+                    scaled = None
+                    scaled_hover_lowered = None
+                    for frac_i in range(9, 0, -1):
+                        frac = frac_i / 10.0
+                        sx = round(cur_x + dx * frac, 4)
+                        sy = round(cur_y + dy * frac, 4)
+                        if abs(sx - cur_x) < 0.002 and abs(sy - cur_y) < 0.002:
+                            continue
+                        try:
+                            st_table, st_z_descend = self._compute_table_ticks(chosen_arm, sx, sy, z_goal_descend)
+                            st_hover, st_z_hover, st_lowered = self._compute_hover_ticks(
+                                chosen_arm, sx, sy, z_hover_m, st_z_descend
+                            )
+                            scaled = (frac, sx, sy, st_table, st_z_descend, st_hover, st_z_hover)
+                            scaled_hover_lowered = st_lowered
+                            break
+                        except SafetyViolation:
+                            continue
+                    if scaled is None:
+                        servo_log.append({
+                            "step": step,
+                            "found": True,
+                            "cx": round(w_cx, 4),
+                            "cy": round(w_cy, 4),
+                            "err_x": round(err_x, 4),
+                            "err_y": round(err_y, 4),
+                            "bounds_clamped": str(exc),
+                            "xy_m": [round(cur_x, 4), round(cur_y, 4)],
+                        })
+                        break
+                    frac, cand_x, cand_y, cand_table, cand_z_descend, cand_hover, cand_z_hover = scaled
+                    hover_lowered_to = scaled_hover_lowered
+                    dx = round(cand_x - cur_x, 4)
+                    dy = round(cand_y - cur_y, 4)
+                    reach_scaled = frac
+                else:
+                    reach_scaled = None
+
+                cur_x, cur_y = cand_x, cand_y
+                table_ticks = cand_table
+                z_descend_m = cand_z_descend
+                hover_ticks = cand_hover
+                if hover_lowered_to is not None:
+                    z_hover_m = hover_lowered_to
+                self._move_arm_interpolated(chosen_arm, hover_ticks, speed=0.35, hold_after=True)
+                servo_log.append({
+                    "step": step,
+                    "found": True,
+                    "cx": round(w_cx, 4),
+                    "cy": round(w_cy, 4),
+                    "err_x": round(err_x, 4),
+                    "err_y": round(err_y, 4),
+                    "delta_xy_m": [round(dx, 4), round(dy, 4)],
+                    "xy_m": [round(cur_x, 4), round(cur_y, 4)],
+                    "hover_lowered_to": hover_lowered_to,
+                    "reach_scaled": reach_scaled,
+                })
+
+            if self.abort_event.is_set():
+                raise InterruptedError("Grasp aborted by et_stop before descent.")
+
+            wrist_servo_sec = round(time.monotonic() - _t_servo, 3)
+            _t_desc = time.monotonic()
+
+            # Step 4: Clean 2-step vertical descent (hover -> mid -> z_descend), soft-grip, verify, lift
+            z_mid = round((z_hover_m + z_descend_m) / 2.0, 4)
+            pitch_mid = round((hover_pitch + table_pitch) / 2.0, 1)
+            try:
+                mid_ticks = compute_so101_ik(
+                    chosen_arm, cur_x, cur_y, z_mid,
+                    wrist_pitch_deg=pitch_mid,
+                    wrist_roll_deg=GRASP_WRIST_ROLL_DEG,
+                )
+                validate_arm_ticks(chosen_arm, mid_ticks)
+                self._move_arm_interpolated(chosen_arm, mid_ticks, speed=0.35, hold_after=True)
+            except SafetyViolation:
+                pass
+            self._move_arm_interpolated(chosen_arm, table_ticks, speed=0.30, hold_after=True)
+            try:
+                d_snap = self.adapter.snap(wrist_cam)
+                saved_images[prefix + "wrist_at_descent"] = self._save_run_image(run_dir, prefix + "wrist_at_descent.jpg", d_snap)
+            except Exception:
+                pass
+            self.adapter.set_torque_limit(chosen_arm, 6, SOFT_GRIP_TORQUE)
+            grip_final = self._move_arm_interpolated(
+                chosen_arm, {6: GRIP_CLOSED_POS}, speed=0.45, hold_after=True, apply_hold_limit=False
+            )
+            self._gripper_state[chosen_arm] = "soft_grip"
+            self._interruptible_pause(GRIPPER_SETTLE_SEC)
+            current_samples = []
+            for _ in range(5):
+                current_samples.append(round(self.adapter.read_current_units(chosen_arm, 6) * CURRENT_MA_PER_UNIT, 1))
+                self._interruptible_pause(0.06)
+            current_ma = max(current_samples) if current_samples else 0.0
+            grip_tick = int(self.adapter.read_arm_positions(chosen_arm).get(6, grip_final[6]))
+            # Position + current verification: an empty soft-close stalls in the empty-closed band
+            # (~2178..2188). A light object (white box: tick 2245, 6.5 mA) stops clearly wider
+            # without drawing >= 80 mA, so a wider final tick also counts as a grasp.
+            if current_ma >= GRASP_CURRENT_MIN_MA:
+                grasp_detected = True
+                grasp_reason = f"gripper holding current {current_ma} mA >= {GRASP_CURRENT_MIN_MA} mA"
+            elif grip_tick > EMPTY_CLOSED_TICK_THRESHOLD:
+                grasp_detected = True
+                grasp_reason = (
+                    f"gripper stopped at tick {grip_tick} > empty-closed threshold {EMPTY_CLOSED_TICK_THRESHOLD} "
+                    f"(object between jaws; holding current {current_ma} mA)"
+                )
+            else:
+                grasp_detected = False
+                grasp_reason = (
+                    f"no gripper resistance: empty close at tick {grip_tick} <= {EMPTY_CLOSED_TICK_THRESHOLD} "
+                    f"and holding current {current_ma} mA < {GRASP_CURRENT_MIN_MA} mA"
+                )
+
+            # Lift back to hover while keeping soft-grip torque limit on servo 6
+            self._move_arm_interpolated(chosen_arm, hover_ticks, speed=0.4, hold_after=True)
+            self.adapter.set_torque_limit(chosen_arm, 6, SOFT_GRIP_TORQUE)
+            descent_grip_lift_sec = round(time.monotonic() - _t_desc, 3)
+
+            if attempt == 1:
+                _timings["hover_move_sec"] = hover_move_sec
+                _timings["wrist_servo_sec"] = wrist_servo_sec
+                _timings["wrist_vision_total_sec"] = round(_wrist_vision_sec, 3)
+                _timings["descent_grip_lift_sec"] = descent_grip_lift_sec
+
+            attempt_logs.append({
+                "attempt": attempt,
+                "style": style,
+                "rim_shift": rim_shift,
+                "coarse_xy": [round(coarse_x, 4), round(coarse_y, 4)],
+                "final_xy": [round(cur_x, 4), round(cur_y, 4)],
+                "z_descend_m": z_descend_m,
+                "z_hover_m": round(z_hover_m, 4),
+                "wrist_pitch_deg": {"hover": hover_pitch, "table": table_pitch},
+                "gripper_open_tick": gripper_open_tick,
+                "gripper_final_tick": grip_tick,
+                "gripper_current_ma": current_ma,
+                "grasp_detected": grasp_detected,
+                "grasp_reason": grasp_reason,
+                "centered": centered,
+                "servo_steps": len(servo_log),
+                "timings_sec": {
+                    "head_snap_sec": head_snap_sec,
+                    "head_vision_sec": head_vision_sec,
+                    "hover_move_sec": hover_move_sec,
+                    "wrist_servo_sec": wrist_servo_sec,
+                    "descent_grip_lift_sec": descent_grip_lift_sec,
+                    "attempt_sec": round(time.monotonic() - _t_attempt, 3),
+                },
             })
 
-        if self.abort_event.is_set():
-            raise InterruptedError("Grasp aborted by et_stop before descent.")
+            summary = {
+                "ok": True,
+                "stage": "completed",
+                "arm": chosen_arm,
+                "target": target,
+                "calibrated": is_calibrated,
+                "coarse_xy": [round(coarse_x, 4), round(coarse_y, 4)],
+                "final_xy": [round(cur_x, 4), round(cur_y, 4)],
+                "z_table_m": z_table_m,
+                "z_descend_m": z_descend_m,
+                "z_hover_m": round(z_hover_m, 4),
+                "centered": centered,
+                "servo_steps": len(servo_log),
+                "servo_log": servo_log,
+                "grasp_detected": grasp_detected,
+                "grasp_reason": grasp_reason,
+                "gripper_final_tick": grip_tick,
+                "gripper_current_ma": current_ma,
+                "gripper_current_samples_ma": current_samples,
+                "gripper_open_tick": gripper_open_tick,
+                "gripper_open_target_tick": GRIPPER_OPEN_TICK,
+                "grasp_style_requested": grasp_style,
+                "grasp_style_used": style,
+                "head_calibration_pose": cal_head,
+                "head_before": {str(k): v for k, v in head_before.items()},
+                "head_locked": {str(k): v for k, v in head_locked.items()},
+                "head_pose_source": self.calibration.head_pose_source,
+                "head_lock_ok": head_lock_ok,
+                "head_lock_attempts": head_lock_attempts,
+                "wrist_pitch_deg": {"hover": hover_pitch, "table": table_pitch},
+                "wrist_roll_deg": GRASP_WRIST_ROLL_DEG,
+                "hover_ticks": hover_ticks,
+                "table_ticks": table_ticks,
+            }
 
-        _timings["wrist_servo_sec"] = round(time.monotonic() - _t_servo, 3)
-        _timings["wrist_vision_total_sec"] = round(_wrist_vision_sec, 3)
-        _t_desc = time.monotonic()
+            if grasp_detected:
+                break
+            if self.abort_event.is_set():
+                raise InterruptedError("Grasp aborted by et_stop after empty close.")
+            if attempt <= max_retries:
+                retry_reasons.append(f"attempt {attempt}: {grasp_reason}")
+                # Release, open wide and retract to the ready/observe pose so the head camera
+                # gets an unobstructed fresh view of a possibly shifted object.
+                self.adapter.set_torque_limit(chosen_arm, 6, FULL_TORQUE)
+                self._move_arm_interpolated(chosen_arm, {6: GRIPPER_OPEN_TICK}, speed=0.55, hold_after=True, apply_hold_limit=False)
+                self._gripper_state[chosen_arm] = "open"
+                observe = dict(ARM_READY_POSE)
+                observe[6] = GRIPPER_OPEN_TICK
+                self._move_arm_interpolated(chosen_arm, observe, speed=0.4, hold_after=True)
+            else:
+                retry_reasons.append(f"attempt {attempt}: {grasp_reason}")
 
-        # Step 4: Clean 2-step vertical descent (hover -> mid -> z_descend), soft-grip, current-sense, lift
-        z_mid = round((z_hover_m + z_descend_m) / 2.0, 4)
-        pitch_mid = round((GRASP_HOVER_PITCH_DEG + GRASP_TABLE_PITCH_DEG) / 2.0, 1)
-        try:
-            mid_ticks = compute_so101_ik(
-                chosen_arm, cur_x, cur_y, z_mid,
-                wrist_pitch_deg=pitch_mid,
-                wrist_roll_deg=GRASP_WRIST_ROLL_DEG,
-            )
-            validate_arm_ticks(chosen_arm, mid_ticks)
-            self._move_arm_interpolated(chosen_arm, mid_ticks, speed=0.35, hold_after=True)
-        except SafetyViolation:
-            pass
-        self._move_arm_interpolated(chosen_arm, table_ticks, speed=0.30, hold_after=True)
-        try:
-            d_snap = self.adapter.snap(wrist_cam)
-            saved_images["wrist_at_descent"] = self._save_run_image(run_dir, "wrist_at_descent.jpg", d_snap)
-        except Exception:
-            pass
-        self.adapter.set_torque_limit(chosen_arm, 6, SOFT_GRIP_TORQUE)
-        grip_final = self._move_arm_interpolated(
-            chosen_arm, {6: GRIP_CLOSED_POS}, speed=0.45, hold_after=True, apply_hold_limit=False
-        )
-        self._gripper_state[chosen_arm] = "soft_grip"
-        self._interruptible_pause(GRIPPER_SETTLE_SEC)
-        current_samples = []
-        for _ in range(5):
-            current_samples.append(round(self.adapter.read_current_units(chosen_arm, 6) * CURRENT_MA_PER_UNIT, 1))
-            self._interruptible_pause(0.06)
-        current_ma = max(current_samples) if current_samples else 0.0
-        grip_tick = int(self.adapter.read_arm_positions(chosen_arm).get(6, grip_final[6]))
-        # Tick alone is NOT reliable: an empty soft-close stalls near tick 2178 (> 2060).
-        grasp_detected = current_ma >= GRASP_CURRENT_MIN_MA
-        if grasp_detected:
-            grasp_reason = f"gripper holding current {current_ma} mA >= {GRASP_CURRENT_MIN_MA} mA"
-        else:
-            grasp_reason = (
-                f"no gripper resistance: holding current {current_ma} mA < {GRASP_CURRENT_MIN_MA} mA "
-                f"(final tick {grip_tick} ignored)"
-            )
+        parked_after_failure = False
+        if summary is None or not summary.get("grasp_detected") or stop_reason:
+            # Nothing held: park safely (arms folded, torque off) and report why.
+            try:
+                self._tool_park({"speed": 0.35})
+                parked_after_failure = True
+            except Exception:
+                self._all_torque_off()
 
-        # Lift back to hover while keeping soft-grip torque limit on servo 6
-        self._move_arm_interpolated(chosen_arm, hover_ticks, speed=0.4, hold_after=True)
-        self.adapter.set_torque_limit(chosen_arm, 6, SOFT_GRIP_TORQUE)
-
-        _timings["descent_grip_lift_sec"] = round(time.monotonic() - _t_desc, 3)
         _t_room = time.monotonic()
-
-        # Step 5: Optional room-camera verification & telemetry log
         room_cam_used = False
         room_camera_uid = None
         room_error = None
-        if verify_with_room_cam:
+        if verify_with_room_cam and summary is not None and summary.get("grasp_detected"):
             try:
                 room_snap = self.adapter.snap("room")
                 saved_images["room"] = self._save_run_image(run_dir, "room.jpg", room_snap)
@@ -1883,46 +2099,39 @@ class EtMcpExecutor:
                 room_camera_uid = room_snap.get("camera_uid")
             except Exception as exc:
                 room_error = str(exc)
-
         _timings["room_cam_sec"] = round(time.monotonic() - _t_room, 3)
         _timings["total_sec"] = round(time.monotonic() - _t_grasp_start, 3)
 
-        summary = {
-            "ok": True,
-            "stage": "completed",
-            "arm": chosen_arm,
-            "target": target,
-            "calibrated": is_calibrated,
-            "coarse_xy": [round(coarse_x, 4), round(coarse_y, 4)],
-            "final_xy": [round(cur_x, 4), round(cur_y, 4)],
-            "z_table_m": z_table_m,
-            "z_descend_m": z_descend_m,
-            "z_hover_m": round(z_hover_m, 4),
+        if summary is None:
+            summary = {
+                "ok": False,
+                "stage": "retry_stopped",
+                "arm": chosen_arm,
+                "target": target,
+                "grasp_detected": False,
+                "grasp_reason": stop_reason,
+                "head_calibration_pose": cal_head,
+            }
+        if stop_reason:
+            # Keep ok=True like the completed stage (callers check grasp_detected);
+            # stage + stop_reason explain why the retry loop stopped early.
+            summary["stage"] = "retry_stopped"
+            summary["stop_reason"] = stop_reason
+        elif not summary.get("grasp_detected"):
+            summary["stage"] = "grasp_failed"
+        summary.update({
             "timings_sec": _timings,
-            "centered": centered,
-            "servo_steps": len(servo_log),
-            "servo_log": servo_log,
-            "grasp_detected": grasp_detected,
-            "grasp_reason": grasp_reason,
-            "gripper_final_tick": grip_tick,
-            "gripper_current_ma": current_ma,
-            "gripper_current_samples_ma": current_samples,
-            "head_calibration_pose": cal_head,
-            "head_before": {str(k): v for k, v in head_before.items()},
-            "head_locked": {str(k): v for k, v in head_locked.items()},
-            "head_pose_source": self.calibration.head_pose_source,
-            "head_lock_ok": head_lock_ok,
-            "head_lock_attempts": head_lock_attempts,
-            "wrist_pitch_deg": {"hover": GRASP_HOVER_PITCH_DEG, "table": GRASP_TABLE_PITCH_DEG},
-            "wrist_roll_deg": GRASP_WRIST_ROLL_DEG,
-            "hover_ticks": hover_ticks,
-            "table_ticks": table_ticks,
+            "max_retries": max_retries,
+            "attempts_used": attempts_used,
+            "attempt_logs": attempt_logs,
+            "retry_reason": retry_reasons,
+            "parked_after_failure": parked_after_failure,
             "room_cam_used": room_cam_used,
             "room_camera_uid": room_camera_uid,
             "room_error": room_error,
             "run_dir": run_dir,
             "saved_images": saved_images,
-        }
+        })
         with open(os.path.join(run_dir, "telemetry.json"), "w", encoding="utf-8") as fh:
             json.dump({"head_locate": head_loc, **summary}, fh, indent=2, ensure_ascii=False)
         return summary

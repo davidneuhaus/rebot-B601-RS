@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit & --sim tests for E.T. Vision & Grasp v1."""
 
+import base64
 import json
 import os
 import shutil
@@ -200,11 +201,7 @@ class TestVisionLocateAndGraspLoop(unittest.TestCase):
     def test_grasp_object_4step_wrist_visual_servoing_convergence(self):
         # Simulate object slightly off-center in wrist camera, converging over 3 steps
         wrist_calls = {"n": 0}
-        wrist_seq = [
-            (0.72, 0.28),  # step 1: err_x=+0.22, err_y=-0.22 -> move forward & right
-            (0.60, 0.40),  # step 2: smaller error
-            (0.53, 0.48),  # step 3: |err| < 0.08 -> centered!
-        ]
+        wrist_seq = [(0.64, 0.42), (0.56, 0.56), (et_mcp_client.WRIST_SERVO_TARGET_CX + 0.01, et_mcp_client.WRIST_SERVO_TARGET_CY - 0.01)]
 
         def mock_locate(img_b64, target, camera):
             if camera == "head":
@@ -276,7 +273,9 @@ class TestVisionLocateAndGraspLoop(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertFalse(res["result"]["ok"])
         self.assertEqual(res["result"]["stage"], "head_locate")
-        self.assertEqual(adapter.write_count, 0)
+        # Only the head may move (to the calibration head pose); both arms stay untouched.
+        self.assertEqual(adapter.arm_pos["left"], dict(et_mcp_client.ARM_START_POSE))
+        self.assertEqual(adapter.arm_pos["right"], dict(et_mcp_client.ARM_START_POSE))
 
     def test_grasp_object_aborted_by_et_stop(self):
         entered_wrist = threading.Event()
@@ -327,6 +326,277 @@ class TestVisionLocateAndGraspLoop(unittest.TestCase):
         finally:
             executor._cancel_watchdog()
 
+
+class TestGraspFixesGraspTest1(unittest.TestCase):
+    """Fixes derived from live Grasp Test #1 (2026-12-26)."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="et_grasp_fix_")
+        self.cal_path = os.path.join(self.tmpdir, "cal.json")
+        self.audit_path = os.path.join(self.tmpdir, "audit.jsonl")
+        self.runs_dir = os.path.join(self.tmpdir, "runs")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _executor(self, locate_callback=None):
+        adapter = et_mcp_client.SimHardwareAdapter(tick_sleep=0.0, locate_callback=locate_callback)
+        ex = et_mcp_client.EtMcpExecutor(
+            adapter=adapter,
+            audit_log_path=self.audit_path,
+            calibration_path=self.cal_path,
+            grasp_runs_dir=self.runs_dir,
+        )
+        ex.hold_timeout_sec = 10.0
+        return adapter, ex
+
+    def test_positive_wrist_pitch_raises_joint4_points_down(self):
+        down = et_mcp_client.compute_so101_ik("right", 0.2, 0.018, 0.08, wrist_pitch_deg=35.0)
+        up = et_mcp_client.compute_so101_ik("right", 0.2, 0.018, 0.08, wrist_pitch_deg=-35.0)
+        self.assertGreater(down[4], 2250)
+        self.assertLess(up[4], 1700)
+        self.assertEqual(et_mcp_client.GRASP_HOVER_PITCH_DEG, 35.0)
+        self.assertEqual(et_mcp_client.GRASP_TABLE_PITCH_DEG, 16.0)
+
+    def test_old_calibration_file_falls_back_to_calibration_head_pose(self):
+        with open(self.cal_path, "w") as fh:
+            json.dump({"points": [
+                {"cx": 0.532, "cy": 0.752, "x_m": 0.22, "y_m": 0.0},
+                {"cx": 0.572, "cy": 0.742, "x_m": 0.205, "y_m": 0.025},
+                {"cx": 0.505, "cy": 0.738, "x_m": 0.205, "y_m": -0.025},
+                {"cx": 0.545, "cy": 0.768, "x_m": 0.185, "y_m": 0.0},
+            ]}, fh)
+        cal = et_mcp_client.HandEyeCalibration(path=self.cal_path)
+        self.assertTrue(cal.calibrated)
+        self.assertEqual((cal.head_pan, cal.head_tilt), (2048, 1958))
+        self.assertEqual(cal.head_pose_source, "fallback")
+
+    def test_calibrate_point_records_head_pose_and_persists(self):
+        adapter, ex = self._executor()
+        adapter.head_pos = {7: 2050, 8: 1958}
+        r = ex.execute_tool("et_calibrate_point", {"action": "add", "cx": 0.5, "cy": 0.75, "x_m": 0.2, "y_m": 0.0})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["result"]["head_tilt"], 1958)
+        cal2 = et_mcp_client.HandEyeCalibration(path=self.cal_path)
+        self.assertEqual((cal2.head_pan, cal2.head_tilt), (2050, 1958))
+        self.assertIn(cal2.head_pose_source, ("recorded_at_calibration", "calibration_file"))
+
+    def _grasp(self, current_units, stall_tick=None, extra_args=None):
+        seen = {"head_at_snap": None}
+        adapter_ref = {}
+
+        def snap_cb(camera):
+            if camera == "head":
+                seen["head_at_snap"] = dict(adapter_ref["a"].head_pos)
+            dummy = base64.b64encode(b"SIMJPEG").decode("ascii")
+            return {"camera": camera, "camera_uid": "sim", "image_base64": dummy, "bytes": 10}
+
+        def locate(img, target, camera):
+            if camera == "head":
+                return {"ok": True, "found": True, "label": target, "cx": 0.476, "cy": 0.844,
+                        "bbox": [0.45, 0.82, 0.5, 0.87], "confidence": 0.9}
+            return {"ok": True, "found": False, "note": "wrist lost"}
+
+        adapter, ex = self._executor(locate_callback=locate)
+        adapter_ref["a"] = adapter
+        adapter.snap_callback = snap_cb
+        adapter.head_pos = {7: 2048, 8: 1875}
+        adapter.read_current_units = lambda arm, sid: current_units
+        if stall_tick is not None:
+            orig = adapter.write_arm_positions
+
+            def stalled(arm, targets):
+                t = dict(targets)
+                if 6 in t and t[6] < stall_tick and adapter.torque_limits[arm][6] <= et_mcp_client.SOFT_GRIP_TORQUE:
+                    t[6] = stall_tick
+                orig(arm, t)
+            adapter.write_arm_positions = stalled
+        try:
+            gargs = {"target": "box", "arm": "right", "verify_with_room_cam": False}
+            gargs.update(extra_args or {})
+            res = ex.execute_tool("et_grasp_object", gargs)
+        finally:
+            ex._cancel_watchdog()
+        self.assertTrue(res["ok"], res)
+        return adapter, res["result"], seen
+
+    def test_grasp_locks_head_to_calibration_pose_and_pitches_down(self):
+        # max_retries=0: with 26 mA and no object tick this is an empty close, which now
+        # triggers closed-loop retries that switch to the steeper rim pitch.
+        adapter, r, seen = self._grasp(current_units=4, extra_args={"max_retries": 0})
+        self.assertEqual(seen["head_at_snap"][8], 1958)
+        self.assertEqual(r["head_calibration_pose"], {"7": 2048, "8": 1958} if "7" in r["head_calibration_pose"] else {7: 2048, 8: 1958})
+        # Positive pitch adds +35/+45 deg (~ +400/+512 ticks) on J4 versus a level wrist,
+        # which on hardware points the wrist camera DOWN (negative pitch looked at the ceiling).
+        fx, fy = r["final_xy"]
+        lvl_hover = et_mcp_client.compute_so101_ik("right", fx, fy, r["z_hover_m"], wrist_pitch_deg=0.0)
+        lvl_table = et_mcp_client.compute_so101_ik("right", fx, fy, r["z_table_m"], wrist_pitch_deg=0.0)
+        self.assertAlmostEqual(r["hover_ticks"][4] - lvl_hover[4], et_mcp_client.GRASP_HOVER_PITCH_DEG * et_mcp_client.TICKS_PER_DEG, delta=2)
+        self.assertAlmostEqual(r["table_ticks"][4] - lvl_table[4], et_mcp_client.GRASP_TABLE_PITCH_DEG * et_mcp_client.TICKS_PER_DEG, delta=2)
+        self.assertEqual(r["hover_ticks"][5], 1024)
+        self.assertEqual(r["table_ticks"][5], 1024)
+
+    def test_empty_soft_close_stall_at_2178_is_not_a_grasp(self):
+        # Grasp Test #1: empty grip, 26 mA, final tick 2178 -> previously false grasp_detected=true
+        adapter, r, _ = self._grasp(current_units=4, stall_tick=2178)
+        self.assertEqual(r["gripper_final_tick"], 2178)
+        self.assertAlmostEqual(r["gripper_current_ma"], 26.0, places=1)
+        self.assertFalse(r["grasp_detected"])
+        self.assertIn("no gripper resistance", r["grasp_reason"])
+
+    def test_real_resistance_is_a_grasp(self):
+        adapter, r, _ = self._grasp(current_units=20, stall_tick=2300)
+        self.assertGreaterEqual(r["gripper_current_ma"], 80.0)
+        self.assertTrue(r["grasp_detected"])
+
+
+
+class TestClosedLoopRetryAndRimGrasp(unittest.TestCase):
+    """Wider approach opening, position+current verification, closed-loop retry, rim grasp."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="et_retry_")
+        self.cal_path = os.path.join(self.tmpdir, "cal.json")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _executor(self, locate):
+        adapter = et_mcp_client.SimHardwareAdapter(tick_sleep=0.0, locate_callback=locate)
+        ex = et_mcp_client.EtMcpExecutor(
+            adapter=adapter,
+            audit_log_path=os.path.join(self.tmpdir, "audit.jsonl"),
+            calibration_path=self.cal_path,
+            grasp_runs_dir=os.path.join(self.tmpdir, "runs"),
+        )
+        ex.hold_timeout_sec = 10.0
+        return adapter, ex
+
+    @staticmethod
+    def _head(cx, cy, found=True):
+        return {"ok": True, "found": found, "label": "t", "cx": cx, "cy": cy, "confidence": 0.9}
+
+    def _stall_close(self, adapter, stall_for_close):
+        """stall_for_close(close_index) -> tick where the soft close stalls."""
+        closes = {"n": 0}
+        orig = adapter.write_arm_positions
+        opens = []
+
+        def wrapped(arm, targets):
+            t = dict(targets)
+            if 6 in t and t[6] >= 2600:
+                opens.append(t[6])
+            if 6 in t and t[6] <= et_mcp_client.GRIP_CLOSED_POS + 5 and adapter.torque_limits[arm][6] <= et_mcp_client.SOFT_GRIP_TORQUE:
+                closes["n"] += 1
+                st = stall_for_close(closes["n"])
+                if st is not None:
+                    t[6] = st
+            orig(arm, t)
+        adapter.write_arm_positions = wrapped
+        return opens
+
+    def _grasp(self, target, locate, stall_for_close, current_units=2, args=None, calibrated=False):
+        if calibrated:
+            shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".et_hand_eye_cal.json"), self.cal_path)
+        adapter, ex = self._executor(locate)
+        adapter.read_current_units = lambda arm, sid: current_units
+        opens = self._stall_close(adapter, stall_for_close)
+        gargs = {"target": target, "arm": "right", "verify_with_room_cam": False}
+        gargs.update(args or {})
+        try:
+            res = ex.execute_tool("et_grasp_object", gargs)
+        finally:
+            ex._cancel_watchdog()
+        return adapter, res, opens
+
+    def _fixed(self, cx=0.476, cy=0.844):
+        def locate(img, target, camera):
+            if camera == "head":
+                return self._head(cx, cy)
+            return {"ok": True, "found": False, "note": "wrist lost"}
+        return locate
+
+    def test_wider_gripper_open_within_joint_limits(self):
+        self.assertGreater(et_mcp_client.GRIPPER_OPEN_TICK, et_mcp_client.GRIP_OPEN_POS)
+        self.assertLessEqual(et_mcp_client.GRIPPER_OPEN_TICK, et_mcp_client.JOINT_LIMITS[6][1])
+        _, res, opens = self._grasp("box", self._fixed(), lambda n: 2300, current_units=20)
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(opens)
+        self.assertIn(et_mcp_client.GRIPPER_OPEN_TICK, opens)
+        self.assertLessEqual(max(opens), et_mcp_client.JOINT_LIMITS[6][1])
+        self.assertEqual(res["result"]["gripper_open_target_tick"], et_mcp_client.GRIPPER_OPEN_TICK)
+
+    def test_light_object_wide_tick_low_current_is_grasp(self):
+        # White box: tick 2245 at 6.5 mA was a real grasp (old 80 mA-only rule said false).
+        _, res, _ = self._grasp("box", self._fixed(), lambda n: 2245, current_units=1)
+        r = res["result"]
+        self.assertEqual(r["gripper_final_tick"], 2245)
+        self.assertLess(r["gripper_current_ma"], 80.0)
+        self.assertTrue(r["grasp_detected"])
+        self.assertEqual(r["attempts_used"], 1)
+
+    def test_empty_close_retries_then_succeeds_with_rim_grasp(self):
+        _, res, _ = self._grasp("box", self._fixed(), lambda n: 2188 if n == 1 else 2360)
+        r = res["result"]
+        self.assertFalse(r["attempt_logs"][0]["grasp_detected"])
+        self.assertEqual(r["attempt_logs"][0]["gripper_final_tick"], 2188)
+        self.assertEqual(r["attempts_used"], 2)
+        self.assertTrue(r["grasp_detected"])
+        self.assertEqual(r["attempt_logs"][1]["style"], "rim")
+        self.assertTrue(r["retry_reason"])
+        self.assertIn("attempt_2_head", r["saved_images"])
+
+    def test_cup_uses_rim_grasp_on_first_attempt(self):
+        _, res, _ = self._grasp("gruener Becher / green cup", self._fixed(), lambda n: 2360)
+        r = res["result"]
+        self.assertEqual(r["grasp_style_used"], "rim")
+        self.assertEqual(r["wrist_pitch_deg"]["table"], et_mcp_client.GRASP_RIM_PITCH_DEG)
+        self.assertGreater(r["z_descend_m"], r["z_table_m"])
+        self.assertTrue(r["grasp_detected"])
+
+    def test_retry_stops_when_target_not_found(self):
+        calls = {"head": 0}
+
+        def locate(img, target, camera):
+            if camera == "head":
+                calls["head"] += 1
+                return self._head(0.476, 0.844, found=calls["head"] == 1)
+            return {"ok": True, "found": False}
+        _, res, _ = self._grasp("box", locate, lambda n: 2188)
+        r = res["result"]
+        self.assertEqual(r["stage"], "retry_stopped")
+        self.assertIn("no longer found", r["stop_reason"])
+        self.assertFalse(r["grasp_detected"])
+        self.assertTrue(r["parked_after_failure"])
+        self.assertEqual(calls["head"], 2)
+
+    def test_retry_stops_when_target_moved_out_of_reach(self):
+        calls = {"head": 0}
+
+        def locate(img, target, camera):
+            if camera == "head":
+                calls["head"] += 1
+                if calls["head"] > 1:
+                    return self._head(0.9, 0.99)
+                return self._head(0.476, 0.844)
+            return {"ok": True, "found": False}
+        _, res, _ = self._grasp("box", locate, lambda n: 2188, calibrated=True)
+        r = res["result"]
+        self.assertEqual(calls["head"], 2, r.get("attempt_logs"))
+        self.assertEqual(r["stage"], "retry_stopped", r.get("attempt_logs"))
+        self.assertIn("outside safe reach", r["stop_reason"])
+        self.assertTrue(r["parked_after_failure"])
+
+    def test_retries_bounded_and_parks_after_failure(self):
+        adapter, res, _ = self._grasp("box", self._fixed(), lambda n: 2188, args={"max_retries": 2})
+        r = res["result"]
+        self.assertEqual(r["attempts_used"], 3)
+        self.assertFalse(r["grasp_detected"])
+        self.assertTrue(r["parked_after_failure"])
+        bad = et_mcp_client.EtMcpExecutor(adapter=adapter, calibration_path=self.cal_path, grasp_runs_dir=self.tmpdir)
+        out = bad.execute_tool("et_grasp_object", {"target": "box", "max_retries": 9})
+        self.assertFalse(out["ok"])
+        bad._cancel_watchdog()
 
 if __name__ == "__main__":
     unittest.main()
