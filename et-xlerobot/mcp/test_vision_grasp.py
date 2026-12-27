@@ -1989,6 +1989,149 @@ class TestCupV19LiftAndHeadHeld(unittest.TestCase):
             case.tearDown()
 
 
+class TestCupV20HeadBeforeAfterCompare(unittest.TestCase):
+    """cup_v20: the head post-lift check compares the BEFORE and AFTER head images in one request."""
+
+    setUp = TestCupV10GripperClose.setUp
+    tearDown = TestCupV10GripperClose.tearDown
+
+    @staticmethod
+    def _jpeg(color):
+        import io
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new("RGB", (320, 180), color).save(buf, format="JPEG")
+        import base64
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+    def test_higher_lift_from_v19_is_kept(self):
+        self.assertAlmostEqual(et_mcp_client.RIM_POST_LIFT_Z_M, 0.040, places=3)
+
+    def test_head_check_sends_before_and_after_together(self):
+        import base64, io
+        from PIL import Image
+        before = self._jpeg((200, 30, 30))
+        after = self._jpeg((30, 30, 200))
+        seen = []
+
+        def locate(img, question, camera):
+            seen.append((camera, question, img))
+            return {"ok": True, "found": True, "note": "moved upward and dangling from the jaws", "confidence": 0.9}
+
+        def snap(camera):
+            return {"camera": camera, "image_base64": after}
+
+        adapter = et_mcp_client.SimHardwareAdapter(tick_sleep=0.0, snap_callback=snap, locate_callback=locate)
+        ex = et_mcp_client.EtMcpExecutor(
+            adapter=adapter,
+            audit_log_path=os.path.join(self.tmpdir, "audit.jsonl"),
+            calibration_path=os.path.join(self.tmpdir, "cal.json"),
+            grasp_runs_dir=os.path.join(self.tmpdir, "runs"),
+        )
+        run_dir = os.path.join(self.tmpdir, "run")
+        os.makedirs(run_dir, exist_ok=True)
+        out = ex._post_lift_vision_check("pinker Becher", "wrist_right", run_dir, "", {}, before_head_b64=before)
+        head_calls = [c for c in seen if c[0] == "head"]
+        self.assertEqual(len(head_calls), 1)
+        q = head_calls[0][1]
+        self.assertIn("LEFT half", q)
+        self.assertIn("BEFORE grasping", q)
+        self.assertIn("RIGHT half", q)
+        self.assertIn("AFTER the gripper closed and the arm lifted", q)
+        pair = Image.open(io.BytesIO(base64.b64decode(head_calls[0][2])))
+        self.assertGreater(pair.width, pair.height * 1.8)
+        left = pair.getpixel((pair.width // 4, pair.height // 2))
+        right = pair.getpixel((3 * pair.width // 4, pair.height // 2))
+        self.assertGreater(left[0], left[2], (left, right))
+        self.assertGreater(right[2], right[0], (left, right))
+        self.assertTrue(out["views"]["head"]["before_after_compare"])
+        self.assertTrue(out["head_held"])
+        wrist_calls = [c for c in seen if c[0] == "wrist_right"]
+        self.assertEqual(len(wrist_calls), 1)
+        self.assertNotIn("LEFT half", wrist_calls[0][1])
+        self.assertEqual(wrist_calls[0][2], after)
+
+    def test_note_overrides_found_false_when_cup_tilted(self):
+        before = self._jpeg((200, 30, 30))
+        after = self._jpeg((30, 30, 200))
+
+        def run(note, found):
+            def locate(img, question, camera):
+                return {"ok": True, "found": found, "note": note, "confidence": 0.98}
+            adapter = et_mcp_client.SimHardwareAdapter(
+                tick_sleep=0.0,
+                snap_callback=lambda camera: {"camera": camera, "image_base64": after},
+                locate_callback=locate,
+            )
+            ex = et_mcp_client.EtMcpExecutor(
+                adapter=adapter,
+                audit_log_path=os.path.join(self.tmpdir, "audit.jsonl"),
+                calibration_path=os.path.join(self.tmpdir, "cal.json"),
+                grasp_runs_dir=os.path.join(self.tmpdir, "runs"),
+            )
+            run_dir = os.path.join(self.tmpdir, "run")
+            os.makedirs(run_dir, exist_ok=True)
+            return ex._post_lift_vision_check("pinker Becher", "wrist_right", run_dir, "", {}, before_head_b64=before)
+
+        held = run(
+            "The pink cup in the RIGHT half is tilted, shifted, and being held by the black gripper, "
+            "no longer standing upright in the same place as in the LEFT half.",
+            False,
+        )
+        self.assertTrue(held["views"]["head"]["before_after_compare"])
+        self.assertFalse(held["views"]["head"]["model_found"])
+        self.assertTrue(held["head_held"], held)
+        self.assertTrue(held["held"], held)
+
+        missed = run("still on table", False)
+        self.assertFalse(missed["head_held"], missed)
+        self.assertFalse(missed["held"], missed)
+
+    def test_missing_before_image_falls_back_to_single_image(self):
+        after = self._jpeg((30, 30, 200))
+        seen = []
+
+        def locate(img, question, camera):
+            seen.append((camera, question, img))
+            return {"ok": True, "found": False, "note": "still on table", "confidence": 0.9}
+
+        adapter = et_mcp_client.SimHardwareAdapter(
+            tick_sleep=0.0,
+            snap_callback=lambda camera: {"camera": camera, "image_base64": after},
+            locate_callback=locate,
+        )
+        ex = et_mcp_client.EtMcpExecutor(
+            adapter=adapter,
+            audit_log_path=os.path.join(self.tmpdir, "audit.jsonl"),
+            calibration_path=os.path.join(self.tmpdir, "cal.json"),
+            grasp_runs_dir=os.path.join(self.tmpdir, "runs"),
+        )
+        run_dir = os.path.join(self.tmpdir, "run")
+        os.makedirs(run_dir, exist_ok=True)
+        out = ex._post_lift_vision_check("pinker Becher", "wrist_right", run_dir, "", {}, before_head_b64=None)
+        head = [c for c in seen if c[0] == "head"][0]
+        self.assertEqual(head[2], after)
+        self.assertNotIn("Image 1", head[1])
+        self.assertFalse(out["views"]["head"]["before_after_compare"])
+        self.assertFalse(out["held"])
+
+    def test_grasp_passes_start_head_image_and_compare_can_confirm(self):
+        case = TestCupV13WristOverridesHeadFalseNegative("test_sensor_wrist_held_head_not_held_confirms_grasp")
+        case.setUp()
+        try:
+            r, _ = case._run_views(
+                {"head": case.HELD, "wrist_right": case.NOT_HELD},
+                stall=1997,
+                current_units=115.0,
+            )
+            self.assertTrue(r["grasp_detected"], r)
+            pl = r["attempt_logs"][0]["post_lift_vision"]
+            # Simulated frames are not real JPEGs, so the check falls back cleanly.
+            self.assertFalse(pl["views"]["head"]["before_after_compare"])
+        finally:
+            case.tearDown()
+
+
 if __name__ == "__main__":
     unittest.main()
 

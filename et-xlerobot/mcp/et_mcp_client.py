@@ -2230,8 +2230,81 @@ class EtMcpExecutor:
         self._gripper_state[arm] = "open"
         return pos
 
-    def _post_lift_vision_check(self, target: str, wrist_cam: str, run_dir: str, prefix: str, saved_images: Dict[str, Optional[str]]) -> Dict[str, Any]:
-        """Ask vision whether the target is actually held after the lift."""
+    @staticmethod
+    def _side_by_side_jpeg_b64(before_b64: str, after_b64: str) -> Optional[str]:
+        """cup_v20: put the BEFORE head image (left) and AFTER head image (right) into one JPEG.
+
+        The vision endpoint accepts a single image, so both photos travel in one request.
+        Returns None when the images cannot be decoded (e.g. simulated frames) or no JPEG
+        encoder is available, so the caller falls back to the single-image check.
+        """
+        try:
+            before = base64.b64decode(before_b64)
+            after = base64.b64decode(after_b64)
+        except Exception:
+            return None
+        try:
+            import io
+            from PIL import Image  # optional; present on the robot Macs, never required
+            a = Image.open(io.BytesIO(before)).convert("RGB")
+            b = Image.open(io.BytesIO(after)).convert("RGB")
+            h = 540
+            a = a.resize((max(1, round(a.width * h / a.height)), h))
+            b = b.resize((max(1, round(b.width * h / b.height)), h))
+            gap = 12
+            canvas = Image.new("RGB", (a.width + gap + b.width, h), (255, 255, 255))
+            canvas.paste(a, (0, 0))
+            canvas.paste(b, (a.width + gap, 0))
+            buf = io.BytesIO()
+            canvas.save(buf, format="JPEG", quality=85)
+            return base64.b64encode(buf.getvalue()).decode("ascii")
+        except Exception:
+            pass
+        try:
+            import subprocess
+            import tempfile
+            with tempfile.TemporaryDirectory() as td:
+                pa, pb, po = (os.path.join(td, n) for n in ("before.jpg", "after.jpg", "pair.jpg"))
+                with open(pa, "wb") as fh:
+                    fh.write(before)
+                with open(pb, "wb") as fh:
+                    fh.write(after)
+                subprocess.run(
+                    ["ffmpeg", "-v", "error", "-y", "-i", pa, "-i", pb, "-filter_complex",
+                     "[0:v]scale=-2:540[a];[1:v]scale=-2:540[b];[a][b]hstack=inputs=2", "-q:v", "3", po],
+                    check=True, timeout=8, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                with open(po, "rb") as fh:
+                    data = fh.read()
+            return base64.b64encode(data).decode("ascii") if data[:2] == b"\xff\xd8" else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _before_after_note_verdict(note: str) -> Optional[bool]:
+        """cup_v20: read the before/after head comparison from the model's note."""
+        low = str(note or "").lower()
+        if not low:
+            return None
+        negative = ("still on table", "still sitting", "not held", "not lifted")
+        positive = (
+            "tilted", "held by", "dangling", "lifted", "moved upward",
+            "shifted", "no longer standing", "in the air",
+        )
+        if any(k in low for k in negative):
+            return False
+        if "not tilted" in low or "not shifted" in low or "still upright" in low:
+            return False
+        if any(k in low for k in positive):
+            return True
+        return None
+
+    def _post_lift_vision_check(self, target: str, wrist_cam: str, run_dir: str, prefix: str, saved_images: Dict[str, Optional[str]], before_head_b64: Optional[str] = None) -> Dict[str, Any]:
+        """Ask vision whether the target is actually held after the lift.
+
+        cup_v20: when the head image from BEFORE the grasp is available, the head check
+        compares that image with the post-lift head image in one vision request.
+        """
         question = (
             f"VERIFICATION QUESTION: Is the '{target}' currently hanging in the air, lifted by the "
             f"robot gripper jaws (it may hang slightly tilted), or is it still standing firmly on "
@@ -2249,13 +2322,49 @@ class EtMcpExecutor:
                 b64 = snap.get("image_base64") or ""
                 if not b64:
                     continue
-                loc = self.adapter.locate_object(b64, question, cam)
+                cam_question = question
+                compared = False
+                if cam == "head" and before_head_b64:
+                    pair = self._side_by_side_jpeg_b64(before_head_b64, b64)
+                    if pair:
+                        saved_images[prefix + "post_lift_head_compare"] = self._save_run_image(
+                            run_dir, prefix + "post_lift_head_compare.jpg", {"image_base64": pair}
+                        )
+                        b64 = pair
+                        compared = True
+                        cam_question = (
+                            "VERIFICATION QUESTION: LEFT half = photo BEFORE grasping. "
+                            "RIGHT half = photo AFTER the gripper closed and the arm lifted. "
+                            f"Look only at the '{target}'. In the RIGHT half it may be partly cut off "
+                            "at the bottom edge and tilted. "
+                            "Answer found=true if it in the RIGHT half is tilted, shifted, held by the black "
+                            "gripper, or no longer standing upright in the same place as in the LEFT half. "
+                            "Answer found=false and write 'still on table' ONLY if it in the RIGHT half is "
+                            "still standing upright in exactly the same spot as in the LEFT half. "
+                            "Always describe in the note what changed between LEFT and RIGHT."
+                        )
+                loc = self.adapter.locate_object(b64, cam_question, cam)
+                view_found = bool(loc.get("found"))
+                note_verdict = None
+                if compared:
+                    # cup_v20: on the side-by-side image the vision model returns found=false
+                    # even when its note says the cup is tilted and held (checked on the
+                    # run-5 and cup_v19 pairs). The note separates held from still-on-table.
+                    note_verdict = self._before_after_note_verdict(str(loc.get("note", "")))
+                    if note_verdict is not None:
+                        view_found = note_verdict
                 out["views"][cam] = {
-                    "found": bool(loc.get("found")),
+                    "found": view_found,
                     "note": str(loc.get("note", ""))[:200],
                     "confidence": loc.get("confidence"),
                     "model": loc.get("model"),
                 }
+                if compared:
+                    out["views"][cam]["model_found"] = bool(loc.get("found"))
+                    out["views"][cam]["note_verdict"] = note_verdict
+                if cam == "head":
+                    out["views"][cam]["before_after_compare"] = compared
+                    out["head_before_after_compare"] = compared
                 out["checked"] = True
             except Exception as exc:
                 out["views"][cam] = {"error": str(exc)[:200]}
@@ -3349,7 +3458,9 @@ class EtMcpExecutor:
 
             post_lift = None
             if grasp_detected:
-                post_lift = self._post_lift_vision_check(target, wrist_cam, run_dir, prefix, saved_images)
+                post_lift = self._post_lift_vision_check(
+                    target, wrist_cam, run_dir, prefix, saved_images, before_head_b64=head_b64
+                )
                 head_note = str(((post_lift.get("views") or {}).get("head") or {}).get("note", "")).lower()
                 head_says_on_table = any(
                     k in head_note for k in ("still on table", "still sitting", "not held", "not lifted")
