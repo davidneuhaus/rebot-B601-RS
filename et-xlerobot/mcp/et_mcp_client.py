@@ -304,6 +304,32 @@ RIM_WRIST_SERVO_MAX_STEPS = 2
 RIM_WRIST_SERVO_MAX_STEP_M = 0.045
 RIM_WRIST_SERVO_TOL = 0.045
 RIM_WRIST_MIN_CONFIDENCE = 0.45
+# cup_v9: David's rim photo (wrist_right, left jaw INSIDE the pink cup, right jaw outside)
+# shows the cup-opening centre at about (0.347, 0.652); the rim wall passes between the
+# jaws at x ~= 0.52. That photo is taken AT the rim. Hover wrist frames see the same cup
+# higher in the image (cup_v8 hover opening centre ~(0.36, 0.53), cup_v7 hover near the
+# taught wrist ~(0.37, 0.31)), so the hover servo keeps its own target and the rim-photo
+# pixel is recorded for the descent view instead of being chased at hover.
+RIM_PHOTO_OPENING_CX = 0.347
+RIM_PHOTO_OPENING_CY = 0.652
+RIM_PHOTO_WALL_X = 0.52
+# cup_v9 tip-aware wrist placement. The jaw contact used for the rim straddle is
+# ~11 cm from the wrist (body-model grasp point 0.120 m, jaw tip 0.157 m).
+# cup_v8 commanded the WRIST onto the head-camera cup point, so the jaws landed
+# ~3-5 cm short. Place the 11 cm point on that cup point instead.
+RIM_TIP_LENGTH_M = 0.11
+# Elevation of the tip vector used only for this placement. David's later rim poses
+# measure -121.8 deg and -131.6 deg; -115 deg is inside the -108..-122 band and,
+# together with the straddle yaw bias, lands the wrist on his measured wrist.
+# The executed motion still holds RIM_TAUGHT_GRIPPER_ELEV_DEG (-101.15).
+RIM_TIP_OFFSET_ELEV_DEG = -115.0
+# The tip vector is radial. David's taught wrist is also ~2 cm further toward -Y
+# (more negative yaw) than a purely radial offset from the cup_v8 head point.
+RIM_STRADDLE_YAW_BIAS_DEG = -5.0
+# Wrist-camera snap (bridge helper timeout 10 s) failed transiently on cup_v8
+# attempts 1-2. Retry with a short backoff before falling back.
+CAM_SNAP_RETRIES = 2
+CAM_SNAP_RETRY_BACKOFF_SEC = 0.35
 
 
 def normalize_camera_name(camera: Any) -> str:
@@ -745,6 +771,34 @@ class SimHardwareAdapter(HardwareAdapter):
 # ---------------------------------------------------------------------------
 # System 0 & System 1 — Analytical IK, Safety Validation, and Tool Executor
 # ---------------------------------------------------------------------------
+
+def wrist_target_for_tip(
+    x_tip: float,
+    y_tip: float,
+    z_tip: float,
+    elev_deg: float = RIM_TIP_OFFSET_ELEV_DEG,
+    length_m: float = RIM_TIP_LENGTH_M,
+    yaw_bias_deg: float = 0.0,
+) -> Tuple[float, float, float]:
+    """Wrist position that puts the point length_m along the gripper onto the tip target.
+
+    tip = wrist + L * [cos(elev)*cos(yaw), cos(elev)*sin(yaw), sin(elev)]
+    wrist = tip - that vector.
+    yaw_bias_deg rotates the resulting wrist around the arm base so the rim straddle
+    can sit slightly off the radial line (David's taught poses).
+    """
+    yaw = math.atan2(float(y_tip), float(x_tip))
+    elev = math.radians(float(elev_deg))
+    length = float(length_m)
+    wx = float(x_tip) - length * math.cos(elev) * math.cos(yaw)
+    wy = float(y_tip) - length * math.cos(elev) * math.sin(yaw)
+    wz = float(z_tip) - length * math.sin(elev)
+    bias = math.radians(float(yaw_bias_deg))
+    if abs(bias) > 1e-12:
+        cb, sb = math.cos(bias), math.sin(bias)
+        wx, wy = wx * cb - wy * sb, wx * sb + wy * cb
+    return wx, wy, wz
+
 
 def rim_topdown_wrist_delta(
     cx: float,
@@ -2041,6 +2095,68 @@ class EtMcpExecutor:
         except Exception:
             return None
 
+    def _snap_with_retry(self, camera: str, retries: int = CAM_SNAP_RETRIES) -> Dict[str, Any]:
+        """Snap a camera, retrying transient et_cam_snap timeouts with a short backoff."""
+        last: Optional[Exception] = None
+        attempts = max(0, int(retries)) + 1
+        for i in range(attempts):
+            try:
+                snap = self.adapter.snap(camera)
+                if snap and snap.get("image_base64"):
+                    if i:
+                        snap = dict(snap)
+                        snap["snap_attempts"] = i + 1
+                    return snap
+                last = RuntimeError(f"{camera} snap returned no image_base64")
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                last = exc
+            if i + 1 < attempts:
+                self._interruptible_pause(CAM_SNAP_RETRY_BACKOFF_SEC * (i + 1))
+        if last is None:
+            last = RuntimeError(f"{camera} snap failed")
+        raise last
+
+    def _apply_rim_tip_offset(
+        self, arm: str, tip_x: float, tip_y: float, z_rim: float, z_hover: float
+    ) -> Tuple[float, float, Dict[str, Any]]:
+        """Move the wrist so the 11 cm jaw point, not the wrist, sits on the cup point."""
+        wx, wy, wz = wrist_target_for_tip(
+            tip_x, tip_y, z_rim,
+            elev_deg=RIM_TIP_OFFSET_ELEV_DEG,
+            length_m=RIM_TIP_LENGTH_M,
+            yaw_bias_deg=RIM_STRADDLE_YAW_BIAS_DEG,
+        )
+        info: Dict[str, Any] = {
+            "tip_xy_m": [round(tip_x, 4), round(tip_y, 4)],
+            "wrist_xy_m": [round(wx, 4), round(wy, 4)],
+            "tip_length_m": RIM_TIP_LENGTH_M,
+            "offset_elev_deg": RIM_TIP_OFFSET_ELEV_DEG,
+            "straddle_yaw_bias_deg": RIM_STRADDLE_YAW_BIAS_DEG,
+            "predicted_wrist_z_m": round(wz, 4),
+            "commanded_rim_z_m": round(z_rim, 4),
+        }
+        cx, cy, reach = self._clamp_rim_reach_xy(wx, wy, z_rim, z_hover)
+        if reach.get("pulled") or reach.get("refused"):
+            # The cup point is already a reachable wrist-scale target (cup_v6 grounded
+            # near David's wrist). Pushing it further out would be clipped back and
+            # would spoil the lateral straddle, so keep the aligned point.
+            info["reach"] = reach
+            info["applied"] = False
+            info["skipped"] = "tip offset would leave the rim reach envelope"
+            return tip_x, tip_y, info
+        try:
+            self._compute_table_ticks(arm, cx, cy, z_rim)
+            self._compute_hover_ticks(arm, cx, cy, z_hover, z_rim)
+        except SafetyViolation as exc:
+            info["unreachable"] = str(exc)[:180]
+            info["applied"] = False
+            return tip_x, tip_y, info
+        info["applied"] = True
+        info["wrist_xy_m"] = [round(cx, 4), round(cy, 4)]
+        return cx, cy, info
+
     def _rim_topdown_wrist_servo(
         self,
         arm: str,
@@ -2060,7 +2176,7 @@ class EtMcpExecutor:
         log: List[Dict[str, Any]] = []
         centered = False
         try:
-            w_snap = self.adapter.snap(wrist_cam)
+            w_snap = self._snap_with_retry(wrist_cam)
             saved_images[prefix + "wrist_topdown"] = self._save_run_image(
                 run_dir, prefix + "wrist_topdown.jpg", w_snap
             )
@@ -2075,7 +2191,7 @@ class EtMcpExecutor:
                 raise InterruptedError("Grasp aborted by et_stop during rim wrist servoing.")
             if step > 1:
                 try:
-                    w_snap = self.adapter.snap(wrist_cam)
+                    w_snap = self._snap_with_retry(wrist_cam)
                     saved_images[f"{prefix}wrist_rim_step_{step}"] = self._save_run_image(
                         run_dir, f"{prefix}wrist_rim_step_{step}.jpg", w_snap
                     )
@@ -2093,7 +2209,7 @@ class EtMcpExecutor:
                 retries += 1
                 try:
                     self._interruptible_pause(0.15)
-                    w_snap = self.adapter.snap(wrist_cam)
+                    w_snap = self._snap_with_retry(wrist_cam)
                     w_b64 = (w_snap or {}).get("image_base64") or ""
                     if w_b64:
                         w_loc = self.adapter.locate_object(w_b64, target, wrist_cam)
@@ -2381,6 +2497,7 @@ class EtMcpExecutor:
             if style == "rim":
                 z_hover_m = min(WORKSPACE_Z_MAX - 0.01, z_table_m + RIM_HOVER_ABOVE_TABLE_M)
             prefix = "" if attempt == 1 else f"attempt_{attempt}_"
+            rim_tip_reference = None
 
             # Step 1: Coarse head-camera localization (fresh photo on every attempt)
             _t0 = time.monotonic()
@@ -2580,10 +2697,36 @@ class EtMcpExecutor:
                         )
                     except SafetyViolation:
                         pass
+                # cup_v9: the head/wrist alignment above is the cup point. Command the
+                # wrist so the 11 cm jaw point lands there, then hover above that wrist
+                # before the straight vertical descent.
+                tip_x, tip_y = float(cur_x), float(cur_y)
+                rim_tip_reference = (tip_x, tip_y)
+                new_x, new_y, tip_info = self._apply_rim_tip_offset(
+                    chosen_arm, tip_x, tip_y, z_descend_m, z_hover_m
+                )
+                if tip_info.get("applied") and (abs(new_x - cur_x) > 0.001 or abs(new_y - cur_y) > 0.001):
+                    try:
+                        new_table, new_z_desc = self._compute_table_ticks(chosen_arm, new_x, new_y, z_descend_m)
+                        new_hover, new_z_hover, _ = self._compute_hover_ticks(
+                            chosen_arm, new_x, new_y, z_hover_m, new_z_desc
+                        )
+                        self._move_arm_interpolated(chosen_arm, new_hover, speed=0.30, hold_after=True)
+                        cur_x, cur_y = new_x, new_y
+                        table_ticks, z_descend_m = new_table, new_z_desc
+                        hover_ticks, z_hover_m = new_hover, new_z_hover
+                        tip_info["tip_offset_moved"] = True
+                    except SafetyViolation as exc:
+                        tip_info["applied"] = False
+                        tip_info["tip_offset_moved"] = False
+                        tip_info["move_refused"] = str(exc)[:180]
+                else:
+                    tip_info["tip_offset_moved"] = False
+                servo_log.append({"step": "tip_offset", "mode": "cup_v9_tip_offset", **tip_info})
             for step in range(1, servo_steps_this + 1):
                 if self.abort_event.is_set():
                     raise InterruptedError("Grasp aborted by et_stop during visual servoing.")
-                w_snap = self.adapter.snap(wrist_cam)
+                w_snap = self._snap_with_retry(wrist_cam)
                 w_img_path = self._save_run_image(run_dir, f"{prefix}wrist_step_{step}.jpg", w_snap)
                 saved_images[f"{prefix}wrist_step_{step}"] = w_img_path
                 w_b64 = w_snap.get("image_base64") or ""
@@ -2596,7 +2739,7 @@ class EtMcpExecutor:
                 while not w_loc.get("found") and retries < WRIST_LOCATE_RETRIES:
                     retries += 1
                     self._interruptible_pause(0.2)
-                    w_snap = self.adapter.snap(wrist_cam)
+                    w_snap = self._snap_with_retry(wrist_cam)
                     w_img_path = self._save_run_image(run_dir, f"{prefix}wrist_step_{step}_retry_{retries}.jpg", w_snap)
                     saved_images[f"{prefix}wrist_step_{step}_retry_{retries}"] = w_img_path
                     w_b64 = w_snap.get("image_base64") or ""
@@ -2900,7 +3043,8 @@ class EtMcpExecutor:
             }
 
             if style == "rim":
-                prev_rim_xy = (float(cur_x), float(cur_y))
+                # Keep the uncompensated cup point so a retry does not add the tip offset twice.
+                prev_rim_xy = tuple(rim_tip_reference) if rim_tip_reference is not None else (float(cur_x), float(cur_y))
                 prev_rim_failed = not grasp_detected
             if grasp_detected:
                 break

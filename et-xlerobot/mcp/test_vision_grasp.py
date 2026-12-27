@@ -1094,7 +1094,12 @@ class TestCupV6TopDownRimUpgrades(unittest.TestCase):
         self.assertTrue(res["ok"], res)
         logs = res["result"]["attempt_logs"]
         self.assertGreaterEqual(len(logs), 2, logs)
-        r1 = math.hypot(*logs[0]["final_xy"])
+        # cup_v9: final_xy is the tip-compensated wrist. Compare the uncompensated cup point.
+        tip0 = None
+        for step in logs[0].get("servo_log", []):
+            if step.get("mode") == "cup_v9_tip_offset":
+                tip0 = step.get("tip_xy_m")
+        r1 = math.hypot(*(tip0 or logs[0]["final_xy"]))
         r2 = math.hypot(*logs[1]["coarse_xy"])
         self.assertGreaterEqual(r2 + 1e-4, r1 - 0.003, (logs[0]["final_xy"], logs[1]["coarse_xy"], logs[1].get("rim_shift")))
         kept = ((logs[1].get("rim_shift") or {}).get("reach") or {}).get("retry_kept_previous")
@@ -1112,7 +1117,11 @@ class TestCupV6TopDownRimUpgrades(unittest.TestCase):
         res, _ = self._run(locate, lambda n: 2360, args={"grasp_style": "rim", "max_retries": 0})
         self.assertTrue(res["ok"], res)
         r = res["result"]
+        # This fixture already grounds near David's taught wrist, so cup_v9 skips the
+        # tip offset rather than pushing past the rim reach envelope.
         self.assertEqual(r["coarse_xy"], r["final_xy"])
+        tip = next(s for s in r.get("servo_log", []) if s.get("mode") == "cup_v9_tip_offset")
+        self.assertFalse(tip.get("applied"))
         self.assertTrue(any(s.get("fallback") for s in r.get("servo_log", [])), r.get("servo_log"))
 
 
@@ -1309,6 +1318,89 @@ class TestCupV8ReachPitchAndVerticalDescent(unittest.TestCase):
         expected = (math.hypot(0.2620, -0.0900) - ex._rim_reach_limit_horiz(-0.055, 0.05)) * 100.0
         self.assertAlmostEqual(miss["missing_cm"], round(expected, 1), places=1)
         self.assertIsNone(ex._rim_honest_reach_miss([{"reach_clipped": False}], 0.22, -0.09, -0.055, 0.05))
+
+
+
+class TestCupV9TipOffset(unittest.TestCase):
+    """cup_v9: tip-aware wrist placement, rim-photo pixels, wrist snap retry."""
+
+    def test_tip_offset_lands_near_david_taught_wrists(self):
+        # cup_v8 attempt 3 kept the head point (0.1795, -0.0578) and placed the wrist there.
+        wx, wy, wz = et_mcp_client.wrist_target_for_tip(
+            0.1795, -0.0578, -0.055,
+            yaw_bias_deg=et_mcp_client.RIM_STRADDLE_YAW_BIAS_DEG,
+        )
+        self.assertAlmostEqual(wx, 0.2179, delta=0.008)
+        self.assertAlmostEqual(wy, -0.0911, delta=0.008)
+        self.assertLess(math.hypot(wx, wy), 0.243)
+        r3 = math.sqrt(wx * wx + wy * wy + (-0.055) ** 2)
+        self.assertLess(r3, 0.250)
+        # Round trip: the 11 cm point computed back from that wrist stays on the cup point
+        # only before the straddle yaw bias. Check the unbiased inverse instead.
+        ux, uy, _ = et_mcp_client.wrist_target_for_tip(0.1795, -0.0578, -0.055, yaw_bias_deg=0.0)
+        elev = math.radians(et_mcp_client.RIM_TIP_OFFSET_ELEV_DEG)
+        yaw = math.atan2(-0.0578, 0.1795)
+        tip_x = ux + et_mcp_client.RIM_TIP_LENGTH_M * math.cos(elev) * math.cos(yaw)
+        tip_y = uy + et_mcp_client.RIM_TIP_LENGTH_M * math.cos(elev) * math.sin(yaw)
+        self.assertAlmostEqual(tip_x, 0.1795, places=4)
+        self.assertAlmostEqual(tip_y, -0.0578, places=4)
+
+    def test_taught_pose_elevations_and_wrist_positions(self):
+        import et_body_model
+        model = et_body_model.get_body_model()
+        poses = {
+            "topdown": ({1: 1755, 2: 2598, 3: 1315, 4: 3108, 5: 216}, (0.2191, -0.1057, -0.0548), -101.15),
+            "live": ({1: 1790, 2: 2429, 3: 1709, 4: 2893, 5: 393}, (0.2179, -0.0911, -0.0699), -121.81),
+            "photo": ({1: 1796, 2: 2500, 3: 1654, 4: 2972, 5: 551}, (0.2158, -0.0878, -0.0853), -131.56),
+        }
+        for name, (ticks, wrist, elev) in poses.items():
+            g = model.fk("right", ticks)
+            w = model.robot_to_arm("right", g.wrist)
+            self.assertAlmostEqual(w[0], wrist[0], delta=0.0015, msg=name)
+            self.assertAlmostEqual(w[1], wrist[1], delta=0.0015, msg=name)
+            self.assertAlmostEqual(w[2], wrist[2], delta=0.0015, msg=name)
+            self.assertAlmostEqual(et_mcp_client.so101_gripper_elevation_deg(ticks), elev, delta=0.08, msg=name)
+            self.assertLess(math.sqrt(sum(v * v for v in w)), 0.2505, name)
+
+    def test_rim_photo_target_is_recorded_and_hover_target_stays(self):
+        self.assertAlmostEqual(et_mcp_client.RIM_PHOTO_OPENING_CX, 0.347, places=3)
+        self.assertAlmostEqual(et_mcp_client.RIM_PHOTO_OPENING_CY, 0.652, places=3)
+        self.assertAlmostEqual(et_mcp_client.RIM_PHOTO_WALL_X, 0.52, places=2)
+        # Hover servoing keeps the hover target: the rim photo is a descent view.
+        self.assertEqual(et_mcp_client.RIM_WRIST_TARGET_CX, 0.42)
+        self.assertEqual(et_mcp_client.RIM_WRIST_TARGET_CY, 0.52)
+        # A cup seen left/above the hover target still commands a forward correction.
+        dx, dy = et_mcp_client.rim_topdown_wrist_delta(0.27, 0.30)
+        self.assertGreater(dx, 0.012, (dx, dy))
+
+    def test_snap_retry_recovers_transient_timeout(self):
+        class Flaky:
+            def __init__(self):
+                self.n = 0
+            def snap(self, camera):
+                self.n += 1
+                if self.n == 1:
+                    raise RuntimeError("Command '['/tmp/et_cam_snap']' timed out after 10 seconds")
+                return {"image_base64": "abc", "camera": camera}
+        ex = object.__new__(et_mcp_client.EtMcpExecutor)
+        ex.adapter = Flaky()
+        ex.abort_event = __import__("threading").Event()
+        ex._tick_sleep = 0.0
+        snap = ex._snap_with_retry("wrist_right")
+        self.assertEqual(snap["image_base64"], "abc")
+        self.assertEqual(snap.get("snap_attempts"), 2)
+        self.assertEqual(ex.adapter.n, 2)
+
+    def test_cup_v8_short_head_point_moves_wrist_forward(self):
+        ex = object.__new__(et_mcp_client.EtMcpExecutor)
+        ex._rim_hold_elevation = True
+        x, y, info = ex._apply_rim_tip_offset("right", 0.1795, -0.0578, -0.055, 0.05)
+        self.assertTrue(info["applied"], info)
+        self.assertGreater(x, 0.1795 + 0.025)
+        self.assertLess(y, -0.0578 - 0.015)
+        self.assertAlmostEqual(x, 0.2166, delta=0.006)
+        self.assertAlmostEqual(y, -0.0913, delta=0.008)
+
 
 
 if __name__ == "__main__":
