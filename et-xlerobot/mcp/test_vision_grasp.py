@@ -1351,8 +1351,10 @@ class TestCupV9TipOffset(unittest.TestCase):
             0.1795, -0.0578, -0.055,
             yaw_bias_deg=et_mcp_client.RIM_STRADDLE_YAW_BIAS_DEG,
         )
-        self.assertAlmostEqual(wx, 0.2179, delta=0.008)
-        self.assertAlmostEqual(wy, -0.0911, delta=0.008)
+        # cup_v15: straddle yaw bias is 0, so the wrist stays on the tip ray
+        # instead of David's old -5 deg taught lateral shift.
+        self.assertAlmostEqual(wx, 0.2238, delta=0.008)
+        self.assertAlmostEqual(wy, -0.0720, delta=0.008)
         self.assertLess(math.hypot(wx, wy), 0.243)
         r3 = math.sqrt(wx * wx + wy * wy + (-0.055) ** 2)
         self.assertLess(r3, 0.250)
@@ -1423,9 +1425,9 @@ class TestCupV9TipOffset(unittest.TestCase):
         self.assertAlmostEqual(info["offset_elev_deg"], -85.0, delta=0.01)
         self.assertLess(math.hypot(x, y), math.hypot(0.1795, -0.0578), (x, y))
         self.assertLess(x, 0.1795)
-        self.assertLess(y, -0.0578 - 0.005)
-        self.assertAlmostEqual(x, 0.1649, delta=0.006)
-        self.assertAlmostEqual(y, -0.0695, delta=0.008)
+        # cup_v15: no -5 deg straddle bias, so y stays near the cup ray.
+        self.assertAlmostEqual(x, 0.1704, delta=0.006)
+        self.assertAlmostEqual(y, -0.0549, delta=0.008)
 
 
 
@@ -1810,7 +1812,8 @@ class TestCupV12StraddleAtReachLimit(unittest.TestCase):
         # puts the wrist ~2.8 cm closer to E.T., and the straddle still shifts y inward.
         self.assertIsNone(info.get("fallback"), info)
         self.assertNotIn("radial_tip_offset_skipped", info)
-        self.assertLess(y, y0 - 0.008, (x, y))
+        # cup_v15: bias 0 removes the inward y straddle; wrist stays near the cup ray.
+        self.assertAlmostEqual(y, -0.0511, delta=0.008, msg=(x, y))
         rh = math.hypot(x, y)
         self.assertLess(rh, math.hypot(x0, y0) - 0.02)
         self.assertLessEqual(rh, ex._rim_reach_limit_horiz(-0.055, 0.05) + 1e-6)

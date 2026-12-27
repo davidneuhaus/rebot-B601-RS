@@ -306,7 +306,7 @@ RIM_WRIST_DX_DCX = 0.06167442
 RIM_WRIST_DX_DCY = 0.05786047
 RIM_WRIST_DY_DCX = -0.10986047
 RIM_WRIST_DY_DCY = 0.02148837
-RIM_WRIST_SERVO_MAX_STEPS = 2
+RIM_WRIST_SERVO_MAX_STEPS = 4
 RIM_WRIST_SERVO_MAX_STEP_M = 0.045
 RIM_WRIST_SERVO_TOL = 0.045
 RIM_WRIST_MIN_CONFIDENCE = 0.45
@@ -333,7 +333,7 @@ RIM_TIP_LENGTH_M = 0.11
 RIM_TIP_OFFSET_ELEV_DEG = -115.0
 # The tip vector is radial. David's taught wrist is also ~2 cm further toward -Y
 # (more negative yaw) than a purely radial offset from the cup_v8 head point.
-RIM_STRADDLE_YAW_BIAS_DEG = -5.0
+RIM_STRADDLE_YAW_BIAS_DEG = 0.0
 # cup_v14: the rim grasp no longer leans BACK past vertical (-101.15 deg executed,
 # -115 deg placement). Leaning back puts the jaw point BEHIND the wrist, so the wrist
 # had to be pushed ~4.6 cm further out than the cup; near the 0.243 m wrist envelope
