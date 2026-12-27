@@ -132,6 +132,11 @@ GRIPPER_OPEN_TICK = 3180
 # Rim grasp only needs to straddle a thin cup rim: ~2.5-3 cm opening instead of ~9 cm.
 RIM_GRIPPER_OPEN_TICK = 2650
 GRIP_CLOSED_POS = 2000
+# cup_v10: close further on a thin cup rim; 1900 is the inclusive lower bound of JOINT_LIMITS[6].
+GRIP_RIM_CLOSED_POS = 1900
+RIM_GRASP_CURRENT_MIN_MA = 35.0
+RIM_GRASP_STALL_CURRENT_MIN_MA = 20.0
+RIM_GRASP_STALL_TICK = 2020
 SOFT_GRIP_TORQUE = 500
 FULL_TORQUE = 1000
 CURRENT_MA_PER_UNIT = 6.5
@@ -1134,14 +1139,18 @@ class EtMcpExecutor:
                     self._cancel_watchdog()
                     self._all_torque_off()
 
-    def _hold_servos(self, side: str, servo_ids: List[int], apply_limit: bool = True) -> None:
+    def _hold_servos(self, side: str, servo_ids: List[int], apply_limit: bool = True, soft_grip: bool = False) -> None:
         ids = [int(s) for s in servo_ids]
         if apply_limit:
             for sid in ids:
                 if sid in (9, 10):
                     continue
-                self.adapter.set_torque_limit(side, sid, HOLD_TORQUE_LIMIT)
+                limit = SOFT_GRIP_TORQUE if soft_grip and sid == 6 else HOLD_TORQUE_LIMIT
+                self.adapter.set_torque_limit(side, sid, limit)
         self.adapter.set_torque_enable(side, ids, True)
+        if soft_grip:
+            # Enabling torque (reg 40) resets the STS3215 torque limit (reg 48) to 1000.
+            self.adapter.set_torque_limit(side, 6, SOFT_GRIP_TORQUE)
         with self._hold_lock:
             self._held[side].update(ids)
             self._holding_pose = True
@@ -1153,6 +1162,7 @@ class EtMcpExecutor:
         ok: bool,
         hold_after: bool,
         apply_limit: bool = True,
+        soft_grip: bool = False,
     ) -> None:
         self.adapter.zero_wheels()
         if not ok:
@@ -1161,7 +1171,10 @@ class EtMcpExecutor:
             self._all_torque_off()
             return
         if hold_after:
-            self._hold_servos(side, servo_ids, apply_limit=apply_limit)
+            if soft_grip:
+                self._hold_servos(side, servo_ids, apply_limit=apply_limit, soft_grip=True)
+            else:
+                self._hold_servos(side, servo_ids, apply_limit=apply_limit)
         else:
             self.adapter.set_torque_enable(side, list(servo_ids), False)
 
@@ -1244,15 +1257,22 @@ class EtMcpExecutor:
         hold_after: bool = True,
         apply_hold_limit: bool = True,
         _planned: bool = False,
+        soft_grip: bool = False,
     ) -> Dict[int, int]:
         """Interruptible 50 Hz rate-limited interpolation for arm servos."""
         validate_arm_ticks(arm, targets)
         if not _planned:
             vias = self._planned_arm_waypoints(arm, targets)
             for via in vias:
-                self._move_arm_interpolated(
-                    arm, via, speed, hold_after=True, apply_hold_limit=apply_hold_limit, _planned=True
-                )
+                if soft_grip:
+                    self._move_arm_interpolated(
+                        arm, via, speed, hold_after=True, apply_hold_limit=apply_hold_limit,
+                        _planned=True, soft_grip=True,
+                    )
+                else:
+                    self._move_arm_interpolated(
+                        arm, via, speed, hold_after=True, apply_hold_limit=apply_hold_limit, _planned=True
+                    )
         current = self.adapter.read_arm_positions(arm)
         max_step = max(2, int(round(MAX_STEP_PER_TICK * speed)))
         servo_ids = sorted(targets.keys())
@@ -1261,6 +1281,9 @@ class EtMcpExecutor:
         self._motion_started = True
         self.adapter.set_torque_enable(arm, servo_ids, True)
         try:
+            if soft_grip:
+                # Must follow set_torque_enable and precede the first goal write.
+                self.adapter.set_torque_limit(arm, 6, SOFT_GRIP_TORQUE)
             while True:
                 if self.abort_event.is_set():
                     raise InterruptedError("Motion aborted by et_stop")
@@ -1289,7 +1312,42 @@ class EtMcpExecutor:
             ok = True
             return final
         finally:
-            self._finish_move(arm, servo_ids, ok, hold_after, apply_hold_limit)
+            if soft_grip:
+                self._finish_move(arm, servo_ids, ok, hold_after, apply_hold_limit, soft_grip=True)
+            else:
+                self._finish_move(arm, servo_ids, ok, hold_after, apply_hold_limit)
+
+    def _wait_gripper_settled(self, arm: str, target_tick: int, max_wait_s: float = 2.8) -> int:
+        """Poll servo 6 until the physical gripper reaches its target or stops moving."""
+        instant = self._tick_sleep_sec() == 0
+        start = time.monotonic()
+        prev: Optional[int] = None
+        stable = 0
+        polls = 0
+        while True:
+            raw = self.adapter.read_arm_positions(arm).get(6)
+            polls += 1
+            if raw is not None:
+                pos = int(raw)
+                if self.abort_event.is_set() or pos <= target_tick + 10:
+                    return pos
+                if prev is not None and abs(pos - prev) <= 3:
+                    stable += 1
+                else:
+                    stable = 0
+                prev = pos
+                if stable >= 3:
+                    return pos
+            else:
+                stable = 0
+            elapsed = polls * 0.08 if instant else time.monotonic() - start
+            if self.abort_event.is_set() or elapsed >= max_wait_s:
+                if prev is None:
+                    raise RuntimeError(f"No gripper position feedback from {arm} arm")
+                return prev
+            if not instant:
+                self.abort_event.wait(min(0.08, max_wait_s - elapsed))
+
 
     def _move_arm_synchronized(
         self,
@@ -2914,11 +2972,15 @@ class EtMcpExecutor:
                 pass
             self._snap_eval_room(run_dir, f"attempt_{attempt}_at_descent", eval_room_images)
             self.adapter.set_torque_limit(chosen_arm, 6, SOFT_GRIP_TORQUE)
+            close_target = GRIP_RIM_CLOSED_POS if style == "rim" else GRIP_CLOSED_POS
             grip_final = self._move_arm_interpolated(
-                chosen_arm, {6: GRIP_CLOSED_POS}, speed=0.45, hold_after=True, apply_hold_limit=False
+                chosen_arm, {6: close_target}, speed=0.45, hold_after=True, apply_hold_limit=False,
+                soft_grip=True,
             )
             self._gripper_state[chosen_arm] = "soft_grip"
-            self._interruptible_pause(GRIPPER_SETTLE_SEC)
+            self._wait_gripper_settled(chosen_arm, close_target)
+            if self.abort_event.is_set():
+                raise InterruptedError("Grasp aborted by et_stop while closing gripper.")
             current_samples = []
             for _ in range(5):
                 current_samples.append(round(self.adapter.read_current_units(chosen_arm, 6) * CURRENT_MA_PER_UNIT, 1))
@@ -2943,6 +3005,19 @@ class EtMcpExecutor:
                     f"gripper stopped at tick {grip_tick} > empty-closed threshold {EMPTY_CLOSED_TICK_THRESHOLD} "
                     f"(object between jaws; holding current {current_ma} mA)"
                 )
+            elif style == "rim" and (
+                current_ma >= RIM_GRASP_CURRENT_MIN_MA
+                or (
+                    close_target == GRIP_RIM_CLOSED_POS
+                    and grip_tick > RIM_GRASP_STALL_TICK
+                    and current_ma >= RIM_GRASP_STALL_CURRENT_MIN_MA
+                )
+            ):
+                # Candidate thin-rim pinch; post-lift vision decides whether the cup is held.
+                grasp_detected = True
+                grasp_reason = (
+                    f"rim grasp candidate: final tick {grip_tick}, holding current {current_ma} mA"
+                )
             else:
                 grasp_detected = False
                 grasp_reason = (
@@ -2951,7 +3026,8 @@ class EtMcpExecutor:
                 )
 
             # Lift back to hover while keeping soft-grip torque limit on servo 6
-            self._move_arm_interpolated(chosen_arm, hover_ticks, speed=0.4, hold_after=True)
+            self.adapter.set_torque_limit(chosen_arm, 6, SOFT_GRIP_TORQUE)
+            self._move_arm_interpolated(chosen_arm, hover_ticks, speed=0.4, hold_after=True, soft_grip=True)
             self._snap_eval_room(run_dir, f"attempt_{attempt}_post_lift", eval_room_images)
             self.adapter.set_torque_limit(chosen_arm, 6, SOFT_GRIP_TORQUE)
             descent_grip_lift_sec = round(time.monotonic() - _t_desc, 3)

@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 
 import et_bridge
 import et_mcp_client
@@ -439,9 +440,16 @@ class TestGraspFixesGraspTest1(unittest.TestCase):
 
     def test_empty_soft_close_stall_at_2178_is_not_a_grasp(self):
         # Grasp Test #1: empty grip, 26 mA, final tick 2178 -> previously false grasp_detected=true
-        adapter, r, _ = self._grasp(current_units=4, stall_tick=2178)
+        # Side grasp retains the original detection rule.
+        adapter, r, _ = self._grasp(current_units=4, stall_tick=2178, extra_args={"grasp_style": "side"})
         self.assertEqual(r["gripper_final_tick"], 2178)
         self.assertAlmostEqual(r["gripper_current_ma"], 26.0, places=1)
+        self.assertFalse(r["grasp_detected"])
+        self.assertIn("no gripper resistance", r["grasp_reason"])
+
+        # cup_v10 rim grasp: low-current empty closes remain undetected.
+        adapter, r, _ = self._grasp(current_units=2, stall_tick=2178, extra_args={"grasp_style": "rim"})
+        self.assertEqual(r["gripper_final_tick"], 2178)
         self.assertFalse(r["grasp_detected"])
         self.assertIn("no gripper resistance", r["grasp_reason"])
 
@@ -1401,6 +1409,188 @@ class TestCupV9TipOffset(unittest.TestCase):
         self.assertAlmostEqual(x, 0.2166, delta=0.006)
         self.assertAlmostEqual(y, -0.0913, delta=0.008)
 
+
+
+class TestCupV10GripperClose(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="et_cupv10_")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _waiter(self, sequence):
+        ex = object.__new__(et_mcp_client.EtMcpExecutor)
+        ex.abort_event = threading.Event()
+        ex._tick_sleep_sec = lambda: 0.0
+        reads = []
+
+        class Adapter:
+            def read_arm_positions(self, arm):
+                i = min(len(reads), len(sequence) - 1)
+                reads.append(sequence[i])
+                return {6: sequence[i]}
+
+        ex.adapter = Adapter()
+        return ex, reads
+
+    def test_wait_gripper_settled_waits_for_slow_close(self):
+        seq = [2645, 2400, 2150, 2080, 2079, 2079, 2079, 2079]
+        ex, reads = self._waiter(seq)
+        with unittest.mock.patch.object(ex.abort_event, "wait", side_effect=AssertionError("must not sleep")):
+            self.assertEqual(ex._wait_gripper_settled("right", et_mcp_client.GRIP_RIM_CLOSED_POS), 2079)
+        self.assertEqual(reads, seq[:7])
+
+    def test_wait_gripper_settled_target_abort_and_timeout(self):
+        ex, reads = self._waiter([2000, 1910, 1900])
+        self.assertEqual(ex._wait_gripper_settled("right", 1900), 1910)
+        self.assertEqual(len(reads), 2)
+
+        ex, reads = self._waiter([2400, 2300])
+        ex.abort_event.set()
+        self.assertEqual(ex._wait_gripper_settled("right", 1900), 2400)
+        self.assertEqual(len(reads), 1)
+
+        ex, reads = self._waiter(list(range(2600, 2000, -10)))
+        ex._wait_gripper_settled("right", 1900, max_wait_s=0.4)
+        self.assertEqual(len(reads), 5)
+
+    def _run_rim(self, stall=2080, current_units=4, held=True, target="pinker Becher"):
+        checks = []
+
+        def locate(img, question, camera):
+            if str(question).startswith("VERIFICATION QUESTION"):
+                checks.append(camera)
+                return {"ok": True, "found": held, "note": "held" if held else "still on table", "confidence": 0.9}
+            if camera == "head":
+                return {"ok": True, "found": True, "label": "cup", "cx": 0.476, "cy": 0.844,
+                        "bbox": [0.42, 0.79, 0.53, 0.90], "confidence": 0.99}
+            return {"ok": True, "found": True, "cx": et_mcp_client.RIM_WRIST_TARGET_CX,
+                    "cy": et_mcp_client.RIM_WRIST_TARGET_CY, "confidence": 0.99}
+
+        adapter = et_mcp_client.SimHardwareAdapter(tick_sleep=0.0, locate_callback=locate)
+        ex = et_mcp_client.EtMcpExecutor(
+            adapter=adapter,
+            audit_log_path=os.path.join(self.tmpdir, "audit.jsonl"),
+            calibration_path=os.path.join(self.tmpdir, "cal.json"),
+            grasp_runs_dir=os.path.join(self.tmpdir, "runs"),
+        )
+        ex.hold_timeout_sec = 10.0
+        events = []
+        state = {"closing": False, "lifted": False}
+        orig_enable = adapter.set_torque_enable
+        orig_write = adapter.write_arm_positions
+        orig_read = adapter.read_arm_positions
+        orig_move = ex._move_arm_interpolated
+        orig_wait = ex._wait_gripper_settled
+        slow = []
+
+        def enable(side, ids, enabled):
+            orig_enable(side, ids, enabled)
+            if enabled and 6 in ids:
+                # STS3215 resets Torque Limit when torque is enabled.
+                adapter.torque_limits[side][6] = et_mcp_client.FULL_TORQUE
+            if state["closing"]:
+                events.append(("enable", side, list(ids), enabled, adapter.torque_limits[side][6]))
+
+        def move(arm, targets, speed, **kwargs):
+            if set(targets) == {6} and targets[6] <= et_mcp_client.GRIP_CLOSED_POS and not state["closing"]:
+                state["closing"] = True
+                events.append(("close_start", targets[6]))
+            elif state["closing"] and not state["lifted"] and 1 in targets:
+                events.append(("lift_start", adapter.torque_limits[arm][6]))
+                state["lifted"] = True
+            return orig_move(arm, targets, speed, **kwargs)
+
+        def write(arm, targets):
+            t = dict(targets)
+            if state["closing"]:
+                events.append(("write", dict(t), adapter.torque_limits[arm][6]))
+                if 6 in t and stall is not None and t[6] < stall:
+                    t[6] = stall
+            orig_write(arm, t)
+
+        def wait(arm, target_tick, max_wait_s=2.8):
+            events.append(("wait_start", target_tick))
+            slow.extend([2260, 2180, 2120, stall if stall is not None else target_tick])
+            result = orig_wait(arm, target_tick, max_wait_s)
+            events.append(("wait_end", result))
+            return result
+
+        def read(arm):
+            pos = orig_read(arm)
+            if slow:
+                pos = dict(pos)
+                pos[6] = slow.pop(0)
+            return pos
+
+        def current(arm, sid):
+            if state["closing"]:
+                events.append(("current", adapter.torque_limits[arm][6]))
+            return current_units
+
+        adapter.set_torque_enable = enable
+        adapter.write_arm_positions = write
+        adapter.read_arm_positions = read
+        adapter.read_current_units = current
+        ex._move_arm_interpolated = move
+        ex._wait_gripper_settled = wait
+        try:
+            res = ex.execute_tool("et_grasp_object", {
+                "target": target, "arm": "right", "max_retries": 0, "verify_with_room_cam": False,
+            })
+        finally:
+            ex._cancel_watchdog()
+        self.assertTrue(res["ok"], res)
+        return res["result"], events, checks
+
+    def test_rim_close_uses_1900_and_preserves_soft_torque_through_lift(self):
+        lo, hi = et_mcp_client.JOINT_LIMITS[6]
+        self.assertEqual(et_mcp_client.GRIP_RIM_CLOSED_POS, 1900)
+        self.assertLessEqual(lo, et_mcp_client.GRIP_RIM_CLOSED_POS)
+        self.assertLessEqual(et_mcp_client.GRIP_RIM_CLOSED_POS, hi)
+        r, events, checks = self._run_rim()
+        self.assertEqual(r["attempt_logs"][0]["style"], "rim")
+        self.assertEqual(events[0], ("close_start", 1900))
+        kinds = [e[0] for e in events]
+        lift = kinds.index("lift_start")
+        close_writes = [e for e in events[:lift] if e[0] == "write"]
+        self.assertTrue(close_writes)
+        self.assertEqual(close_writes[-1][1], {6: 1900})
+        for e in close_writes:
+            self.assertEqual(e[2], et_mcp_client.SOFT_GRIP_TORQUE, events)
+        self.assertLess(kinds.index("wait_end"), kinds.index("current"))
+        self.assertLess(kinds.index("current"), lift)
+        self.assertEqual(events[kinds.index("wait_end")], ("wait_end", 2080))
+        lift_writes = [e for e in events[lift:] if e[0] == "write"]
+        self.assertTrue(lift_writes)
+        for e in lift_writes:
+            self.assertEqual(e[2], et_mcp_client.SOFT_GRIP_TORQUE, events)
+        self.assertTrue(r["grasp_detected"], r)
+        self.assertTrue(checks)
+
+    def test_side_close_keeps_original_target(self):
+        r, events, _ = self._run_rim(target="box")
+        self.assertEqual(r["attempt_logs"][0]["style"], "side")
+        self.assertEqual(events[0], ("close_start", et_mcp_client.GRIP_CLOSED_POS))
+
+    def test_thin_rim_detection_thresholds(self):
+        cases = [
+            (2080, 26.0 / 6.5, True),
+            (2000, 39.0 / 6.5, True),
+            (2000, 26.0 / 6.5, False),
+            (2178, 13.0 / 6.5, False),
+            (2229, 19.0 / 6.5, False),
+        ]
+        for stall, current, expected in cases:
+            with self.subTest(stall=stall, current=current):
+                r, _, checks = self._run_rim(stall=stall, current_units=current)
+                self.assertEqual(r["grasp_detected"], expected, r)
+                self.assertEqual(bool(checks), expected)
+
+    def test_thin_rim_candidate_rejected_by_post_lift_vision(self):
+        r, _, checks = self._run_rim(stall=2080, current_units=4, held=False)
+        self.assertTrue(checks)
+        self.assertFalse(r["grasp_detected"], r)
 
 
 if __name__ == "__main__":
