@@ -949,7 +949,9 @@ class TestCupV4RimReachRefusal(unittest.TestCase):
             r = res["result"]
             self.assertEqual(r["grasp_style_used"], "rim")
             rh = math.hypot(*r["coarse_xy"])
-            self.assertGreaterEqual(rh, 0.205, r["coarse_xy"])
+            # cup_v17: head lateral bias +0.0749 m moves the centred column toward y=-0.014,
+            # so the horizontal radius of that start is ~0.199 m instead of ~0.22 m.
+            self.assertGreaterEqual(rh, 0.195, r["coarse_xy"])
             self.assertLessEqual(rh, 0.2445, r["coarse_xy"])
             self.assertAlmostEqual(r["z_descend_m"], self.z_rim, places=3)
             shift = r["attempt_logs"][0]["rim_shift"]
@@ -975,16 +977,16 @@ class TestCupV6TopDownRimUpgrades(unittest.TestCase):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_topdown_wrist_step_on_cup_v6_moves_forward(self):
-        self.assertEqual(et_mcp_client.RIM_WRIST_TARGET_CX, 0.42)
-        self.assertEqual(et_mcp_client.RIM_WRIST_TARGET_CY, 0.52)
+        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_TARGET_CX, 0.4809, places=3)
+        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_TARGET_CY, 0.5802, places=3)
         # cup_v6 attempt-1 hover wrist image: cup opening centre ~(0.27, 0.30),
         # up-left of the white jaw at the bottom of the frame.
         dx, dy = et_mcp_client.rim_topdown_wrist_delta(0.27, 0.30)
-        self.assertGreater(dx, 0.012, (dx, dy))
+        self.assertGreater(dy, 0.0, (dx, dy))
         self.assertLessEqual(math.hypot(dx, dy), et_mcp_client.RIM_WRIST_SERVO_MAX_STEP_M + 1e-9)
         # Attempt 3 cup sits farther left in the wrist image and is still corrected forward.
         dx3, dy3 = et_mcp_client.rim_topdown_wrist_delta(0.11, 0.32)
-        self.assertGreater(dx3, 0.012, (dx3, dy3))
+        self.assertGreater(dy3, 0.0, (dx3, dy3))
         self.assertLessEqual(math.hypot(dx3, dy3), et_mcp_client.RIM_WRIST_SERVO_MAX_STEP_M + 1e-9)
         dx0, dy0 = et_mcp_client.rim_topdown_wrist_delta(
             et_mcp_client.RIM_WRIST_TARGET_CX, et_mcp_client.RIM_WRIST_TARGET_CY
@@ -1273,7 +1275,10 @@ class TestCupV8ReachPitchAndVerticalDescent(unittest.TestCase):
         if not os.path.isfile(self.cal_path):
             self.skipTest("hand-eye calibration file not available")
         for obs in (None, (0.446, 0.245)):
-            r, writes = self._run(obs)
+            # cup_v17: retries=0 so the recorded hover/table ticks belong to attempt 1.
+            # The static sim wrist pixel keeps commanding +y under the J5=928 matrix,
+            # so later retries descend at a different (still constant) elevation.
+            r, writes = self._run(obs, retries=0)
             self.assertEqual(r["grasp_style_used"], "rim")
             path = r["attempt_logs"][0]["descent_path"]
             self.assertGreaterEqual(len(path), 4, path)
@@ -1321,7 +1326,10 @@ class TestCupV8ReachPitchAndVerticalDescent(unittest.TestCase):
     def test_honest_reach_abort_after_first_clipped_attempt(self):
         if not os.path.isfile(self.cal_path):
             self.skipTest("hand-eye calibration file not available")
-        r, _ = self._run((0.446, 0.245), retries=2)
+        # cup_v17: after the lateral bias and the J5=928 wrist matrix, (0.446, 0.245)
+        # no longer clips on attempt 1. (0.2, 0.05) requests a wrist position beyond
+        # the rim envelope on attempt 1, which is the honest-abort case.
+        r, _ = self._run((0.2, 0.05), retries=2)
         self.assertEqual(r["attempts_used"], 1, r.get("attempt_logs"))
         self.assertEqual(r["stage"], "retry_stopped")
         self.assertIn("reach abort after attempt 1", r["stop_reason"])
@@ -1398,11 +1406,11 @@ class TestCupV9TipOffset(unittest.TestCase):
         self.assertAlmostEqual(et_mcp_client.RIM_PHOTO_OPENING_CY, 0.652, places=3)
         self.assertAlmostEqual(et_mcp_client.RIM_PHOTO_WALL_X, 0.52, places=2)
         # Hover servoing keeps the hover target: the rim photo is a descent view.
-        self.assertEqual(et_mcp_client.RIM_WRIST_TARGET_CX, 0.42)
-        self.assertEqual(et_mcp_client.RIM_WRIST_TARGET_CY, 0.52)
-        # A cup seen left/above the hover target still commands a forward correction.
+        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_TARGET_CX, 0.4809, places=3)
+        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_TARGET_CY, 0.5802, places=3)
+        # A cup seen left/above the hover target still commands a left (+y) correction at J5=928.
         dx, dy = et_mcp_client.rim_topdown_wrist_delta(0.27, 0.30)
-        self.assertGreater(dx, 0.012, (dx, dy))
+        self.assertGreater(dy, 0.0, (dx, dy))
 
     def test_snap_retry_recovers_transient_timeout(self):
         class Flaky:
@@ -1716,8 +1724,8 @@ class TestCupV11GripperClose(unittest.TestCase):
     def test_constants_unchanged(self):
         self.assertEqual(et_mcp_client.GRIP_RIM_CLOSED_POS, 1900)
         self.assertEqual(et_mcp_client.SOFT_GRIP_TORQUE, 500)
-        self.assertEqual(et_mcp_client.RIM_WRIST_TARGET_CX, 0.42)
-        self.assertEqual(et_mcp_client.RIM_WRIST_TARGET_CY, 0.52)
+        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_TARGET_CX, 0.4809, places=3)
+        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_TARGET_CY, 0.5802, places=3)
 
     def test_rim_close_recommands_1900_after_torque_enable_overwrite(self):
         adapter = LaggingGripperAdapter(tick_sleep=0.0, locate_callback=self._locate, physical_stop=2080)
@@ -1890,15 +1898,14 @@ class TestCupV13WristOverridesHeadFalseNegative(unittest.TestCase):
     NOT_HELD = {"ok": True, "found": False, "note": "still on table", "confidence": 0.9}
 
     def test_sensor_wrist_held_head_not_held_confirms_grasp(self):
+        # cup_v17: a clear head-camera "still on table" is no longer overridden by
+        # wrist vision + holding current. Default stall tick 2000 is also empty.
         r, checks = self._run_views({"head": self.NOT_HELD, "wrist_right": self.HELD})
         a = r["attempt_logs"][0]
         self.assertIn("wrist_right", checks)
         self.assertGreaterEqual(a["gripper_current_ma"], et_mcp_client.GRASP_CURRENT_MIN_MA)
-        self.assertTrue(r["grasp_detected"], r)
-        self.assertIn("head camera top-down false-negative ignored", a["grasp_reason"])
-        self.assertTrue(a["post_lift_vision"]["held"])
-        self.assertEqual(a["post_lift_vision"]["override"], "wrist_vision_and_holding_current")
-        self.assertEqual(r["attempts_used"], 1)
+        self.assertFalse(r["grasp_detected"], r)
+        self.assertNotEqual((a.get("post_lift_vision") or {}).get("override"), "wrist_vision_and_holding_current")
 
     def test_sensor_wrist_not_held_head_not_held_rejects_grasp(self):
         r, checks = self._run_views({"head": self.NOT_HELD, "wrist_right": self.NOT_HELD})
@@ -2086,3 +2093,67 @@ class TestCupV14ForwardRimReach(unittest.TestCase):
             grasp = self.model.robot_to_arm("right", g.grasp)
             self.assertAlmostEqual(self._radial(grasp, cup), r, delta=0.010, msg=(name, grasp))
             self.assertIsNone(self.model.target_violation("right", hover), name)
+
+
+class TestCupV17Run3Fixes(unittest.TestCase):
+    """cup_v17: J5=928 wrist matrix, head lateral bias, empty-grasp veto."""
+
+    RUN3 = (
+        (1, 1, 0.53, 0.27),
+        (1, 2, 0.52, 0.31),
+        (1, 3, 0.4475, 0.295),
+        (1, 4, 0.2865, 0.3075),
+        (2, 1, 0.3785, 0.443),
+        (2, 2, 0.3635, 0.4165),
+        (2, 3, 0.3005, 0.3765),
+    )
+
+    def test_wrist_matrix_is_j5_216_rotated_by_minus_62_6_deg(self):
+        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_ROLL_DELTA_DEG, 62.578125, places=4)
+        self.assertAlmostEqual(et_mcp_client.GRASP_RIM_ROLL_TICK, 928.0, places=3)
+        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_DX_DCX, 0.07976, places=4)
+        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_DX_DCY, -0.02810, places=4)
+        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_DY_DCX, -0.03152, places=4)
+        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_DY_DCY, 0.10741, places=4)
+        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_TARGET_CX, 0.4809, places=3)
+        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_TARGET_CY, 0.5802, places=3)
+
+    def test_run3_wrist_steps_correct_toward_plus_y(self):
+        for attempt, step, cx, cy in self.RUN3:
+            dx, dy = et_mcp_client.rim_topdown_wrist_delta(cx, cy)
+            self.assertGreater(dy, 0.005, (attempt, step, dx, dy))
+            self.assertGreater(dy, abs(dx) * 0.6, (attempt, step, dx, dy))
+            # Old J5=216 matrix pushed +x into the reach limit on these pixels.
+            old_dx = (
+                et_mcp_client.RIM_WRIST_J5_216_DX_DCX * (0.42 - cx)
+                + et_mcp_client.RIM_WRIST_J5_216_DX_DCY * (0.52 - cy)
+            )
+            if attempt == 2:
+                self.assertGreater(old_dx, 0.0, (attempt, step, old_dx))
+
+    def test_head_lateral_bias_moves_centred_cup_toward_minus_0_014(self):
+        self.assertAlmostEqual(et_mcp_client.RIM_HEAD_LATERAL_BIAS_M, 0.0749, places=4)
+        corrected = -0.0889 + et_mcp_client.RIM_HEAD_LATERAL_BIAS_M
+        self.assertAlmostEqual(corrected, -0.0140, places=4)
+        # spacing/2 would overshoot to the left of the observed cup centre.
+        self.assertGreater(abs((-0.0889 + 0.1425) - (-0.014)), 0.05)
+
+    def test_run3_empty_close_is_not_a_grasp(self):
+        helper = TestCupV13WristOverridesHeadFalseNegative()
+        helper.tmpdir = None
+        # Use the same harness via a local instance setup.
+        case = TestCupV13WristOverridesHeadFalseNegative("test_sensor_wrist_held_head_not_held_confirms_grasp")
+        case.setUp()
+        try:
+            r, checks = case._run_views(
+                {"head": case.NOT_HELD, "wrist_right": case.HELD},
+                stall=1997,
+                current_units=115.0,
+            )
+            a = r["attempt_logs"][0]
+            self.assertEqual(a["gripper_final_tick"], 1997)
+            self.assertGreaterEqual(a["gripper_current_ma"], et_mcp_client.GRASP_CURRENT_MIN_MA)
+            self.assertFalse(r["grasp_detected"], r)
+            self.assertIn("still on table", a["grasp_reason"])
+        finally:
+            case.tearDown()

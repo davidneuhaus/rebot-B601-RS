@@ -304,13 +304,64 @@ RIM_RADIAL_OFFSET_M = 0.028
 # bottom of the image) and the cup sitting up-left of the jaw both produce +dx.
 # Target is the hover pixel where the cup centre sits when the near rim is at the
 # jaws: down-right of the cup_v6 hover centre, short of the jaw tip itself.
-RIM_WRIST_TARGET_CX = 0.42
-RIM_WRIST_TARGET_CY = 0.52
-RIM_WRIST_DX_DCX = 0.06167442
-RIM_WRIST_DX_DCY = 0.05786047
-RIM_WRIST_DY_DCX = -0.10986047
-RIM_WRIST_DY_DCY = 0.02148837
+# Pixel-to-metre matrix calibrated at wrist roll ID5=216 (-161.02 deg).
+RIM_WRIST_J5_216_TARGET_CX = 0.42
+RIM_WRIST_J5_216_TARGET_CY = 0.52
+RIM_WRIST_J5_216_DX_DCX = 0.06167442
+RIM_WRIST_J5_216_DX_DCY = 0.05786047
+RIM_WRIST_J5_216_DY_DCX = -0.10986047
+RIM_WRIST_J5_216_DY_DCY = 0.02148837
+# cup_v17: rim roll is ID5=928 (-98.44 deg), +712 ticks = +62.578 deg from ID5=216.
+# The wrist camera is fixed to the roll joint, so the image rotates with it.
+# Run 3/5 wrist frames are the ID5=216 view rotated by -62.578 deg in normalized
+# image coordinates (cx right, cy down). A pixel-error vector therefore transforms
+# as e_new = R(-62.578 deg) @ e_216, and the correction matrix becomes
+# J_928 = J_216 @ R(-62.578 deg)^-1. The hover target rotates around the image
+# centre by the same angle. Both arms use this roll and the same camera mounting,
+# so the rotated matrix is shared.
+RIM_WRIST_ROLL_DELTA_DEG = (GRASP_RIM_ROLL_TICK - 216.0) / TICKS_PER_DEG
+
+
+def _rim_wrist_rotate_j5_216_to_current():
+    phi = math.radians(-RIM_WRIST_ROLL_DELTA_DEG)
+    c, sn = math.cos(phi), math.sin(phi)
+    # R maps an ID5=216 image vector into the current (ID5=928) image.
+    r00, r01, r10, r11 = c, -sn, sn, c
+    # R^-1 for a rotation is R transposed.
+    i00, i01, i10, i11 = r00, r10, r01, r11
+    j = (
+        (RIM_WRIST_J5_216_DX_DCX, RIM_WRIST_J5_216_DX_DCY),
+        (RIM_WRIST_J5_216_DY_DCX, RIM_WRIST_J5_216_DY_DCY),
+    )
+    dx_dcx = j[0][0] * i00 + j[0][1] * i10
+    dx_dcy = j[0][0] * i01 + j[0][1] * i11
+    dy_dcx = j[1][0] * i00 + j[1][1] * i10
+    dy_dcy = j[1][0] * i01 + j[1][1] * i11
+    tx = 0.5 + r00 * (RIM_WRIST_J5_216_TARGET_CX - 0.5) + r01 * (RIM_WRIST_J5_216_TARGET_CY - 0.5)
+    ty = 0.5 + r10 * (RIM_WRIST_J5_216_TARGET_CX - 0.5) + r11 * (RIM_WRIST_J5_216_TARGET_CY - 0.5)
+    return (dx_dcx, dx_dcy, dy_dcx, dy_dcy, tx, ty)
+
+
+(
+    RIM_WRIST_DX_DCX,
+    RIM_WRIST_DX_DCY,
+    RIM_WRIST_DY_DCX,
+    RIM_WRIST_DY_DCY,
+    RIM_WRIST_TARGET_CX,
+    RIM_WRIST_TARGET_CY,
+) = _rim_wrist_rotate_j5_216_to_current()
 RIM_WRIST_SERVO_MAX_STEPS = 4
+# cup_v17: run 3/5 head homography placed the pink cup, standing centred on the
+# cardboard in front of the basket, at y=-0.0889 m in the right-arm frame.
+# The gripper finished at y=-0.064 m and was ~5 cm too far right (-y), so the cup
+# centre is y ~= -0.014 m. The 4-point calibration itself maps that image column
+# (cx ~= 0.51, same as pt_1 cx=0.49 -> y=-0.09) to y ~= -0.09. Parallax only moves
+# y by ~1 cm, and head pan/tilt were within 4 ticks of the calibration pose.
+# arm_base_spacing_m = 0.285 m (half 0.1425 m) converts body y to an arm frame;
+# image_to_table does not apply it, and adding +0.1425 m would land at y ~= +0.054 m,
+# ~7 cm left of the observed cup. The lateral miss is therefore the calibrated
+# right-arm mapping of the centred image column, corrected by the measured offset.
+RIM_HEAD_LATERAL_BIAS_M = 0.0749  # +y is left: -0.0889 + 0.0749 = -0.0140
 RIM_WRIST_SERVO_MAX_STEP_M = 0.045
 RIM_WRIST_SERVO_TOL = 0.045
 RIM_WRIST_MIN_CONFIDENCE = 0.45
@@ -2812,6 +2863,13 @@ class EtMcpExecutor:
             if style == "rim":
                 coarse_x, coarse_y, parallax_info = self._tall_object_table_xy(head_loc, cx_head, cy_head)
                 is_calibrated = self.calibration.calibrated
+                # cup_v17: undo the head-camera lateral bias of a centred cup.
+                y_before = coarse_y
+                coarse_y = float(coarse_y) + RIM_HEAD_LATERAL_BIAS_M
+                parallax_info = dict(parallax_info or {})
+                parallax_info["lateral_bias_correction_m"] = RIM_HEAD_LATERAL_BIAS_M
+                parallax_info["y_before_lateral_bias_m"] = round(float(y_before), 4)
+                parallax_info["y_after_lateral_bias_m"] = round(float(coarse_y), 4)
             else:
                 coarse_x, coarse_y, is_calibrated = self.calibration.image_to_table(cx_head, cy_head)
             if chosen_arm is None:
@@ -3259,10 +3317,17 @@ class EtMcpExecutor:
             post_lift = None
             if grasp_detected:
                 post_lift = self._post_lift_vision_check(target, wrist_cam, run_dir, prefix, saved_images)
+                head_note = str(((post_lift.get("views") or {}).get("head") or {}).get("note", "")).lower()
+                head_says_on_table = any(
+                    k in head_note for k in ("still on table", "still sitting", "not held", "not lifted")
+                )
+                empty_closed = int(grip_tick) < 2220
                 if (
                     post_lift.get("held") is False
                     and post_lift.get("wrist_confirms_held")
                     and current_ma >= GRASP_CURRENT_MIN_MA
+                    and not empty_closed
+                    and not head_says_on_table
                 ):
                     # cup_v13: the head camera looks down from above and can see the lifted
                     # cup overlapping the box/table. A confident wrist "held" plus a real
