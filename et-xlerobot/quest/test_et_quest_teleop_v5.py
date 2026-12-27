@@ -528,6 +528,8 @@ try:
     wsend(c2, frame)
     time.sleep(0.1)
     check(tw.mode == "test", "ordinary XR frames do not automatically re-enable LIVE after watchdog")
+    # 27.12.: c2 took over earlier and the stale tab c1 was evicted (closed on purpose).
+    c1 = wopen()
     wsend(c1, dict(idle, cmd="live"))
     check(wait_for(lambda: tw.mode == "live"), "LIVE command from another browser tab re-enables LIVE")
     time.sleep(0.65)
@@ -541,14 +543,15 @@ try:
     def no_voltage():
         tw.volts = {"left": None, "right": None}
     tw._read_volts_live = no_voltage
-    wsend(c1, dict(idle, cmd="live"))
+    c3 = wopen()
+    wsend(c3, dict(idle, cmd="live"))
     check(wait_for(lambda: "LIVE nicht moeglich" in tw.message) and tw.mode == "test", "LIVE recovery still requires voltage check")
     tw._read_volts_live = orig_voltage
-    wsend(c1, dict(idle, cmd="live"))
+    wsend(c3, dict(idle, cmd="live"))
     check(wait_for(lambda: tw.mode == "live"), "LIVE can be retried after voltage returns")
-    wsend(c1, frame)
+    wsend(c3, frame)
     check(wait_for(lambda: not tw.awaiting_first_input), "XR resumes after recovery")
-    c1.shutdown(socket.SHUT_RDWR)
+    c3.shutdown(socket.SHUT_RDWR)
     c1.close()
     check(wait_for(lambda: tw.mode == "test" and not tw.live_hw), "disconnect during active XR safely stops LIVE")
 except Exception as e:
@@ -562,6 +565,166 @@ finally:
         wstop.set()
         wsrv.close()
         tw.stop_to_test("test cleanup")
+        m.STOP.clear()
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- 27.12.: stale tab owns, new tab takes over (12:41 bug)
+try:
+    import json as _json
+    m.SIM = True
+    m.STOP.clear()
+    tk = m.Teleop()
+    m.TELEOP = tk
+    tk.awaiting_first_input = True
+    check(tk.go_live(), "takeover test: LIVE armed in simulation")
+    ksrv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    ksrv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    ksrv.bind(("127.0.0.1", 0))
+    ksrv.listen(8)
+    ksrv.settimeout(0.2)
+    kstop = threading.Event()
+    def kaccept():
+        while not kstop.is_set():
+            try:
+                raw, addr = ksrv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=m.handle_client, args=(raw, addr, ctx), daemon=True).start()
+    threading.Thread(target=kaccept, daemon=True).start()
+    kloop = threading.Thread(target=tk.control_loop, daemon=True)
+    kloop.start()
+    kclients = []
+
+    def kopen():
+        raw = socket.create_connection(("127.0.0.1", ksrv.getsockname()[1]), timeout=5)
+        c = cctx.wrap_socket(raw, server_hostname="localhost")
+        key = base64.b64encode(os.urandom(16)).decode()
+        c.sendall(("GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n" % key).encode())
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = c.recv(1)
+            if not chunk:
+                raise ConnectionError("handshake closed")
+            data += chunk
+        assert b"101" in data
+        c.settimeout(0.3)
+        kclients.append(c)
+        return c
+
+    def ksend(c, data):
+        payload = _json.dumps(data).encode()
+        mask = os.urandom(4)
+        n = len(payload)
+        head = bytes([0x81, 0x80 | n]) if n < 126 else bytes([0x81, 0x80 | 126]) + struct.pack(">H", n)
+        c.sendall(head + mask + bytes(v ^ mask[i % 4] for i, v in enumerate(payload)))
+
+    def kclosed(c, timeout=1.5):
+        """True if the server closed this socket (recv returns EOF or errors)."""
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                d = c.recv(65536)
+                if d == b"":
+                    return True
+            except socket.timeout:
+                continue
+            except (OSError, ssl.SSLError):
+                return True
+        return False
+
+    def kwait(fn, timeout=1.5):
+        end = time.time() + timeout
+        while time.time() < end:
+            if fn():
+                return True
+            time.sleep(0.01)
+        return bool(fn())
+
+    idle = {"type": "state", "left": None, "right": None, "xr": False}
+    nogrip = msg(lg=0.0, rg=0.0)
+    frame = dict(nogrip, type="state", xr=True)
+    gripframe = dict(msg(), type="state", xr=True)
+
+    # Three tabs like 12:39/12:41: old idle tab becomes owner via heartbeats.
+    old1 = kopen()
+    old2 = kopen()
+    for _ in range(3):
+        ksend(old1, idle)
+        ksend(old2, idle)
+        time.sleep(0.05)
+    check(kwait(lambda: tk.owner is not None), "old idle tab becomes owner via heartbeats")
+    owner_before = tk.owner
+    st = tk.status()
+    check(st.get("active_clients") == 2 and st.get("xr_frames") == 0 and st.get("last_xr_age") is None,
+          "/status shows active_clients=2, xr_frames=0 before XR (%r, %r)" % (st.get("active_clients"), st.get("xr_frames")))
+
+    # Old owner had an XR session earlier that ended without dropping ownership:
+    # simulate owner that already consumed its first XR input, then went quiet.
+    with tk.lock:
+        tk.awaiting_first_input = False
+        tk.xr_watchdog = False
+    new = kopen()
+    ksend(new, dict(idle, event="vr_click"))
+    check(kwait(lambda: tk.owner is not owner_before and tk.owner is not None),
+          "VR-start click in the new tab takes control from a stale owner")
+    check(tk.mode == "live" and tk.live_hw, "takeover by new tab keeps LIVE (no false TESTMODUS drop)")
+    check(kclosed(old1) and kclosed(old2), "stale background tabs are closed after takeover")
+    check(tk.mode == "live" and tk.live_hw, "closing stale tabs does not drop LIVE to TESTMODUS")
+    check(kwait(lambda: tk.status().get("active_clients") == 1), "only the active tab stays connected")
+
+    ksend(new, dict(idle, cmd="live", xr=True, event="xr_start"))
+    ksend(new, frame)
+    check(kwait(lambda: tk.xr_frames >= 1 and not tk.awaiting_first_input), "XR frames from the new tab are accepted")
+    st = tk.status()
+    check(st.get("xr_frames", 0) >= 1 and st.get("last_xr_age") is not None and st.get("last_xr_age") < 1.0,
+          "/status exposes xr_frames and fresh last_xr_age (%r, %r)" % (st.get("xr_frames"), st.get("last_xr_age")))
+
+    # While the active tab streams XR frames, a stray heartbeat/click from another tab must not steal control.
+    active_owner = tk.owner
+    stray = kopen()
+    stop_stream = threading.Event()
+    def streamer():
+        while not stop_stream.is_set():
+            try:
+                ksend(new, frame)
+            except Exception:
+                return
+            time.sleep(0.05)
+    th = threading.Thread(target=streamer, daemon=True)
+    th.start()
+    time.sleep(0.15)
+    ksend(stray, dict(idle, event="vr_click"))
+    time.sleep(0.2)
+    check(tk.owner is active_owner and tk.mode == "live", "non-XR claim cannot steal from a tab that is streaming XR")
+    # ...but real XR frames from another tab do take over.
+    ksend(stray, gripframe)
+    check(kwait(lambda: tk.owner is not active_owner), "XR frames from another tab take over a streaming owner")
+    stop_stream.set()
+    th.join(1.0)
+    check(kclosed(new), "previously active tab is evicted after XR takeover")
+    check(tk.mode == "live", "XR takeover keeps LIVE")
+    ksend(stray, gripframe)
+    check(kwait(lambda: any(a.engaged for a in tk.arms.values())), "GRIP from the new owner engages simulated arm")
+
+    # Page JS: stale tab must not reconnect after being replaced.
+    check("m.type === 'evicted'" in src and "if (!replaced) setTimeout(connect, 1000)" in src,
+          "client stops reconnecting after eviction")
+    check("sendEvent('vr_click')" in src and "xr_active = true" in src, "client reports VR click and active XR session")
+except Exception as e:
+    check(False, "takeover regression error: %r" % e)
+finally:
+    try:
+        m.STOP.set()
+        kloop.join(1.0)
+        for c in kclients:
+            c.close()
+        kstop.set()
+        ksrv.close()
+        tk.stop_to_test("test cleanup")
         m.STOP.clear()
     except Exception:
         pass

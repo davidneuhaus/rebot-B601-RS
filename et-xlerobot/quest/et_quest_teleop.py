@@ -593,6 +593,15 @@ class Teleop:
         self.last_packet = 0.0
         self.last_input = None
         self.owner = None             # websocket connection that controls
+        self.owner_since = 0.0
+        # diagnostics (27.12.): XR frames / clients / ignored packets
+        self.xr_frames = 0
+        self.last_xr_time = 0.0
+        self.ignored_msgs = 0
+        self.takeovers = 0
+        self.last_xr_start = 0.0
+        self._diag_last = {}
+        self._grip_logged = {"left": False, "right": False}
         self.volts = {"left": None, "right": None}
         self.ports = {"left": False, "right": False}
         self.volt_time = 0.0
@@ -904,6 +913,28 @@ class Teleop:
             return True
         return any(isinstance(msg.get(k), dict) for k in ("left", "right", "head"))
 
+    @staticmethod
+    def _claims_control(msg):
+        '''A browser tab that starts VR, runs an XR session or sends a control
+        command is the tab the user is actually using. Idle heartbeats
+        (xr:false, left/right null) never claim control.'''
+        if msg.get("session_end"):
+            return False
+        cmd = msg.get("cmd")
+        if cmd in ("estop", "test"):
+            return False
+        if isinstance(cmd, str) and cmd:
+            return True
+        if msg.get("xr_active") is True or msg.get("event") in ("xr_start", "vr_click"):
+            return True
+        return Teleop._is_xr_input(msg)
+
+    def _diag(self, key, msg, interval=2.0):
+        now = time.time()
+        if now - self._diag_last.get(key, 0.0) >= interval:
+            self._diag_last[key] = now
+            log(msg)
+
     def _actuators_active(self):
         return bool(self.wheels_active or self.wheels != (0, 0) or self.head_enabled or self.preset or
                     any(a.engaged or a.gripper_enabled for a in self.arms.values()))
@@ -918,24 +949,61 @@ class Teleop:
         stop_call = None
         cmd = msg.get("cmd")
         xr_input = self._is_xr_input(msg)
+        evicted = []
         with self.lock:
             if self.owner is not None and self.owner is not conn:
-                # An explicit LIVE request (or a new XR stream) may take over an idle
-                # browser tab. Never take over a connection that is actively controlling.
-                idle = (self.mode != "live" and not self.live_hw) or (
-                    self.mode == "live" and self.awaiting_first_input and not self._actuators_active())
-                if idle and (cmd == "live" or xr_input):
-                    log("Quest/WebSocket: Steuerung an aktive Browserseite uebergeben.")
+                # 27.12.: the tab that starts VR / streams XR frames / sends a command
+                # becomes the controller, even if an older tab still owns the session.
+                # Only while the old owner is actively streaming fresh XR frames and
+                # this tab sends no XR frames itself is the claim refused (no tug of war).
+                claims = self._claims_control(msg)
+                owner_streaming = (self.mode == "live" and self.xr_watchdog and not self.awaiting_first_input and
+                                   self.last_xr_time and time.time() - self.last_xr_time < WATCHDOG_S)
+                if claims and (xr_input or not owner_streaming):
+                    log("Quest/WebSocket %s: Steuerung uebernommen (vorher %s, cmd=%s, xr=%s)." % (
+                        _peer_name(conn), _peer_name(self.owner), cmd, msg.get("xr")))
                     self.owner = conn
+                    self.owner_since = time.time()
+                    self.takeovers += 1
                     self.last_input = None
+                    evicted = _evict_other_peers(conn)
                 elif cmd in ("estop", "test"):
                     pass
                 else:
+                    self.ignored_msgs += 1
+                    self._diag("ignored", "Quest/WebSocket %s: Paket ignoriert (Steuerung liegt bei %s, cmd=%s, xr=%s)." % (
+                        _peer_name(conn), _peer_name(self.owner), cmd, msg.get("xr")), 5.0)
                     return
                 if self.owner is not conn:
                     stop_call = (cmd, "Quest")
             if stop_call is None:
+                if self.owner is None:
+                    self.owner_since = time.time()
+                    log("Quest/WebSocket %s: Steuerung uebernommen (vorher niemand)." % _peer_name(conn))
                 self.owner = conn
+            if xr_input and self.owner is conn:
+                self.xr_frames += 1
+                if self.xr_frames == 1 or time.time() - self.last_xr_time > 2.0:
+                    log("Quest/WebSocket %s: XR-Frame empfangen (Nr. %d, links=%s, rechts=%s)." % (
+                        _peer_name(conn), self.xr_frames,
+                        "ja" if isinstance(msg.get("left"), dict) else "nein",
+                        "ja" if isinstance(msg.get("right"), dict) else "nein"))
+                self.last_xr_time = time.time()
+            if msg.get("event") == "xr_start" and self.owner is conn:
+                self.last_xr_start = time.time()
+                log("Quest/WebSocket %s: VR/Passthrough-Session gestartet." % _peer_name(conn))
+            elif msg.get("event") == "vr_click" and self.owner is conn:
+                log("Quest/WebSocket %s: Button 'VR / Passthrough starten' gedrueckt." % _peer_name(conn))
+            elif msg.get("event") == "vr_error" and self.owner is conn:
+                log("Quest/WebSocket %s: VR-Start fehlgeschlagen: %s" % (_peer_name(conn), str(msg.get("detail"))[:160]))
+            if self.owner is conn:
+                for side in ("left", "right"):
+                    c = msg.get(side)
+                    if isinstance(c, dict):
+                        held = float(c.get("grip", 0.0) or 0.0) >= GRIP_THRESHOLD or bool(c.get("grip_btn"))
+                        if held != self._grip_logged[side]:
+                            self._grip_logged[side] = held
+                            log("Quest GRIP %s %s." % (side, "gedrueckt" if held else "losgelassen"))
                 preset_cmd = cmd in ("ready", "park") and self.mode == "live"
                 if self.awaiting_first_input:
                     if xr_input or preset_cmd:
@@ -976,6 +1044,8 @@ class Teleop:
                         stop_call = ("test", "VR-Session beendet")
         if isinstance(cmd, str) and cmd.startswith("speed_"):
             self.set_speed_preset(cmd[6:])
+        for sock in evicted:
+            _close_evicted(sock)
         # v5: wake the control loop immediately (no waiting for the next 10 ms tick)
         with self.wake_cv:
             self.input_seq += 1
@@ -1663,6 +1733,13 @@ class Teleop:
             return {
                 "version": VERSION, "sim": SIM, "mode": self.mode, "message": self.message,
                 "connected": self.owner is not None,
+                "active_clients": WS_CLIENTS,
+                "owner": _peer_name(self.owner) if self.owner is not None else None,
+                "xr_frames": self.xr_frames,
+                "last_xr_age": round(time.time() - self.last_xr_time, 2) if self.last_xr_time else None,
+                "awaiting_first_input": self.awaiting_first_input,
+                "ignored_msgs": self.ignored_msgs,
+                "takeovers": self.takeovers,
                 "volts": self.volts, "ports": present, "power_hint": POWER_HINT,
                 "wheels": list(self.wheels), "head": self.head,
                 "left": cs("left"), "right": cs("right"),
@@ -1938,6 +2015,53 @@ while true {
 
 WS_CLIENTS = 0
 WS_CLIENTS_LOCK = threading.Lock()
+# 27.12.: registry of connected browser tabs (conn -> {sock, addr, evicted})
+WS_PEERS = {}
+WS_SEND_LOCKS = {}
+
+
+def _peer_name(conn):
+    try:
+        info = WS_PEERS.get(conn)
+        addr = info.get("addr") if info else None
+        if addr:
+            return "Port %s" % (addr[1],)
+    except Exception:
+        pass
+    return "?"
+
+
+def _evict_other_peers(keep):
+    '''Mark every other browser tab as evicted and return their sockets.'''
+    out = []
+    with WS_CLIENTS_LOCK:
+        for c, info in WS_PEERS.items():
+            if c is not keep and not info.get("evicted"):
+                info["evicted"] = True
+                out.append(info["sock"])
+    return out
+
+
+def _close_evicted(sock):
+    '''Tell a stale tab it was replaced (so it does not reconnect) and close it.'''
+    try:
+        lk = WS_SEND_LOCKS.get(sock)
+        if lk is not None:
+            with lk:
+                ws_send(sock, json.dumps({"type": "evicted"}))
+        else:
+            ws_send(sock, json.dumps({"type": "evicted"}))
+    except Exception:
+        pass
+    log("Quest/WebSocket %s: alter Browser-Tab verdraengt und geschlossen." % _peer_name(sock))
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except Exception:
+        pass
+    try:
+        sock.close()
+    except Exception:
+        pass
 CAM_PROC = None
 CAM_UID_ACTIVE = None
 CAM_SLOTS_ACTIVE = ("-", "-", "-")
@@ -2204,14 +2328,16 @@ def ws_recv(sock):
             return first_op, data
 
 
-def handle_ws(sock, conn_id):
+def handle_ws(sock, conn_id, addr=None):
     global WS_CLIENTS
-    with WS_CLIENTS_LOCK:
-        WS_CLIENTS += 1
     sock.settimeout(5.0)
     TELEOP_LOCAL = TELEOP
     last_status = 0.0
     send_lock = threading.Lock()
+    with WS_CLIENTS_LOCK:
+        WS_CLIENTS += 1
+        WS_PEERS[conn_id] = {"sock": sock, "addr": addr, "evicted": False}
+        WS_SEND_LOCKS[sock] = send_lock
     try:
         ws_send(sock, json.dumps({"type": "hello", "status": TELEOP_LOCAL.status()}))
         while not STOP.is_set():
@@ -2253,7 +2379,15 @@ def handle_ws(sock, conn_id):
     finally:
         with WS_CLIENTS_LOCK:
             WS_CLIENTS = max(0, WS_CLIENTS - 1)
-        TELEOP_LOCAL.disconnect(conn_id)
+            info = WS_PEERS.pop(conn_id, None)
+            WS_SEND_LOCKS.pop(sock, None)
+        if info and info.get("evicted"):
+            # Replaced by the tab the user is actually using: never a safety stop.
+            with TELEOP_LOCAL.lock:
+                if TELEOP_LOCAL.owner is conn_id:
+                    TELEOP_LOCAL.owner = None
+        else:
+            TELEOP_LOCAL.disconnect(conn_id)
         try:
             sock.close()
         except OSError:
@@ -2353,7 +2487,7 @@ def _serve_http(sock, head, addr):
         sock.sendall(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                       "Sec-WebSocket-Accept: %s\r\n\r\n" % accept).encode("ascii"))
         log("Quest/WebSocket verbunden: %s" % (addr,))
-        handle_ws(sock, sock)
+        handle_ws(sock, sock, addr)
         log("WebSocket getrennt: %s" % (addr,))
         return False
     if method != "GET":
@@ -2472,6 +2606,7 @@ PAGE = r"""<!DOCTYPE html>
 <script>
 (function(){
   var ws = null, wsOk = false, status = null;
+  var replaced = false, pendingEvent = null;
   var pendingCmd = null, sessionEnd = false;
   var session = null, refSpace = null, gl = null;
   var hudCanvas = document.createElement('canvas'); hudCanvas.width = 768; hudCanvas.height = 192;
@@ -2487,10 +2622,20 @@ PAGE = r"""<!DOCTYPE html>
   function connect(){
     ws = new WebSocket('wss://' + location.host + '/ws');
     ws.onopen = function(){ wsOk = true; if (!session || pendingCmd) sendState(); };
-    ws.onclose = function(){ wsOk = false; setTimeout(connect, 1000); };
+    ws.onclose = function(){ wsOk = false; if (!replaced) setTimeout(connect, 1000); };
     ws.onerror = function(){ try{ ws.close(); }catch(e){} };
     ws.onmessage = function(ev){
-      try { var m = JSON.parse(ev.data); if (m.status) { status = m.status; render(); } } catch(e){}
+      try {
+        var m = JSON.parse(ev.data);
+        if (m.type === 'evicted') {
+          // 27.12.: another tab took over. Do not reconnect, so this stale tab cannot steal control back.
+          replaced = true;
+          try { ws.close(); } catch(e){}
+          $('note').textContent = 'Diese Seite wurde durch einen neueren Quest-Tab ersetzt. Bitte diesen Tab schliessen.';
+          return;
+        }
+        if (m.status) { status = m.status; render(); }
+      } catch(e){}
     };
   }
   connect();
@@ -2682,10 +2827,16 @@ PAGE = r"""<!DOCTYPE html>
     if (pendingCmd) { m.cmd = pendingCmd; pendingCmd = null; }
     if (sessionEnd) { m.session_end = true; sessionEnd = false; }
     if (speedChoice) m.speed = speedChoice;
+    if (session) m.xr_active = true;
+    if (pendingEvent) { m.event = pendingEvent.name; if (pendingEvent.detail) m.detail = pendingEvent.detail; pendingEvent = null; }
     ws.send(JSON.stringify(m));
   }
+  function sendEvent(name, detail){
+    pendingEvent = {name: name, detail: detail || null};
+    if (ws && ws.readyState === 1) sendState();
+  }
   // Heartbeat also outside XR (page buttons, watchdog keep-alive)
-  setInterval(function(){ if (!session) { local.left = null; local.right = null; sendState(); } }, 100);
+  setInterval(function(){ if (!session && !document.hidden) { local.left = null; local.right = null; sendState(); } }, 100);
 
   function drawHud(){
     var W = 768, H = 192, camH = 144;
@@ -2805,6 +2956,7 @@ PAGE = r"""<!DOCTYPE html>
   }
 
   $('btnVR').onclick = async function(){
+    sendEvent('vr_click');
     if (session || vrStarting) {
       $('fallback').textContent = 'VR läuft bereits.';
       return;
@@ -2823,6 +2975,7 @@ PAGE = r"""<!DOCTYPE html>
       var msg = (e && e.message) ? e.message : String(e);
       if (/already an active/i.test(msg)) msg = 'VR läuft bereits. Bitte die Seite neu laden, falls das Bild hängt.';
       $('fallback').textContent = 'VR konnte nicht gestartet werden: ' + msg;
+      sendEvent('vr_error', msg);
       session = null; vrStarting = false; $('btnVR').disabled = false; return;
     }
     vrStarting = false;
@@ -2834,6 +2987,7 @@ PAGE = r"""<!DOCTYPE html>
     catch(e){ refSpace = await session.requestReferenceSpace('local'); }
     session.addEventListener('end', function(){ session = null; headQ = null; vrStarting = false; $('btnVR').disabled = false; sessionEnd = true; sendCmd('estop'); local.left = null; local.right = null; sendState(); });
     local.left = null; local.right = null;
+    pendingEvent = {name: 'xr_start', detail: null};
     sendCmd('live');
     session.requestAnimationFrame(onFrame);
     $('fallback').textContent = 'VR aktiv: ' + xrMode;
