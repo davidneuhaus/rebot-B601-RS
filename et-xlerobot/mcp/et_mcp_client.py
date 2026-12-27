@@ -323,7 +323,11 @@ RIM_WRIST_ROLL_DELTA_DEG = (GRASP_RIM_ROLL_TICK - 216.0) / TICKS_PER_DEG
 
 
 def _rim_wrist_rotate_j5_216_to_current():
-    phi = math.radians(-RIM_WRIST_ROLL_DELTA_DEG)
+    # cup_v18: run 4/5 hardware motion showed the cup_v17 rotation sign was reversed.
+    # +y / J1>2048 is outward to E.T.'s right, and the cup sat left of the gripper.
+    # Rotating the ID5=216 calibration by +62.578 deg (not -62.578) makes that
+    # leftward cup command dy < 0, so J1 decreases toward the basket centre.
+    phi = math.radians(+RIM_WRIST_ROLL_DELTA_DEG)
     c, sn = math.cos(phi), math.sin(phi)
     # R maps an ID5=216 image vector into the current (ID5=928) image.
     r00, r01, r10, r11 = c, -sn, sn, c
@@ -361,7 +365,11 @@ RIM_WRIST_SERVO_MAX_STEPS = 4
 # image_to_table does not apply it, and adding +0.1425 m would land at y ~= +0.054 m,
 # ~7 cm left of the observed cup. The lateral miss is therefore the calibrated
 # right-arm mapping of the centred image column, corrected by the measured offset.
-RIM_HEAD_LATERAL_BIAS_M = 0.0749  # +y is left: -0.0889 + 0.0749 = -0.0140
+# cup_v18: +y is outward to E.T.'s right (run 4 ended at y=+0.0821, J1=2274, toward the chair).
+# -y / J1<2048 is left, toward the basket centre. Run 3 head y=-0.0889 and the gripper
+# finished ~5 cm too far right, so the cup is near y=-0.135 m. -0.085 + (-0.050) = -0.135.
+# Right arm: add the negative bias. Left arm is mirrored (inward is +Y), so subtract it.
+RIM_HEAD_LATERAL_BIAS_M = -0.050
 RIM_WRIST_SERVO_MAX_STEP_M = 0.045
 RIM_WRIST_SERVO_TOL = 0.045
 RIM_WRIST_MIN_CONFIDENCE = 0.45
@@ -2863,17 +2871,24 @@ class EtMcpExecutor:
             if style == "rim":
                 coarse_x, coarse_y, parallax_info = self._tall_object_table_xy(head_loc, cx_head, cy_head)
                 is_calibrated = self.calibration.calibrated
-                # cup_v17: undo the head-camera lateral bias of a centred cup.
+                # cup_v18: remember the raw head y; apply the arm-specific lateral bias
+                # after the arm is known.
                 y_before = coarse_y
-                coarse_y = float(coarse_y) + RIM_HEAD_LATERAL_BIAS_M
                 parallax_info = dict(parallax_info or {})
-                parallax_info["lateral_bias_correction_m"] = RIM_HEAD_LATERAL_BIAS_M
                 parallax_info["y_before_lateral_bias_m"] = round(float(y_before), 4)
-                parallax_info["y_after_lateral_bias_m"] = round(float(coarse_y), 4)
             else:
                 coarse_x, coarse_y, is_calibrated = self.calibration.image_to_table(cx_head, cy_head)
             if chosen_arm is None:
                 chosen_arm = ("left" if coarse_y >= 0.0 else "right") if arm_arg == "auto" else arm_arg
+            if style == "rim":
+                # cup_v18: right arm -y is toward the basket centre; left arm is mirrored.
+                bias = float(RIM_HEAD_LATERAL_BIAS_M)
+                if str(chosen_arm) == "left":
+                    bias = -bias
+                coarse_y = float(coarse_y) + bias
+                parallax_info = dict(parallax_info or {})
+                parallax_info["lateral_bias_correction_m"] = round(bias, 4)
+                parallax_info["y_after_lateral_bias_m"] = round(float(coarse_y), 4)
 
             # Pre-flight voltage & workspace validation (refuse-not-clip BEFORE moving!)
             self._check_voltage([chosen_arm])

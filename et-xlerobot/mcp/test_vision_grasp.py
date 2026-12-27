@@ -949,11 +949,12 @@ class TestCupV4RimReachRefusal(unittest.TestCase):
             r = res["result"]
             self.assertEqual(r["grasp_style_used"], "rim")
             rh = math.hypot(*r["coarse_xy"])
-            # cup_v17: head lateral bias +0.0749 m moves the centred column toward y=-0.014,
-            # so the horizontal radius of that start is ~0.199 m instead of ~0.22 m.
+            # cup_v18: head lateral bias -0.050 m moves the centred column toward y=-0.135,
+            # so a far image column can sit on the rim envelope (~0.249 m).
             self.assertGreaterEqual(rh, 0.195, r["coarse_xy"])
-            self.assertLessEqual(rh, 0.2445, r["coarse_xy"])
-            self.assertAlmostEqual(r["z_descend_m"], self.z_rim, places=3)
+            self.assertLessEqual(rh, 0.2505, r["coarse_xy"])
+            if rh < et_mcp_client.RIM_FAR_DESCEND_R_M:
+                self.assertAlmostEqual(r["z_descend_m"], self.z_rim, places=3)
             shift = r["attempt_logs"][0]["rim_shift"]
             self.assertNotIn("fallback", shift, shift)
 
@@ -1227,8 +1228,11 @@ class TestCupV8ReachPitchAndVerticalDescent(unittest.TestCase):
             if str(target).startswith("VERIFICATION QUESTION"):
                 return {"ok": True, "found": True, "note": "held", "confidence": 0.9}
             if camera == "head":
-                return {"ok": True, "found": True, "label": target, "cx": 0.5135, "cy": 0.8505,
-                        "bbox": [0.464, 0.765, 0.563, 0.936], "confidence": 0.99}
+                # cup_v18: use the run 3/5 head observation (x~0.17), which stays inside
+                # the rim envelope after the -0.050 m lateral bias. The older cy=0.8505
+                # column lands at x~0.206 and is pulled onto the far descend height.
+                return {"ok": True, "found": True, "label": target, "cx": 0.5095, "cy": 0.8925,
+                        "bbox": [0.474, 0.822, 0.545, 0.963], "confidence": 0.99}
             if wrist_obs is None:
                 return {"ok": True, "found": False, "note": "wrist lost"}
             return {"ok": True, "found": True, "cx": wrist_obs[0], "cy": wrist_obs[1], "confidence": 0.9}
@@ -2108,21 +2112,21 @@ class TestCupV17Run3Fixes(unittest.TestCase):
         (2, 3, 0.3005, 0.3765),
     )
 
-    def test_wrist_matrix_is_j5_216_rotated_by_minus_62_6_deg(self):
+    def test_wrist_matrix_is_j5_216_rotated_by_plus_62_6_deg(self):
+        # cup_v18: the cup_v17 rotation sign drove run 4 outward (+y, J1=2274).
         self.assertAlmostEqual(et_mcp_client.RIM_WRIST_ROLL_DELTA_DEG, 62.578125, places=4)
         self.assertAlmostEqual(et_mcp_client.GRASP_RIM_ROLL_TICK, 928.0, places=3)
-        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_DX_DCX, 0.07976, places=4)
-        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_DX_DCY, -0.02810, places=4)
-        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_DY_DCX, -0.03152, places=4)
-        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_DY_DCY, 0.10741, places=4)
-        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_TARGET_CX, 0.4809, places=3)
-        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_TARGET_CY, 0.5802, places=3)
+        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_DX_DCX, -0.02296, places=4)
+        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_DX_DCY, 0.08139, places=4)
+        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_DY_DCX, -0.06967, places=4)
+        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_DY_DCY, -0.08762, places=4)
+        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_TARGET_CX, 0.4454, places=3)
+        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_TARGET_CY, 0.4382, places=3)
 
-    def test_run3_wrist_steps_correct_toward_plus_y(self):
+    def test_run3_wrist_steps_correct_toward_minus_y(self):
         for attempt, step, cx, cy in self.RUN3:
             dx, dy = et_mcp_client.rim_topdown_wrist_delta(cx, cy)
-            self.assertGreater(dy, 0.005, (attempt, step, dx, dy))
-            self.assertGreater(dy, abs(dx) * 0.6, (attempt, step, dx, dy))
+            self.assertLess(dy, -0.002, (attempt, step, dx, dy))
             # Old J5=216 matrix pushed +x into the reach limit on these pixels.
             old_dx = (
                 et_mcp_client.RIM_WRIST_J5_216_DX_DCX * (0.42 - cx)
@@ -2131,12 +2135,11 @@ class TestCupV17Run3Fixes(unittest.TestCase):
             if attempt == 2:
                 self.assertGreater(old_dx, 0.0, (attempt, step, old_dx))
 
-    def test_head_lateral_bias_moves_centred_cup_toward_minus_0_014(self):
-        self.assertAlmostEqual(et_mcp_client.RIM_HEAD_LATERAL_BIAS_M, 0.0749, places=4)
+    def test_head_lateral_bias_moves_centred_cup_toward_minus_0_135(self):
+        self.assertAlmostEqual(et_mcp_client.RIM_HEAD_LATERAL_BIAS_M, -0.050, places=4)
         corrected = -0.0889 + et_mcp_client.RIM_HEAD_LATERAL_BIAS_M
-        self.assertAlmostEqual(corrected, -0.0140, places=4)
-        # spacing/2 would overshoot to the left of the observed cup centre.
-        self.assertGreater(abs((-0.0889 + 0.1425) - (-0.014)), 0.05)
+        self.assertAlmostEqual(corrected, -0.1389, places=4)
+        self.assertLess(corrected, -0.11)
 
     def test_run3_empty_close_is_not_a_grasp(self):
         helper = TestCupV13WristOverridesHeadFalseNegative()
@@ -2157,3 +2160,50 @@ class TestCupV17Run3Fixes(unittest.TestCase):
             self.assertIn("still on table", a["grasp_reason"])
         finally:
             case.tearDown()
+
+
+class TestCupV18LateralSign(unittest.TestCase):
+    """cup_v18: -y / J1<2048 is left, toward the basket centre, on the right arm."""
+
+    def test_run4_head_start_is_left_of_shoulder_with_j1_below_2048(self):
+        import math
+        y = -0.0831 + et_mcp_client.RIM_HEAD_LATERAL_BIAS_M
+        x = 0.1637
+        self.assertAlmostEqual(y, -0.1331, places=4)
+        self.assertLessEqual(math.hypot(x, y), 0.2429)
+        ticks = et_mcp_client.compute_so101_ik(
+            "right", x, y, 0.0,
+            wrist_pitch_deg=70.0,
+            wrist_roll_deg=et_mcp_client.GRASP_RIM_ROLL_DEG,
+            elbow_branch=1,
+        )
+        self.assertGreaterEqual(ticks[1], 1600)
+        self.assertLessEqual(ticks[1], 1750)
+        self.assertLess(ticks[1], 2048)
+
+    def test_cup_left_of_right_gripper_commands_negative_dy_and_lower_j1(self):
+        # Run 4/5 wrist step 1: cup on the left side of the right wrist image.
+        dx, dy = et_mcp_client.rim_topdown_wrist_delta(0.141, 0.205)
+        self.assertLess(dy, 0.0, (dx, dy))
+        self.assertGreater(dx, 0.0, (dx, dy))
+        start_y = -0.1331
+        start = et_mcp_client.compute_so101_ik(
+            "right", 0.1637, start_y, 0.0,
+            wrist_pitch_deg=70.0,
+            wrist_roll_deg=et_mcp_client.GRASP_RIM_ROLL_DEG,
+            elbow_branch=1,
+        )
+        nxt = et_mcp_client.compute_so101_ik(
+            "right", 0.1637 + dx, start_y + dy, 0.0,
+            wrist_pitch_deg=70.0,
+            wrist_roll_deg=et_mcp_client.GRASP_RIM_ROLL_DEG,
+            elbow_branch=1,
+        )
+        self.assertLess(nxt[1], start[1], (start[1], nxt[1], dx, dy))
+        self.assertLess(nxt[1], 2048)
+
+    def test_left_arm_lateral_bias_is_mirrored(self):
+        right_bias = et_mcp_client.RIM_HEAD_LATERAL_BIAS_M
+        left_bias = -right_bias
+        self.assertLess(right_bias, 0.0)
+        self.assertGreater(left_bias, 0.0)
