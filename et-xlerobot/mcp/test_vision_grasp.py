@@ -1057,7 +1057,7 @@ class TestCupV6TopDownRimUpgrades(unittest.TestCase):
         return res, opens
 
     def test_narrow_rim_open_tick_vs_side(self):
-        self.assertEqual(et_mcp_client.RIM_GRIPPER_OPEN_TICK, 2650)
+        self.assertEqual(et_mcp_client.RIM_GRIPPER_OPEN_TICK, 2800)
         self.assertEqual(et_mcp_client.GRIPPER_OPEN_TICK, 3180)
 
         def locate_rim(img, target, camera):
@@ -1072,8 +1072,8 @@ class TestCupV6TopDownRimUpgrades(unittest.TestCase):
         self.assertTrue(res["ok"], res)
         r = res["result"]
         self.assertEqual(r["grasp_style_used"], "rim")
-        self.assertEqual(r["gripper_open_target_tick"], 2650)
-        self.assertIn(2650, opens)
+        self.assertEqual(r["gripper_open_target_tick"], 2800)
+        self.assertIn(2800, opens)
         self.assertNotIn(3180, opens)
         moved = [s for s in r.get("servo_log", []) if s.get("moved")]
         self.assertTrue(moved, r.get("servo_log"))
@@ -1133,11 +1133,14 @@ class TestCupV6TopDownRimUpgrades(unittest.TestCase):
         res, _ = self._run(locate, lambda n: 2360, args={"grasp_style": "rim", "max_retries": 0})
         self.assertTrue(res["ok"], res)
         r = res["result"]
-        # This fixture already grounds near David's taught wrist, so cup_v9 skips the
-        # tip offset rather than pushing past the rim reach envelope.
-        self.assertEqual(r["coarse_xy"], r["final_xy"])
+        # This fixture already grounds near David's taught wrist, so the radial tip
+        # offset is skipped rather than pushing past the rim reach envelope.
+        # cup_v12: the lateral straddle yaw is still applied (pure rotation, same radius).
         tip = next(s for s in r.get("servo_log", []) if s.get("mode") == "cup_v9_tip_offset")
-        self.assertFalse(tip.get("applied"))
+        self.assertEqual(tip.get("fallback"), "yaw_straddle_at_reach_limit", tip)
+        self.assertTrue(tip.get("applied"), tip)
+        self.assertAlmostEqual(math.hypot(*r["coarse_xy"]), math.hypot(*r["final_xy"]), delta=0.001)
+        self.assertLess(r["final_xy"][1], r["coarse_xy"][1] - 0.012, (r["coarse_xy"], r["final_xy"]))
         self.assertTrue(any(s.get("fallback") for s in r.get("servo_log", [])), r.get("servo_log"))
 
 
@@ -1776,6 +1779,40 @@ class TestCupV11GripperClose(unittest.TestCase):
         self.assertEqual(after[0][1], et_mcp_client.GRIP_CLOSED_POS, events)
         self.assertEqual(after[0][2], et_mcp_client.SOFT_GRIP_TORQUE, events)
         self.assertLessEqual(res["result"]["final_tick"], et_mcp_client.GRIP_CLOSED_POS + 10, res)
+
+class TestCupV12StraddleAtReachLimit(unittest.TestCase):
+    """cup_v12: wider rim opening and lateral straddle yaw kept at the reach limit."""
+
+    def test_rim_open_tick_widened_to_2800(self):
+        self.assertEqual(et_mcp_client.RIM_GRIPPER_OPEN_TICK, 2800)
+        lo, hi = et_mcp_client.JOINT_LIMITS[6]
+        self.assertGreaterEqual(et_mcp_client.RIM_GRIPPER_OPEN_TICK, lo)
+        self.assertLessEqual(et_mcp_client.RIM_GRIPPER_OPEN_TICK, hi)
+        # Unchanged cup_v11 grasp constants.
+        self.assertEqual(et_mcp_client.GRIP_RIM_CLOSED_POS, 1900)
+        self.assertEqual(et_mcp_client.SOFT_GRIP_TORQUE, 500)
+
+    def test_reach_limit_still_shifts_y_inward_by_straddle(self):
+        ex = object.__new__(et_mcp_client.EtMcpExecutor)
+        ex._rim_hold_elevation = True
+        x0, y0 = 0.232, -0.058
+        self.assertAlmostEqual(math.hypot(x0, y0), 0.239, delta=0.001)
+        x, y, info = ex._apply_rim_tip_offset("right", x0, y0, -0.055, 0.05)
+        self.assertTrue(info["applied"], info)
+        self.assertEqual(info.get("fallback"), "yaw_straddle_at_reach_limit", info)
+        # ~2 cm inward (more negative y) toward E.T.'s chest.
+        self.assertAlmostEqual(y, -0.078, delta=0.004, msg=(x, y, info))
+        self.assertLess(y, y0 - 0.015, (x, y))
+        # Radius unchanged by the pure yaw rotation and inside the safe rim envelope.
+        rh = math.hypot(x, y)
+        self.assertAlmostEqual(rh, math.hypot(x0, y0), delta=0.001)
+        self.assertLessEqual(rh, ex._rim_reach_limit_horiz(-0.055, 0.05) + 1e-6)
+        self.assertLessEqual(math.sqrt(rh * rh + (-0.055) ** 2), et_mcp_client.RIM_REACH_R3D_MAX_M)
+        # Reachable interior point keeps the full cup_v9 tip offset (no fallback).
+        _, _, info_in = ex._apply_rim_tip_offset("right", 0.1795, -0.0578, -0.055, 0.05)
+        self.assertTrue(info_in["applied"], info_in)
+        self.assertIsNone(info_in.get("fallback"), info_in)
+
 
 if __name__ == "__main__":
     unittest.main()

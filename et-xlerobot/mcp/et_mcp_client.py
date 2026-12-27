@@ -129,8 +129,9 @@ GRIP_OPEN_POS = 3000
 # Wider safe opening used for grasp approaches (SO-101 jaw; JOINT_LIMITS[6] max is 3200).
 # 3000 opened only ~1/2-2/3 of the green cup diameter (cup test 2026-12-27).
 GRIPPER_OPEN_TICK = 3180
-# Rim grasp only needs to straddle a thin cup rim: ~2.5-3 cm opening instead of ~9 cm.
-RIM_GRIPPER_OPEN_TICK = 2650
+# Rim grasp only needs to straddle a thin cup rim instead of the full ~9 cm opening.
+# cup_v12: 2650 (~2.5 cm) landed a jaw on the rim edge in cup_v11 attempt 1; 2800 opens ~4 cm.
+RIM_GRIPPER_OPEN_TICK = 2800
 GRIP_CLOSED_POS = 2000
 # cup_v10: close further on a thin cup rim; 1900 is the inclusive lower bound of JOINT_LIMITS[6].
 GRIP_RIM_CLOSED_POS = 1900
@@ -2200,6 +2201,53 @@ class EtMcpExecutor:
             last = RuntimeError(f"{camera} snap failed")
         raise last
 
+    def _yaw_straddle_at_reach_limit(
+        self,
+        arm: str,
+        tip_x: float,
+        tip_y: float,
+        z_rim: float,
+        z_hover: float,
+        info: Dict[str, Any],
+    ) -> Tuple[float, float, Dict[str, Any]]:
+        """cup_v12: apply only the lateral straddle yaw when the radial tip offset is out of reach.
+
+        Rotates (tip_x, tip_y) around the arm base by RIM_STRADDLE_YAW_BIAS_DEG (right arm:
+        toward -Y, inward to E.T.'s chest; left arm mirrored toward +Y) and keeps the
+        horizontal radius, clamped to the safe rim reach envelope. The radial 11 cm tip
+        offset itself stays skipped.
+        """
+        bias_deg = float(RIM_STRADDLE_YAW_BIAS_DEG)
+        if str(arm) == "left":
+            bias_deg = -bias_deg
+        rh = math.hypot(tip_x, tip_y)
+        rh_lim = self._rim_reach_limit_horiz(z_rim, z_hover)
+        rh_use = min(rh, rh_lim) if rh_lim > 0.04 else rh
+        scale = (rh_use / rh) if rh > 1e-9 else 1.0
+        bias = math.radians(bias_deg)
+        cb, sb = math.cos(bias), math.sin(bias)
+        nx = (tip_x * cb - tip_y * sb) * scale
+        ny = (tip_x * sb + tip_y * cb) * scale
+        nx, ny = round(nx, 4), round(ny, 4)
+        info["fallback"] = "yaw_straddle_at_reach_limit"
+        info["fallback_yaw_bias_deg"] = bias_deg
+        info["fallback_from_xy_m"] = [round(tip_x, 4), round(tip_y, 4)]
+        info["fallback_xy_m"] = [nx, ny]
+        info["fallback_r_horiz_m"] = round(math.hypot(nx, ny), 4)
+        info["r_horiz_limit_m"] = round(rh_lim, 4)
+        info["radial_tip_offset_skipped"] = "tip offset would leave the rim reach envelope"
+        try:
+            self._compute_table_ticks(arm, nx, ny, z_rim)
+            self._compute_hover_ticks(arm, nx, ny, z_hover, z_rim)
+        except SafetyViolation as exc:
+            info["unreachable"] = str(exc)[:180]
+            info["applied"] = False
+            info["skipped"] = "tip offset would leave the rim reach envelope"
+            return tip_x, tip_y, info
+        info["applied"] = True
+        info["wrist_xy_m"] = [nx, ny]
+        return nx, ny, info
+
     def _apply_rim_tip_offset(
         self, arm: str, tip_x: float, tip_y: float, z_rim: float, z_hover: float
     ) -> Tuple[float, float, Dict[str, Any]]:
@@ -2223,11 +2271,12 @@ class EtMcpExecutor:
         if reach.get("pulled") or reach.get("refused"):
             # The cup point is already a reachable wrist-scale target (cup_v6 grounded
             # near David's wrist). Pushing it further out would be clipped back and
-            # would spoil the lateral straddle, so keep the aligned point.
+            # would spoil the lateral straddle, so the radial part stays skipped.
+            # cup_v12: the radial skip used to drop the -5 deg straddle yaw too, which
+            # left cup_v11 attempts ~2 cm too far outward. Keep that lateral shift:
+            # rotate the aligned point by the straddle yaw at its own radius.
             info["reach"] = reach
-            info["applied"] = False
-            info["skipped"] = "tip offset would leave the rim reach envelope"
-            return tip_x, tip_y, info
+            return self._yaw_straddle_at_reach_limit(arm, tip_x, tip_y, z_rim, z_hover, info)
         try:
             self._compute_table_ticks(arm, cx, cy, z_rim)
             self._compute_hover_ticks(arm, cx, cy, z_hover, z_rim)
