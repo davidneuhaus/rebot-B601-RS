@@ -2377,7 +2377,15 @@ class EtMcpExecutor:
         if left_pink < 250:
             return None
         # cup_v22: 200 px, so a cup ~80% covered by the raised arm (367 px in cup_v21) still vetoes.
-        return right_pink >= 200 and right_pink >= 0.12 * left_pink
+        if not (right_pink >= 200 and right_pink >= 0.12 * left_pink):
+            return False
+        # cup_v24: a lifted cup hangs LOWER in the head image and can overlap only the
+        # bottom of the old spot (cup_v22: 1356 px, cup_v23 run 5: 1145 px, both held).
+        # A cup still standing on the tray keeps pink in the UPPER part of its old spot.
+        # So pink only at the bottom of the old spot is not "still on table".
+        upper_end = y0 + max(1, (y1 - y0 + 1) // 2)
+        upper_pink = count(right, (rbox[0], rbox[1], rbox[2], min(rbox[3], int(upper_end * sy))))
+        return upper_pink >= 40
 
     @staticmethod
     def _before_after_note_verdict(note: str) -> Optional[bool]:
@@ -2463,6 +2471,7 @@ class EtMcpExecutor:
                         view_found = False
                         note_verdict = False
                         loc = dict(loc)
+                        loc["model_note"] = str(loc.get("note", ""))
                         loc["note"] = "still on table; pink cup remains at its spot on the tray. " + str(loc.get("note", ""))
                 out["views"][cam] = {
                     "found": view_found,
@@ -2473,6 +2482,9 @@ class EtMcpExecutor:
                 if compared:
                     out["views"][cam]["model_found"] = bool(loc.get("found"))
                     out["views"][cam]["note_verdict"] = note_verdict
+                    # cup_v24: expose the deterministic pink-pixel tray check to the caller.
+                    out["views"][cam]["pink_still"] = pink_still
+                    out["views"][cam]["model_note"] = str(loc.get("model_note", loc.get("note", "")))[:300].lower()
                 if cam == "head":
                     out["views"][cam]["before_after_compare"] = compared
                     out["head_before_after_compare"] = compared
@@ -2543,6 +2555,32 @@ class EtMcpExecutor:
             "wrist_held": wrist_verdict,
             "wrist_confirms_held": wrist_confirms,
         }
+
+    def _cup_v24_wrist_held_and_tray_gone(self, post_lift: Dict[str, Any], wrist_cam: str) -> bool:
+        """cup_v24: clear wrist held + cup gone from its tray spot beats the head text veto.
+
+        The deterministic pink-pixel check is a hard veto when it still sees the cup
+        standing at its old spot (pink in the upper part of that spot). The head LLM
+        text "still on table" is ignored only when the wrist camera clearly sees the
+        cup held AND the tray spot is gone (pixel check False, or the model's own
+        note says gone from / completely gone / not visible on the tray).
+        """
+        views = post_lift.get("views") or {}
+        wrist_view = views.get(wrist_cam)
+        if self._wrist_clearly_not_held(wrist_view):
+            return False
+        if post_lift.get("wrist_confirms_held") is not True and post_lift.get("wrist_held") is not True:
+            return False
+        head = views.get("head") or {}
+        pink_still = head.get("pink_still")
+        if pink_still is True:
+            return False
+        model_note = str(head.get("model_note") or head.get("note") or "").lower()
+        text_gone = any(k in model_note for k in (
+            "completely gone", "gone from", "not visible on the tray", "spot where the pink cup stood is empty",
+            "spot is empty",
+        ))
+        return pink_still is False or text_gone
 
     def _grasp_style_for(self, target: str, grasp_style: str, attempt: int) -> str:
         if grasp_style == "rim":
@@ -3628,6 +3666,32 @@ class EtMcpExecutor:
                         "(head camera top-down false-negative ignored) "
                         f"(sensor said: {grasp_reason})"
                     )
+                elif self._cup_v24_wrist_held_and_tray_gone(post_lift, wrist_cam):
+                    # cup_v24: cup_v23 run 5. wrist_right clearly said held and the head
+                    # model said the old tray spot was empty ("gone from tray"), but the
+                    # pink-pixel check counted the lifted cup hanging into the bottom of
+                    # the old spot and prepended "still on table". A clear wrist "held"
+                    # plus a tray that is gone (pixel check or the model's own words)
+                    # confirms the grasp. A clear wrist "not held" was already handled
+                    # above? No: it is handled below, so check it here too.
+                    if self._wrist_clearly_not_held((post_lift.get("views") or {}).get(wrist_cam)):
+                        grasp_detected = False
+                        post_lift["held"] = False
+                        post_lift["override"] = "wrist_not_held_veto"
+                        grasp_reason = (
+                            "post-lift wrist vision: target still on table / not held in gripper "
+                            "(head camera cannot override the wrist veto) "
+                            f"(sensor said: {grasp_reason})"
+                        )
+                    else:
+                        grasp_detected = True
+                        post_lift["held"] = True
+                        post_lift["override"] = "cup_v24_wrist_held_tray_gone"
+                        grasp_reason = (
+                            "post-lift wrist vision held + cup gone from tray spot "
+                            "(head text veto ignored) "
+                            f"(sensor said: {grasp_reason})"
+                        )
                 elif head_says_on_table or post_lift.get("head_held") is False:
                     # cup_v21: head camera "still on table" is a hard veto.
                     # Wrist vision and holding current must not turn this into a grasp.

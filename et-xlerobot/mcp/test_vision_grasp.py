@@ -2509,3 +2509,67 @@ class TestCupV21TransitGoneFromTray(unittest.TestCase):
             self.assertEqual(tl.get("ticks"), et_mcp_client.CUP_V23_TRANSIT_TICKS)  # cup_v23: +1.8 cm higher, elevation -90 deg
         finally:
             case.tearDown()
+
+
+class TestCupV24WristHeldTrayGone(unittest.TestCase):
+    """cup_v24: wrist held + tray spot gone is not vetoed by an injected head 'still on table'."""
+
+    def test_run5_wrist_held_and_pixel_gone_confirms(self):
+        ex = object.__new__(et_mcp_client.EtMcpExecutor)
+        post = {
+            "wrist_held": True,
+            "wrist_confirms_held": True,
+            "views": {
+                "head": {
+                    "note": "still on table; pink cup remains at its spot on the tray. gone from tray: the spot where the pink cup stood is empty",
+                    "model_note": "gone from tray: in the right image, the spot where the pink cup stood is empty",
+                    "pink_still": False,
+                },
+                "wrist_right": {
+                    "found": True,
+                    "note": "The pink cup is currently being held up in the air by the robot gripper jaws and is not standing on the table.",
+                },
+            },
+        }
+        self.assertTrue(ex._cup_v24_wrist_held_and_tray_gone(post, "wrist_right"))
+
+    def test_wrist_not_held_never_confirmed(self):
+        ex = object.__new__(et_mcp_client.EtMcpExecutor)
+        post = {
+            "wrist_held": False,
+            "wrist_confirms_held": False,
+            "views": {
+                "head": {"note": "gone from tray", "model_note": "gone from tray", "pink_still": False},
+                "wrist_right": {"found": False, "note": "still on table"},
+            },
+        }
+        self.assertFalse(ex._cup_v24_wrist_held_and_tray_gone(post, "wrist_right"))
+
+    def test_pixel_still_on_tray_is_hard_veto(self):
+        ex = object.__new__(et_mcp_client.EtMcpExecutor)
+        post = {
+            "wrist_held": True,
+            "wrist_confirms_held": True,
+            "views": {
+                "head": {"note": "still on table; gone from tray", "model_note": "gone from tray", "pink_still": True},
+                "wrist_right": {"found": True, "note": "held up in the air by the robot gripper jaws"},
+            },
+        }
+        self.assertFalse(ex._cup_v24_wrist_held_and_tray_gone(post, "wrist_right"))
+
+    def test_lifted_cup_only_at_bottom_of_old_spot_is_gone(self):
+        import io
+        from PIL import Image
+        im = Image.new("RGB", (400, 200), (40, 40, 40))
+        px = im.load()
+        for y in range(150, 190):
+            for x in range(60, 100):
+                px[x, y] = (230, 90, 150)
+        # Lifted cup overlaps only the bottom of the old spot.
+        for y in range(176, 196):
+            for x in range(260, 300):
+                px[x, y] = (230, 90, 150)
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        pair = base64.b64encode(buf.getvalue()).decode("ascii")
+        self.assertIs(et_mcp_client.EtMcpExecutor._pink_still_at_tray_spot(pair), False)
