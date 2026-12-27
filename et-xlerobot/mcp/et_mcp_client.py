@@ -334,6 +334,19 @@ RIM_TIP_OFFSET_ELEV_DEG = -115.0
 # The tip vector is radial. David's taught wrist is also ~2 cm further toward -Y
 # (more negative yaw) than a purely radial offset from the cup_v8 head point.
 RIM_STRADDLE_YAW_BIAS_DEG = -5.0
+# cup_v14: the rim grasp no longer leans BACK past vertical (-101.15 deg executed,
+# -115 deg placement). Leaning back puts the jaw point BEHIND the wrist, so the wrist
+# had to be pushed ~4.6 cm further out than the cup; near the 0.243 m wrist envelope
+# that pushed wrist was unreachable and the whole radial offset was dropped, leaving
+# the jaws 1-3 cm short (cup_place runs 1-2). A vertical to slightly forward lean puts
+# the jaw point AT or IN FRONT of the wrist, so the wrist stays closer to E.T. than the
+# cup and the 11 cm jaw point gains reach instead of losing it.
+# Adaptive on the cup's horizontal radius: -85 deg for r <= 0.20 m, linear to -75 deg
+# at r >= 0.23 m. Placement offset and executed world elevation use the SAME angle.
+RIM_FORWARD_ELEV_NEAR_DEG = -85.0
+RIM_FORWARD_ELEV_FAR_DEG = -75.0
+RIM_FORWARD_ELEV_NEAR_R_M = 0.20
+RIM_FORWARD_ELEV_FAR_R_M = 0.23
 # Wrist-camera snap (bridge helper timeout 10 s) failed transiently on cup_v8
 # attempts 1-2. Retry with a short backoff before falling back.
 CAM_SNAP_RETRIES = 2
@@ -806,6 +819,19 @@ def wrist_target_for_tip(
         cb, sb = math.cos(bias), math.sin(bias)
         wx, wy = wx * cb - wy * sb, wx * sb + wy * cb
     return wx, wy, wz
+
+
+def rim_forward_elevation_deg(r_horiz_m: float) -> float:
+    """cup_v14 rim gripper elevation (deg, -90 = straight down) for a cup at r_horiz_m."""
+    r = float(r_horiz_m)
+    near_r = RIM_FORWARD_ELEV_NEAR_R_M
+    far_r = RIM_FORWARD_ELEV_FAR_R_M
+    if r <= near_r:
+        return RIM_FORWARD_ELEV_NEAR_DEG
+    if r >= far_r:
+        return RIM_FORWARD_ELEV_FAR_DEG
+    t = (r - near_r) / (far_r - near_r)
+    return RIM_FORWARD_ELEV_NEAR_DEG + t * (RIM_FORWARD_ELEV_FAR_DEG - RIM_FORWARD_ELEV_NEAR_DEG)
 
 
 def rim_topdown_wrist_delta(
@@ -1973,10 +1999,21 @@ class EtMcpExecutor:
                     z_try -= 0.01
             raise
 
+    def _rim_elevation_deg(self) -> float:
+        """World gripper elevation held by the rim grasp (cup_v14 adaptive forward lean)."""
+        return float(getattr(self, "_rim_elev_deg", RIM_TAUGHT_GRIPPER_ELEV_DEG))
+
+    def _set_rim_elevation_for_cup(self, cup_x: float, cup_y: float) -> float:
+        elev = rim_forward_elevation_deg(math.hypot(float(cup_x), float(cup_y)))
+        self._rim_elev_deg = round(elev, 3)
+        return self._rim_elev_deg
+
     def _compute_rim_table_ticks(
         self, arm: str, x: float, y: float, z_rim: float
     ) -> Tuple[Dict[int, int], float]:
-        """Rim grasp ticks holding David's taught world gripper elevation (-101.15 deg).
+        """Rim grasp ticks holding the cup_v14 world gripper elevation (-85..-75 deg).
+
+        Without a cup radius (direct calls) the historical taught elevation -101.15 is kept.
 
         Prefers the taught elbow branch (-1), which reproduces David's taught ticks at
         his taught wrist position. Where that branch cannot hold the elevation within
@@ -1984,9 +2021,14 @@ class EtMcpExecutor:
         gripper elevation, so the jaw tips land in the same place.
         """
         last: Optional[Exception] = None
-        for branch in (-1, 1):
+        # cup_v14: the forward lean (-85..-75 deg) is reachable on the default branch (+1)
+        # everywhere in the rim envelope, and the descent waypoints are on +1. Trying the
+        # taught branch (-1) first would switch elbow configuration at the rim height and
+        # sweep the forward-leaning tips ~3 cm sideways. Prefer +1, keep -1 as fallback.
+        branches = (1, -1) if self._rim_elevation_deg() > -90.0 else (-1, 1)
+        for branch in branches:
             try:
-                pitch = rim_pitch_for_elevation(arm, x, y, z_rim, branch)
+                pitch = rim_pitch_for_elevation(arm, x, y, z_rim, branch, elev_deg=self._rim_elevation_deg())
                 ticks = compute_so101_ik(
                     arm, x, y, z_rim,
                     wrist_pitch_deg=pitch,
@@ -2006,7 +2048,7 @@ class EtMcpExecutor:
     def _rim_hover_pitch(self, arm: str, x: float, y: float, z: float) -> float:
         """Hover wrist_pitch_deg on the default branch holding the taught gripper elevation."""
         try:
-            return rim_pitch_for_elevation(arm, x, y, z, 1)
+            return rim_pitch_for_elevation(arm, x, y, z, 1, elev_deg=self._rim_elevation_deg())
         except SafetyViolation:
             return GRASP_RIM_HOVER_PITCH_DEG
 
@@ -2015,7 +2057,7 @@ class EtMcpExecutor:
     ) -> Tuple[Dict[int, int], float, Optional[float]]:
         """Rim hover on the default elbow branch with the taught world gripper elevation."""
         def solve(z: float) -> Dict[int, int]:
-            pitch = rim_pitch_for_elevation(arm, x, y, z, 1)
+            pitch = rim_pitch_for_elevation(arm, x, y, z, 1, elev_deg=self._rim_elevation_deg())
             ticks = compute_so101_ik(
                 arm, x, y, z,
                 wrist_pitch_deg=pitch,
@@ -2055,7 +2097,7 @@ class EtMcpExecutor:
         for i in range(1, n):
             z = round(z_hover_m - span * i / n, 4)
             try:
-                pitch = rim_pitch_for_elevation(arm, x, y, z, 1)
+                pitch = rim_pitch_for_elevation(arm, x, y, z, 1, elev_deg=self._rim_elevation_deg())
                 ticks = compute_so101_ik(
                     arm, x, y, z,
                     wrist_pitch_deg=pitch,
@@ -2294,41 +2336,58 @@ class EtMcpExecutor:
     def _apply_rim_tip_offset(
         self, arm: str, tip_x: float, tip_y: float, z_rim: float, z_hover: float
     ) -> Tuple[float, float, Dict[str, Any]]:
-        """Move the wrist so the 11 cm jaw point, not the wrist, sits on the cup point."""
+        """Move the wrist so the 11 cm jaw point, not the wrist, sits on the cup point.
+
+        cup_v14: the placement uses the same forward elevation (-85..-75 deg) that the
+        rim motion executes, so the jaw point is in front of the wrist and the wrist is
+        closer to E.T. than the cup. If the offset wrist would still pass the rim reach
+        envelope, it is clamped radially onto that envelope (radial_tip_offset_clamped)
+        instead of dropping the whole radial offset.
+        """
+        elev = self._set_rim_elevation_for_cup(tip_x, tip_y)
         wx, wy, wz = wrist_target_for_tip(
             tip_x, tip_y, z_rim,
-            elev_deg=RIM_TIP_OFFSET_ELEV_DEG,
+            elev_deg=elev,
             length_m=RIM_TIP_LENGTH_M,
             yaw_bias_deg=RIM_STRADDLE_YAW_BIAS_DEG,
         )
+        tip_rh = math.hypot(tip_x, tip_y)
         info: Dict[str, Any] = {
             "tip_xy_m": [round(tip_x, 4), round(tip_y, 4)],
             "wrist_xy_m": [round(wx, 4), round(wy, 4)],
             "tip_length_m": RIM_TIP_LENGTH_M,
-            "offset_elev_deg": RIM_TIP_OFFSET_ELEV_DEG,
+            "offset_elev_deg": elev,
+            "executed_elev_deg": elev,
+            "tip_r_horiz_m": round(tip_rh, 4),
+            "wrist_r_horiz_m": round(math.hypot(wx, wy), 4),
             "straddle_yaw_bias_deg": RIM_STRADDLE_YAW_BIAS_DEG,
             "predicted_wrist_z_m": round(wz, 4),
             "commanded_rim_z_m": round(z_rim, 4),
         }
         cx, cy, reach = self._clamp_rim_reach_xy(wx, wy, z_rim, z_hover)
-        if reach.get("pulled") or reach.get("refused"):
-            # The cup point is already a reachable wrist-scale target (cup_v6 grounded
-            # near David's wrist). Pushing it further out would be clipped back and
-            # would spoil the lateral straddle, so the radial part stays skipped.
-            # cup_v12: the radial skip used to drop the -5 deg straddle yaw too, which
-            # left cup_v11 attempts ~2 cm too far outward. Keep that lateral shift:
-            # rotate the aligned point by the straddle yaw at its own radius.
+        if reach.get("refused"):
             info["reach"] = reach
             return self._yaw_straddle_at_reach_limit(arm, tip_x, tip_y, z_rim, z_hover, info)
+        if reach.get("pulled"):
+            # cup_v14: keep as much of the radial offset as the envelope allows.
+            info["reach"] = reach
+            info["radial_tip_offset_clamped"] = "tip offset wrist exceeded the rim reach envelope; clamped to the edge"
+            info["from_xy"] = [round(wx, 4), round(wy, 4)]
+            info["to_xy"] = [round(cx, 4), round(cy, 4)]
+            info["r_horiz_limit_m"] = reach.get("r_horiz_limit_m")
         try:
             self._compute_table_ticks(arm, cx, cy, z_rim)
             self._compute_hover_ticks(arm, cx, cy, z_hover, z_rim)
         except SafetyViolation as exc:
             info["unreachable"] = str(exc)[:180]
+            if reach.get("pulled"):
+                # Clamped edge pose not solvable at this elevation: old lateral fallback.
+                return self._yaw_straddle_at_reach_limit(arm, tip_x, tip_y, z_rim, z_hover, info)
             info["applied"] = False
             return tip_x, tip_y, info
         info["applied"] = True
         info["wrist_xy_m"] = [round(cx, 4), round(cy, 4)]
+        info["wrist_r_horiz_m"] = round(math.hypot(cx, cy), 4)
         return cx, cy, info
 
     def _rim_topdown_wrist_servo(
@@ -2666,6 +2725,7 @@ class EtMcpExecutor:
             self._grasp_hover_pitch = hover_pitch
             self._grasp_table_pitch = table_pitch
             self._rim_hold_elevation = style == "rim"
+            self._rim_elev_deg = RIM_FORWARD_ELEV_NEAR_DEG if style == "rim" else RIM_TAUGHT_GRIPPER_ELEV_DEG
             self._rim_hover_pitch_used = None
             z_hover_m = z_hover_default
             if style == "rim":
@@ -2800,6 +2860,8 @@ class EtMcpExecutor:
             rim_shift = None
             if style == "rim":
                 z_rim = round(min(z_table_m + RIM_HEIGHT_ABOVE_TABLE_M, z_hover_m - 0.03), 4)
+                # cup_v14: choose the forward lean from the cup radius before the hover.
+                self._set_rim_elevation_for_cup(coarse_x, coarse_y)
                 # Taught wrist is already the rim-grasp wrist. Do not shift radially inward:
                 # cup_v3 moved x from 0.099 to 0.078, away from the taught wrist x=0.219.
                 rx, ry = round(coarse_x, 4), round(coarse_y, 4)
@@ -2879,7 +2941,10 @@ class EtMcpExecutor:
                 new_x, new_y, tip_info = self._apply_rim_tip_offset(
                     chosen_arm, tip_x, tip_y, z_descend_m, z_hover_m
                 )
-                if tip_info.get("applied") and (abs(new_x - cur_x) > 0.001 or abs(new_y - cur_y) > 0.001):
+                tip_shift = math.hypot(new_x - cur_x, new_y - cur_y)
+                if tip_info.get("applied") and (
+                    abs(new_x - cur_x) > 0.001 or abs(new_y - cur_y) > 0.001 or tip_shift > 0.0005
+                ):
                     try:
                         new_table, new_z_desc = self._compute_table_ticks(chosen_arm, new_x, new_y, z_descend_m)
                         new_hover, new_z_hover, _ = self._compute_hover_ticks(

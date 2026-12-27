@@ -568,12 +568,11 @@ class TestClosedLoopRetryAndRimGrasp(unittest.TestCase):
         _, res, _ = self._grasp("gruener Becher / green cup", self._fixed(), lambda n: 2360)
         r = res["result"]
         self.assertEqual(r["grasp_style_used"], "rim")
-        # cup_v8: the rim pose holds David's taught WORLD gripper elevation; the IK
-        # wrist_pitch_deg depends on wrist radius (94.3 only at his taught wrist).
-        self.assertAlmostEqual(
-            et_mcp_client.so101_gripper_elevation_deg(r["table_ticks"]),
-            et_mcp_client.RIM_TAUGHT_GRIPPER_ELEV_DEG, delta=0.6,
-        )
+        # cup_v14: the rim pose holds the adaptive forward WORLD gripper elevation
+        # (-85..-75 deg) instead of David's backward-leaning taught -101.15 deg.
+        _elev = et_mcp_client.so101_gripper_elevation_deg(r["table_ticks"])
+        self.assertGreaterEqual(_elev, et_mcp_client.RIM_FORWARD_ELEV_NEAR_DEG - 0.6)
+        self.assertLessEqual(_elev, et_mcp_client.RIM_FORWARD_ELEV_FAR_DEG + 0.6)
         self.assertGreater(r["z_descend_m"], r["z_table_m"])
         self.assertTrue(r["grasp_detected"])
 
@@ -625,12 +624,11 @@ class TestClosedLoopRetryAndRimGrasp(unittest.TestCase):
         _, res, opens = self._grasp("Becher / cup", self._fixed(), lambda n: 2360, args={"grasp_style": "rim"})
         r = res["result"]
         self.assertEqual(r["grasp_style_used"], "rim")
-        # cup_v8: the rim pose holds David's taught WORLD gripper elevation; the IK
-        # wrist_pitch_deg depends on wrist radius (94.3 only at his taught wrist).
-        self.assertAlmostEqual(
-            et_mcp_client.so101_gripper_elevation_deg(r["table_ticks"]),
-            et_mcp_client.RIM_TAUGHT_GRIPPER_ELEV_DEG, delta=0.6,
-        )
+        # cup_v14: the rim pose holds the adaptive forward WORLD gripper elevation
+        # (-85..-75 deg) instead of David's backward-leaning taught -101.15 deg.
+        _elev = et_mcp_client.so101_gripper_elevation_deg(r["table_ticks"])
+        self.assertGreaterEqual(_elev, et_mcp_client.RIM_FORWARD_ELEV_NEAR_DEG - 0.6)
+        self.assertLessEqual(_elev, et_mcp_client.RIM_FORWARD_ELEV_FAR_DEG + 0.6)
         self.assertAlmostEqual(et_mcp_client.GRASP_RIM_PITCH_DEG, 94.3)
         self.assertAlmostEqual(r["z_hover_m"], r["z_table_m"] + et_mcp_client.RIM_HOVER_ABOVE_TABLE_M, places=3)
         self.assertAlmostEqual(r["z_descend_m"], r["z_table_m"] + et_mcp_client.RIM_HEIGHT_ABOVE_TABLE_M, places=3)
@@ -1133,14 +1131,14 @@ class TestCupV6TopDownRimUpgrades(unittest.TestCase):
         res, _ = self._run(locate, lambda n: 2360, args={"grasp_style": "rim", "max_retries": 0})
         self.assertTrue(res["ok"], res)
         r = res["result"]
-        # This fixture already grounds near David's taught wrist, so the radial tip
-        # offset is skipped rather than pushing past the rim reach envelope.
-        # cup_v12: the lateral straddle yaw is still applied (pure rotation, same radius).
+        # cup_v14: the forward lean puts the wrist closer to E.T. than the cup, so the
+        # full radial tip offset is applied here instead of the cup_v12 reach-limit fallback.
         tip = next(s for s in r.get("servo_log", []) if s.get("mode") == "cup_v9_tip_offset")
-        self.assertEqual(tip.get("fallback"), "yaw_straddle_at_reach_limit", tip)
+        self.assertIsNone(tip.get("fallback"), tip)
         self.assertTrue(tip.get("applied"), tip)
-        self.assertAlmostEqual(math.hypot(*r["coarse_xy"]), math.hypot(*r["final_xy"]), delta=0.001)
-        self.assertLess(r["final_xy"][1], r["coarse_xy"][1] - 0.012, (r["coarse_xy"], r["final_xy"]))
+        self.assertNotIn("radial_tip_offset_skipped", tip)
+        self.assertLess(math.hypot(*tip["wrist_xy_m"]), math.hypot(*tip["tip_xy_m"]) - 0.02, tip)
+        self.assertLess(r["final_xy"][1], tip["tip_xy_m"][1] - 0.003, (tip, r["final_xy"]))
         self.assertTrue(any(s.get("fallback") for s in r.get("servo_log", [])), r.get("servo_log"))
 
 
@@ -1281,7 +1279,11 @@ class TestCupV8ReachPitchAndVerticalDescent(unittest.TestCase):
             tips = []
             for d in path:
                 w, tip, elev = self._geom(d["ticks"])
-                self.assertAlmostEqual(elev, et_mcp_client.RIM_TAUGHT_GRIPPER_ELEV_DEG, delta=0.6, msg=(obs, d))
+                # cup_v14: constant forward elevation through hover and descent.
+                self.assertGreaterEqual(elev, -86.5, (obs, d))
+                self.assertLessEqual(elev, -73.5, (obs, d))
+                if d is not path[0]:
+                    self.assertAlmostEqual(elev, path[-1]["gripper_elev_deg"], delta=0.6, msg=(obs, d))
                 tips.append(tip)
             # Hover tips sit above the cup top and directly above the rim tips.
             self.assertGreater(tips[0][2], tips[-1][2] + 0.08)
@@ -1297,7 +1299,7 @@ class TestCupV8ReachPitchAndVerticalDescent(unittest.TestCase):
             for w in seg:
                 _, tip, elev = self._geom(w)
                 max_lat = max(max_lat, math.hypot(tip[0] - end_tip[0], tip[1] - end_tip[1]))
-                self.assertAlmostEqual(elev, et_mcp_client.RIM_TAUGHT_GRIPPER_ELEV_DEG, delta=1.5)
+                self.assertAlmostEqual(elev, path[-1]["gripper_elev_deg"], delta=1.5)
             self.assertLess(max_lat, 0.006, (obs, max_lat))
 
     def test_rim_pose_matches_taught_ticks_at_taught_wrist(self):
@@ -1411,14 +1413,19 @@ class TestCupV9TipOffset(unittest.TestCase):
         self.assertEqual(ex.adapter.n, 2)
 
     def test_cup_v8_short_head_point_moves_wrist_forward(self):
+        # cup_v14: with the forward lean the 11 cm jaw point is in front of the wrist,
+        # so the wrist is placed slightly CLOSER to E.T. than the cup point (was pushed
+        # ~4 cm further out at the old -115 deg placement).
         ex = object.__new__(et_mcp_client.EtMcpExecutor)
         ex._rim_hold_elevation = True
         x, y, info = ex._apply_rim_tip_offset("right", 0.1795, -0.0578, -0.055, 0.05)
         self.assertTrue(info["applied"], info)
-        self.assertGreater(x, 0.1795 + 0.025)
-        self.assertLess(y, -0.0578 - 0.015)
-        self.assertAlmostEqual(x, 0.2166, delta=0.006)
-        self.assertAlmostEqual(y, -0.0913, delta=0.008)
+        self.assertAlmostEqual(info["offset_elev_deg"], -85.0, delta=0.01)
+        self.assertLess(math.hypot(x, y), math.hypot(0.1795, -0.0578), (x, y))
+        self.assertLess(x, 0.1795)
+        self.assertLess(y, -0.0578 - 0.005)
+        self.assertAlmostEqual(x, 0.1649, delta=0.006)
+        self.assertAlmostEqual(y, -0.0695, delta=0.008)
 
 
 
@@ -1799,13 +1806,13 @@ class TestCupV12StraddleAtReachLimit(unittest.TestCase):
         self.assertAlmostEqual(math.hypot(x0, y0), 0.239, delta=0.001)
         x, y, info = ex._apply_rim_tip_offset("right", x0, y0, -0.055, 0.05)
         self.assertTrue(info["applied"], info)
-        self.assertEqual(info.get("fallback"), "yaw_straddle_at_reach_limit", info)
-        # ~2 cm inward (more negative y) toward E.T.'s chest.
-        self.assertAlmostEqual(y, -0.078, delta=0.004, msg=(x, y, info))
-        self.assertLess(y, y0 - 0.015, (x, y))
-        # Radius unchanged by the pure yaw rotation and inside the safe rim envelope.
+        # cup_v14: r=0.239 m no longer needs the reach-limit fallback; the forward lean
+        # puts the wrist ~2.8 cm closer to E.T., and the straddle still shifts y inward.
+        self.assertIsNone(info.get("fallback"), info)
+        self.assertNotIn("radial_tip_offset_skipped", info)
+        self.assertLess(y, y0 - 0.008, (x, y))
         rh = math.hypot(x, y)
-        self.assertAlmostEqual(rh, math.hypot(x0, y0), delta=0.001)
+        self.assertLess(rh, math.hypot(x0, y0) - 0.02)
         self.assertLessEqual(rh, ex._rim_reach_limit_horiz(-0.055, 0.05) + 1e-6)
         self.assertLessEqual(math.sqrt(rh * rh + (-0.055) ** 2), et_mcp_client.RIM_REACH_R3D_MAX_M)
         # Reachable interior point keeps the full cup_v9 tip offset (no fallback).
@@ -1924,3 +1931,141 @@ class TestCupV13WristOverridesHeadFalseNegative(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCupV14ForwardRimReach(unittest.TestCase):
+    """cup_v14: forward rim elevation (-85..-75 deg) and clamped (not dropped) tip offset."""
+
+    Z_RIM = -0.055
+    Z_HOVER = 0.05
+    Z_TABLE = -0.217
+
+    def setUp(self):
+        import et_body_model
+        self.model = et_body_model.get_body_model()
+
+    def _ex(self):
+        ex = object.__new__(et_mcp_client.EtMcpExecutor)
+        ex._rim_hold_elevation = True
+        return ex
+
+    def _solve(self, cup_xy, arm="right"):
+        ex = self._ex()
+        x, y, info = ex._apply_rim_tip_offset(arm, cup_xy[0], cup_xy[1], self.Z_RIM, self.Z_HOVER)
+        self.assertTrue(info.get("applied"), info)
+        table, _ = ex._compute_table_ticks(arm, x, y, self.Z_RIM)
+        hover, hz, _ = ex._compute_hover_ticks(arm, x, y, self.Z_HOVER, self.Z_RIM)
+        wps = ex._rim_descent_waypoints(arm, x, y, hz, self.Z_RIM)
+        return ex, (x, y), info, table, hover, [hover] + [w["ticks"] for w in wps] + [table]
+
+    def _assert_limits(self, path):
+        for ticks in path:
+            for jid in (1, 2, 3, 4, 5):
+                lo, hi = et_mcp_client.JOINT_LIMITS[jid]
+                self.assertGreaterEqual(ticks[jid], max(lo, 200), (jid, ticks))
+                self.assertLessEqual(ticks[jid], min(hi, 3900), (jid, ticks))
+
+    def _radial(self, point, cup_xy):
+        yaw = math.atan2(cup_xy[1], cup_xy[0])
+        return point[0] * math.cos(yaw) + point[1] * math.sin(yaw)
+
+    def test_adaptive_elevation_schedule(self):
+        f = et_mcp_client.rim_forward_elevation_deg
+        self.assertAlmostEqual(f(0.15), -85.0)
+        self.assertAlmostEqual(f(0.20), -85.0)
+        self.assertAlmostEqual(f(0.215), -80.0)
+        self.assertAlmostEqual(f(0.23), -75.0)
+        self.assertAlmostEqual(f(0.27), -75.0)
+
+    def test_forward_elevation_reach_joints_and_sign(self):
+        limit = self._ex()._rim_reach_limit_horiz(self.Z_RIM, self.Z_HOVER)
+        for r in (0.18, 0.21, 0.24, 0.27):
+            cup = (r * math.cos(math.radians(-20.0)), r * math.sin(math.radians(-20.0)))
+            ex, wrist, info, table, hover, path = self._solve(cup)
+            elev = info["offset_elev_deg"]
+            self.assertGreaterEqual(elev, -85.0 - 1e-9, (r, info))
+            self.assertLessEqual(elev, -75.0 + 1e-9, (r, info))
+            if r <= 0.20:
+                self.assertAlmostEqual(elev, -85.0, delta=0.01)
+            if r >= 0.23:
+                self.assertAlmostEqual(elev, -75.0, delta=0.01)
+            self.assertIsNone(info.get("fallback"), info)
+            self.assertNotIn("radial_tip_offset_skipped", info)
+            self.assertNotIn("radial_tip_offset_clamped", info)
+            # Sign: elev > -90 leans forward, so the wrist is CLOSER to E.T. than the cup.
+            self.assertLess(math.hypot(*wrist), r - 0.005, (r, wrist))
+            self.assertLessEqual(math.hypot(*wrist), limit + 1e-6)
+            self._assert_limits(path)
+            # Executed elevation matches the placement elevation.
+            self.assertAlmostEqual(et_mcp_client.so101_gripper_elevation_deg(table), elev, delta=0.6, msg=r)
+            g = self.model.fk("right", table)
+            grasp = self.model.robot_to_arm("right", g.grasp)
+            tip = self.model.robot_to_arm("right", g.tip)
+            # The 12 cm grasp point lands on the cup radius (straddle yaw keeps it within ~1 cm).
+            self.assertAlmostEqual(self._radial(grasp, cup), r, delta=0.010, msg=(r, grasp))
+            self.assertGreater(self._radial(tip, cup), r, (r, tip))
+            # Jaw tip stays above the carton/basket floor plane (z=-0.217) ...
+            self.assertGreater(tip[2], self.Z_TABLE + 0.003, (r, tip))
+            # ... and the grasp point sits below a ~10 cm cup rim (straddles the rim wall).
+            self.assertLess(grasp[2] - self.Z_TABLE, 0.06, (r, grasp))
+            self.assertGreater(grasp[2] - self.Z_TABLE, 0.03, (r, grasp))
+            # Hover is collision-free; along the descent the only hard contact allowed is the
+            # known basket-floor flag of the low rim pose (present in cup_place runs 1-2 too).
+            self.assertIsNone(self.model.target_violation("right", hover), r)
+            for q in path:
+                hard = {h["obstacle"] for h in self.model.check_state("right", q)["hits"] if h["hard"]}
+                self.assertLessEqual(hard, {"raskog_basket_floor"}, (r, hard))
+
+    def test_real_reach_at_least_27cm(self):
+        limit = self._ex()._rim_reach_limit_horiz(self.Z_RIM, self.Z_HOVER)
+        reach = limit + et_mcp_client.RIM_TIP_LENGTH_M * math.cos(math.radians(-75.0))
+        self.assertGreaterEqual(reach, 0.27, reach)
+        cup = (0.27 * math.cos(math.radians(-20.0)), 0.27 * math.sin(math.radians(-20.0)))
+        ex, wrist, info, table, hover, path = self._solve(cup)
+        self.assertNotIn("radial_tip_offset_clamped", info)
+        g = self.model.fk("right", table)
+        self.assertGreaterEqual(self._radial(self.model.robot_to_arm("right", g.grasp), cup), 0.268)
+
+    def test_tip_offset_clamps_instead_of_dropping(self):
+        ex = self._ex()
+        limit = ex._rim_reach_limit_horiz(self.Z_RIM, self.Z_HOVER)
+        r = 0.30
+        cup = (r * math.cos(math.radians(-25.0)), r * math.sin(math.radians(-25.0)))
+        x, y, info = ex._apply_rim_tip_offset("right", cup[0], cup[1], self.Z_RIM, self.Z_HOVER)
+        self.assertIn("radial_tip_offset_clamped", info)
+        self.assertNotIn("radial_tip_offset_skipped", info)
+        self.assertIsNone(info.get("fallback"), info)
+        self.assertTrue(info["applied"], info)
+        self.assertGreater(math.hypot(*info["from_xy"]), limit)
+        self.assertAlmostEqual(math.hypot(*info["to_xy"]), limit, delta=0.0005)
+        self.assertAlmostEqual(math.hypot(x, y), limit, delta=0.0005)
+        # Clamped, but still well beyond the cup point's old fallback (which kept the cup radius
+        # only as a yaw rotation): the clamped wrist keeps the forward geometry.
+        self.assertEqual([round(x, 4), round(y, 4)], info["to_xy"])
+        table, _ = ex._compute_table_ticks("right", x, y, self.Z_RIM)
+        self._assert_limits([table])
+
+    def test_cup_place_run1_and_run2_positions_reachable(self):
+        cases = {
+            # cup_place run 1: aligned cup point, and the logged final wrist position.
+            "run1_cup": (0.2202, -0.0997),
+            "run1_logged": (0.2107, -0.1185),
+            # cup_place run 2: aligned cup point (attempt 2/3, wrist camera centered).
+            "run2_cup": (0.2046, -0.0611),
+        }
+        for name, cup in cases.items():
+            ex, wrist, info, table, hover, path = self._solve(cup)
+            r = math.hypot(*cup)
+            self.assertIsNone(info.get("fallback"), (name, info))
+            self.assertNotIn("radial_tip_offset_skipped", info)
+            self.assertNotIn("radial_tip_offset_clamped", info)
+            self.assertTrue(info.get("applied"), (name, info))
+            if info["offset_elev_deg"] > -90.0:
+                self.assertLess(math.hypot(*wrist), r, (name, wrist))
+            self._assert_limits(path)
+            self.assertAlmostEqual(
+                et_mcp_client.so101_gripper_elevation_deg(table), info["offset_elev_deg"], delta=0.6, msg=name)
+            g = self.model.fk("right", table)
+            grasp = self.model.robot_to_arm("right", g.grasp)
+            self.assertAlmostEqual(self._radial(grasp, cup), r, delta=0.010, msg=(name, grasp))
+            self.assertIsNone(self.model.target_violation("right", hover), name)
