@@ -1959,11 +1959,13 @@ class TestCupV19LiftAndHeadHeld(unittest.TestCase):
         self.assertAlmostEqual(et_mcp_client.RIM_POST_LIFT_Z_M, 0.040, places=3)
 
     def test_head_held_confirms_thin_rim_even_if_wrist_says_on_table(self):
+        # cup_v22: a clear wrist "still on table" now vetoes a head "held".
+        # The thin-rim tick ~1997 still does not veto when the wrist agrees it is held.
         case = TestCupV13WristOverridesHeadFalseNegative("test_sensor_wrist_held_head_not_held_confirms_grasp")
         case.setUp()
         try:
             r, checks = case._run_views(
-                {"head": case.HELD, "wrist_right": case.NOT_HELD},
+                {"head": case.HELD, "wrist_right": case.HELD},
                 stall=1997,
                 current_units=115.0,
             )
@@ -2119,7 +2121,7 @@ class TestCupV20HeadBeforeAfterCompare(unittest.TestCase):
         case.setUp()
         try:
             r, _ = case._run_views(
-                {"head": case.HELD, "wrist_right": case.NOT_HELD},
+                {"head": case.HELD, "wrist_right": case.HELD},
                 stall=1997,
                 current_units=115.0,
             )
@@ -2129,6 +2131,74 @@ class TestCupV20HeadBeforeAfterCompare(unittest.TestCase):
             self.assertFalse(pl["views"]["head"]["before_after_compare"])
         finally:
             case.tearDown()
+
+
+class TestCupV22WristVeto(unittest.TestCase):
+    """cup_v22: a clear wrist_right 'not held' is never overridden by the head camera."""
+
+    def test_wrist_not_held_vetoes_head_gone_from_tray(self):
+        # cup_v21 live run: head said "gone from tray" (arm covered the standing cup),
+        # wrist_right said "still on table" and was right.
+        case = TestCupV13WristOverridesHeadFalseNegative("test_sensor_wrist_held_head_not_held_confirms_grasp")
+        case.setUp()
+        try:
+            r, _ = case._run_views(
+                {"head": {"ok": True, "found": True, "note": "gone from tray", "confidence": 0.98},
+                 "wrist_right": case.NOT_HELD},
+                stall=1997,
+                current_units=115.0,
+            )
+            self.assertFalse(r["grasp_detected"], r)
+            pl = r["attempt_logs"][0].get("post_lift_vision") or {}
+            self.assertEqual(pl.get("override"), "wrist_not_held_veto")
+            self.assertIs(pl.get("held"), False)
+            self.assertIs(pl.get("wrist_held"), False)
+        finally:
+            case.tearDown()
+
+    def test_wrist_unavailable_still_lets_head_confirm(self):
+        case = TestCupV13WristOverridesHeadFalseNegative("test_sensor_wrist_held_head_not_held_confirms_grasp")
+        case.setUp()
+        try:
+            r, _ = case._run_views(
+                {"head": {"ok": True, "found": True, "note": "gone from tray", "confidence": 0.95},
+                 "wrist_right": None},
+                stall=1997,
+                current_units=115.0,
+            )
+            self.assertTrue(r["grasp_detected"], r)
+        finally:
+            case.tearDown()
+
+    def test_pink_threshold_catches_367_px_partly_covered_cup(self):
+        import base64, io
+        from PIL import Image
+        # Left half: pink cup on the tray. Right half: 367 pink pixels at the same spot.
+        im = Image.new("RGB", (400, 200), (40, 40, 40))
+        px = im.load()
+        for y in range(150, 190):
+            for x in range(60, 100):
+                px[x, y] = (230, 90, 150)
+        n = 0
+        for y in range(150, 190):
+            for x in range(260, 300):
+                if n < 367:
+                    px[x, y] = (230, 90, 150)
+                    n += 1
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        pair = base64.b64encode(buf.getvalue()).decode("ascii")
+        self.assertIs(et_mcp_client.EtMcpExecutor._pink_still_at_tray_spot(pair), True)
+        # Cup really gone: no pink left on the right half.
+        im2 = im.copy()
+        px2 = im2.load()
+        for y in range(140, 200):
+            for x in range(200, 400):
+                px2[x, y] = (40, 40, 40)
+        buf2 = io.BytesIO()
+        im2.save(buf2, format="PNG")
+        self.assertIs(et_mcp_client.EtMcpExecutor._pink_still_at_tray_spot(
+            base64.b64encode(buf2.getvalue()).decode("ascii")), False)
 
 
 if __name__ == "__main__":
@@ -2429,11 +2499,11 @@ class TestCupV21TransitGoneFromTray(unittest.TestCase):
         try:
             r, _ = case._run_views(
                 {"head": {"ok": True, "found": True, "note": "gone from tray", "confidence": 0.95},
-                 "wrist_right": case.NOT_HELD},
+                 "wrist_right": case.HELD},
                 stall=1997,
                 current_units=115.0,
             )
-            self.assertTrue(r["grasp_detected"], r)
+            self.assertTrue(r["grasp_detected"], r)  # cup_v22: wrist agrees
             tl = r["attempt_logs"][0].get("transit_lift") or {}
             self.assertTrue(tl.get("ok"), tl)
             self.assertEqual(tl.get("ticks"), et_mcp_client.CUP_V21_TRANSIT_TICKS)

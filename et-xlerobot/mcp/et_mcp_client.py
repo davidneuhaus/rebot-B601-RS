@@ -2369,7 +2369,8 @@ class EtMcpExecutor:
         right_pink = count(right, rbox)
         if left_pink < 250:
             return None
-        return right_pink >= 400 and right_pink >= 0.12 * left_pink
+        # cup_v22: 200 px, so a cup ~80% covered by the raised arm (367 px in cup_v21) still vetoes.
+        return right_pink >= 200 and right_pink >= 0.12 * left_pink
 
     @staticmethod
     def _before_after_note_verdict(note: str) -> Optional[bool]:
@@ -3616,10 +3617,23 @@ class EtMcpExecutor:
                         "post-lift head vision: target still on table, not held in gripper "
                         f"(sensor said: {grasp_reason})"
                     )
+                elif post_lift.get("wrist_held") is False:
+                    # cup_v22: the active wrist camera has a hard veto. In cup_v21 the raised
+                    # black arm hid the standing cup from the head camera ("gone from tray"),
+                    # while wrist_right correctly said "still on table" (4/4 real runs right).
+                    # The head camera must never turn a clear wrist "not held" into a grasp.
+                    grasp_detected = False
+                    post_lift["held"] = False
+                    post_lift["override"] = "wrist_not_held_veto"
+                    grasp_reason = (
+                        "post-lift wrist vision: target still on table / not held in gripper "
+                        "(head camera cannot override the wrist veto) "
+                        f"(sensor said: {grasp_reason})"
+                    )
                 elif post_lift.get("head_held") is True:
                     # cup_v19/v21: the head camera confirms the cup is gone from the tray.
                     # A thin rim closes to tick ~1997, so the tick must not veto this.
-                    # A wrist note saying "still on table" must not veto a clear head "held".
+                    # cup_v22: only when the wrist camera is not clearly "not held".
                     grasp_detected = True
                     post_lift["held"] = True
                     post_lift["override"] = "head_confirms_held"
