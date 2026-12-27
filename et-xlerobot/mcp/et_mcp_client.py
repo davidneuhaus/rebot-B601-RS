@@ -267,7 +267,7 @@ RIM_REACH_ABORT_MARGIN_M = 0.003
 # above the table is ~= wrist_z - z_table_m. Hover 14.5 cm (above a 10-11 cm cup),
 # rim grasp 9.0 cm above the table.
 # Taught grasp wrist z = -0.0548 m = z_table_m + 0.162 m.
-RIM_HEIGHT_ABOVE_TABLE_M = 0.162
+RIM_HEIGHT_ABOVE_TABLE_M = 0.167  # cup_v26b: +5 mm to avoid knocking the cup over
 # z_table_m + 0.267 m = +0.050 m, high enough that vertical jaw tips clear the cup rim.
 # z=-0.010 leaves the tips near z=-0.166, still below a 10 cm rim.
 RIM_HOVER_ABOVE_TABLE_M = 0.217  # cup_v16: z_table -0.217 + 0.217 = hover z 0.00
