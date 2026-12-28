@@ -1168,7 +1168,7 @@ class TestCupV6TopDownRimUpgrades(unittest.TestCase):
                     self.assertNotIn("retry_kept_previous", reach)
                     if i:
                         self.assertIn("retry_fresh_head_detection", reach)
-                    self.assertAlmostEqual(log["z_descend_m"], -0.020, places=4)
+                    self.assertAlmostEqual(log["z_descend_m"], -0.040, places=4)
 
     def test_wrist_not_found_falls_back(self):
         def locate(img, target, camera):

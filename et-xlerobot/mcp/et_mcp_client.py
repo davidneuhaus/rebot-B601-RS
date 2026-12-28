@@ -269,13 +269,13 @@ RIM_REACH_ABORT_MARGIN_M = 0.003
 # above the table is ~= wrist_z - z_table_m. Hover 14.5 cm (above a 10-11 cm cup),
 # rim grasp 9.0 cm above the table.
 # Taught grasp wrist z = -0.0548 m = z_table_m + 0.162 m.
-RIM_HEIGHT_ABOVE_TABLE_M = 0.197  # cup_v26f: wrist z=-0.020 m; 3 cm lower than cup_v26e per David
+RIM_HEIGHT_ABOVE_TABLE_M = 0.177  # cup_v26g: wrist z=-0.040 m; 2 cm lower than cup_v26f
 # z_table_m + 0.267 m = +0.050 m, high enough that vertical jaw tips clear the cup rim.
 # z=-0.010 leaves the tips near z=-0.166, still below a 10 cm rim.
 # cup_v26c: the jaw tip is 0.157 m from the wrist. At the old hover z=0 the tip was
 # as low as z=-0.157, below a 10-11 cm cup rim (z=-0.117..-0.107).
 # New hover z=+0.080 puts even a vertical tip ~3 cm above an 11 cm cup.
-CUP_GRASP_VERSION = "cup_v26f"
+CUP_GRASP_VERSION = "cup_v26g"
 RIM_HOVER_ABOVE_TABLE_M = 0.297  # z_table -0.217 + 0.297 = hover z +0.080
 # Tall-cup parallax: the visible cup body sits lower in the head image than the
 # table-plane projection of the taught grasp. Ground the rim target above the bbox top.
@@ -413,8 +413,8 @@ CUP_V25_PLACE_Y_M = -0.095
 # Set-down is fully compensated (+6 cm). Transit/above/retreat are raised as far as
 # the vertical wrist allows with J4 margin; horizontal placement coordinates are unchanged.
 CUP_V25_ABOVE_Z_M = 0.128
-# cup_v26f: grasp is 3 cm lower; lower only the set-down by 3 cm and keep high transit/retreat.
-CUP_V25_SET_DOWN_Z_M = 0.058
+# cup_v26g: grasp is 2 cm lower; lower only the set-down by 2 cm and keep high transit/retreat.
+CUP_V25_SET_DOWN_Z_M = 0.038
 CUP_V25_RETREAT_Z_M = 0.128
 CUP_V25_PLACE_ELEV_DEG = -90.0
 CUP_V25_PLACE_TARGETS = ("cupholder",)
@@ -996,6 +996,54 @@ def rim_topdown_wrist_delta(
         dx *= scale
         dy *= scale
     return dx, dy
+
+
+# cup_v26g: calibration for the high (+0.080 m), vertical (-90 deg) hover.
+# cup_v26f: the cup appeared near (0.864, 0.143) when the left wrist was directly
+# above the head-camera position. The old low-hover target (0.2335, 0.3784) drove
+# the arm outward. The head position already includes the left 2 cm inward offset.
+# Both arms have the same wrist roll and camera mounting; mirror only the yaw
+# dependence of the target for the right arm.
+RIM_HIGH_WRIST_TARGET_CX = 0.8640
+RIM_HIGH_WRIST_TARGET_CY = 0.1427
+RIM_HIGH_WRIST_REF_YAW_RAD = math.atan2(-0.0355, 0.1643)
+RIM_HIGH_WRIST_CX_PER_YAW = -0.0652
+RIM_HIGH_WRIST_CY_PER_YAW = 0.1268
+# Image motion per metre fitted to the high-hover wrist frames:
+#   dcx = -1.532*dx - 1.532*dy
+#   dcy =  2.722*dx - 2.722*dy
+# Inverting gives the robot correction for (target - observed). Use 60% gain.
+RIM_HIGH_WRIST_GAIN = 0.60
+RIM_HIGH_WRIST_DX_DCX = -0.32637
+RIM_HIGH_WRIST_DX_DCY = 0.18369
+RIM_HIGH_WRIST_DY_DCX = -0.32637
+RIM_HIGH_WRIST_DY_DCY = -0.18369
+RIM_HIGH_WRIST_MAX_STEP_M = 0.010
+RIM_HIGH_WRIST_MAX_DRIFT_M = 0.020
+RIM_HIGH_WRIST_TOL_M = 0.005
+
+
+def rim_high_wrist_target(arm: str, x: float, y: float) -> Tuple[float, float]:
+    yaw = math.atan2(float(y), float(x))
+    if str(arm) == "right":
+        yaw = -yaw
+    delta = max(-0.60, min(0.60, yaw - RIM_HIGH_WRIST_REF_YAW_RAD))
+    return (
+        RIM_HIGH_WRIST_TARGET_CX + RIM_HIGH_WRIST_CX_PER_YAW * delta,
+        RIM_HIGH_WRIST_TARGET_CY + RIM_HIGH_WRIST_CY_PER_YAW * delta,
+    )
+
+
+def rim_high_wrist_delta(
+    cx: float, cy: float, target_cx: float, target_cy: float
+) -> Tuple[float, float]:
+    """Full estimated high-hover correction; the caller applies gain and bounds."""
+    dcx = float(target_cx) - float(cx)
+    dcy = float(target_cy) - float(cy)
+    return (
+        RIM_HIGH_WRIST_DX_DCX * dcx + RIM_HIGH_WRIST_DX_DCY * dcy,
+        RIM_HIGH_WRIST_DY_DCX * dcx + RIM_HIGH_WRIST_DY_DCY * dcy,
+    )
 
 
 def compute_so101_ik(
@@ -2919,6 +2967,10 @@ class EtMcpExecutor:
             return cur_x, cur_y, False, log
 
         steps = max(0, int(max_steps))
+        high_hover = float(z_hover_m) >= 0.060
+        anchor_x, anchor_y = float(cur_x), float(cur_y)
+        high_target = rim_high_wrist_target(arm, anchor_x, anchor_y)
+        previous_high_error = None
         for step in range(1, steps + 1):
             if self.abort_event.is_set():
                 raise InterruptedError("Grasp aborted by et_stop during rim wrist servoing.")
@@ -2973,20 +3025,83 @@ class EtMcpExecutor:
             rim_target_cx, rim_target_cy = RIM_WRIST_TARGET_CX, RIM_WRIST_TARGET_CY
             if str(arm) == "left":
                 rim_target_cx, rim_target_cy = RIM_LEFT_WRIST_TARGET_CX, RIM_LEFT_WRIST_TARGET_CY
+            if high_hover:
+                rim_target_cx, rim_target_cy = high_target
             err_x = w_cx - rim_target_cx
             err_y = w_cy - rim_target_cy
-            if abs(err_x) < RIM_WRIST_SERVO_TOL and abs(err_y) < RIM_WRIST_SERVO_TOL:
+            high_aligned = False
+            if high_hover:
+                full_dx, full_dy = rim_high_wrist_delta(w_cx, w_cy, rim_target_cx, rim_target_cy)
+                high_error = math.hypot(full_dx, full_dy)
+                high_aligned = high_error <= RIM_HIGH_WRIST_TOL_M
+                if (
+                    not high_aligned
+                    and previous_high_error is not None
+                    and high_error > previous_high_error + 0.003
+                ):
+                    log.append({
+                        "step": step, "found": True, "cx": round(w_cx, 4), "cy": round(w_cy, 4),
+                        "xy_m": [round(cur_x, 4), round(cur_y, 4)], "moved": False,
+                        "mode": "rim_topdown", "note": "high-hover wrist error increased; stopped",
+                        "target_cx": rim_target_cx, "target_cy": rim_target_cy,
+                        "calibration": "high_hover_v26g",
+                    })
+                    break
+                previous_high_error = high_error
+            aligned = high_aligned if high_hover else (
+                abs(err_x) < RIM_WRIST_SERVO_TOL and abs(err_y) < RIM_WRIST_SERVO_TOL
+            )
+            if aligned:
                 centered = True
-                log.append({
+                entry: Dict[str, Any] = {
                     "step": step, "found": True, "cx": round(w_cx, 4), "cy": round(w_cy, 4),
                     "centered": True, "xy_m": [round(cur_x, 4), round(cur_y, 4)],
                     "moved": False, "mode": "rim_topdown",
-                })
+                }
+                if high_hover:
+                    entry.update({
+                        "target_cx": rim_target_cx, "target_cy": rim_target_cy,
+                        "calibration": "high_hover_v26g",
+                        "drift_m": round(math.hypot(cur_x - anchor_x, cur_y - anchor_y), 4),
+                    })
+                log.append(entry)
                 break
-            dx, dy = rim_topdown_wrist_delta(w_cx, w_cy, rim_target_cx, rim_target_cy)
+            drift_clipped = False
+            if high_hover:
+                dx = RIM_HIGH_WRIST_GAIN * full_dx
+                dy = RIM_HIGH_WRIST_GAIN * full_dy
+                length = math.hypot(dx, dy)
+                if length > RIM_HIGH_WRIST_MAX_STEP_M:
+                    dx *= RIM_HIGH_WRIST_MAX_STEP_M / length
+                    dy *= RIM_HIGH_WRIST_MAX_STEP_M / length
+            else:
+                dx, dy = rim_topdown_wrist_delta(w_cx, w_cy, rim_target_cx, rim_target_cy)
             cand_x = round(cur_x + dx, 4)
             cand_y = round(cur_y + dy, 4)
             req_x, req_y = cand_x, cand_y
+            if high_hover:
+                def within_high_bounds(x: float, y: float) -> bool:
+                    if math.hypot(x - anchor_x, y - anchor_y) > RIM_HIGH_WRIST_MAX_DRIFT_M - 0.0002:
+                        return False
+                    # Preserve -90 deg when the head-camera position is in the vertical region.
+                    left_shift = RIM_LEFT_INWARD_CORRECTION_M if str(arm) == "left" else 0.0
+                    for shift in (0.0, left_shift):
+                        limit = max(RIM_FORWARD_ELEV_NEAR_R_M, math.hypot(anchor_x, anchor_y - shift))
+                        if math.hypot(x, y - shift) > limit + 1e-9:
+                            return False
+                    return True
+
+                if not within_high_bounds(cand_x, cand_y):
+                    drift_clipped = True
+                    lo, hi = 0.0, 1.0
+                    for _ in range(16):
+                        mid = (lo + hi) / 2.0
+                        if within_high_bounds(cur_x + dx * mid, cur_y + dy * mid):
+                            lo = mid
+                        else:
+                            hi = mid
+                    cand_x = round(cur_x + dx * lo, 4)
+                    cand_y = round(cur_y + dy * lo, 4)
             cand_x, cand_y, reach_clipped = self._clip_rim_servo_xy(
                 cur_x, cur_y, cand_x, cand_y, z_descend_m, z_hover_m
             )
@@ -2999,12 +3114,20 @@ class EtMcpExecutor:
                 }
             dx = round(cand_x - cur_x, 4)
             dy = round(cand_y - cur_y, 4)
+            if drift_clipped:
+                clip_info.update({
+                    "drift_clipped": True,
+                    "servo_requested_xy_m": [req_x, req_y],
+                    "drift_limit_m": RIM_HIGH_WRIST_MAX_DRIFT_M,
+                })
             if math.hypot(dx, dy) < 0.0015:
                 log.append({
                     "step": step, "found": True, "cx": round(w_cx, 4), "cy": round(w_cy, 4),
                     "reach_clipped": reach_clipped, "delta_xy_m": [dx, dy],
                     "xy_m": [round(cur_x, 4), round(cur_y, 4)], "moved": False,
-                    "mode": "rim_topdown", "note": "step clipped to rim reach limit",
+                    "mode": "rim_topdown",
+                    "note": ("step clipped to high-hover wrist correction limit" if drift_clipped
+                             else "step clipped to rim reach limit"),
                     **clip_info,
                 })
                 break
@@ -3032,7 +3155,14 @@ class EtMcpExecutor:
                 })
                 break
             self._move_arm_synchronized(arm, cand_hover, speed=0.30, hold_after=True)
+            before_x, before_y = cur_x, cur_y
             cur_x, cur_y = cand_x, cand_y
+            if high_hover:
+                clip_info.update({
+                    "before_xy_m": [round(before_x, 4), round(before_y, 4)],
+                    "drift_m": round(math.hypot(cur_x - anchor_x, cur_y - anchor_y), 4),
+                    "calibration": "high_hover_v26g",
+                })
             log.append({
                 "step": step, "found": True, "cx": round(w_cx, 4), "cy": round(w_cy, 4),
                 "err_x": round(err_x, 4), "err_y": round(err_y, 4),
@@ -3043,6 +3173,8 @@ class EtMcpExecutor:
                 "hover_pitch_deg": getattr(self, "_rim_hover_pitch_used", None) or hover_pitch,
                 **clip_info,
             })
+            if drift_clipped:
+                break
         return cur_x, cur_y, centered, log
 
     def _clamp_rim_reach_xy(
