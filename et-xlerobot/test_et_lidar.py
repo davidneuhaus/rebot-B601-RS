@@ -412,11 +412,19 @@ class MonitorApiTests(unittest.TestCase):
         old_home_cfg = et_lidar.CONFIG_PATH
         et_lidar._SHARED = et_lidar.Ld19Reader(config_path=os.path.join(tmp.name, "c.json"),
                                                autostart=False, port_finder=lambda: [])
+        import et_bridge
+        old_bridge_lidar = (et_bridge._ET_LIDAR, et_bridge._ET_LIDAR_TRIED)
+        et_bridge._ET_LIDAR = et_lidar
+        et_bridge._ET_LIDAR_TRIED = True
+        bridge_http = et_bridge.start_lidar_http(0)
+        old_url = mon.BRIDGE_LIDAR_URL
+        mon.BRIDGE_LIDAR_URL = "http://127.0.0.1:%d" % bridge_http.server_address[1]
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), mon.Handler)
         port = httpd.server_address[1]
         th = threading.Thread(target=httpd.serve_forever, daemon=True)
         th.start()
         try:
+            self.assertEqual(bridge_http.server_address[0], "127.0.0.1")
             with urllib.request.urlopen("http://127.0.0.1:%d/api/lidar" % port, timeout=3) as resp:
                 data = json.loads(resp.read().decode())
             self.assertFalse(data["connected"])
@@ -433,7 +441,19 @@ class MonitorApiTests(unittest.TestCase):
             self.assertEqual(out["config"]["yaw_offset_deg"], 5)
             self.assertEqual(out["config"]["stop_distance_m"], 0.35)
             self.assertEqual(et_lidar.load_config(os.path.join(tmp.name, "c.json"))["masked_sectors_deg"], [[40.0, 50.0]])
+            bridge_http.shutdown()
+            bridge_http.server_close()
+            offline = mon.lidar_snapshot()
+            self.assertFalse(offline["connected"])
+            self.assertEqual(offline["points"], [])
+            self.assertIn("et_bridge.py", offline["message"])
+            self.assertFalse(hasattr(mon, "_load_et_lidar"))
         finally:
+            if bridge_http.socket.fileno() != -1:
+                bridge_http.shutdown()
+                bridge_http.server_close()
+            mon.BRIDGE_LIDAR_URL = old_url
+            et_bridge._ET_LIDAR, et_bridge._ET_LIDAR_TRIED = old_bridge_lidar
             httpd.shutdown()
             httpd.server_close()
             et_lidar.CONFIG_PATH = old_home_cfg

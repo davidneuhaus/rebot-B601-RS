@@ -340,40 +340,54 @@ STATE = None
 
 
 
-# --- LD19 LiDAR Phase 1 (optional) -------------------------------------------
-_ET_LIDAR = None
+# --- LD19 LiDAR: et_bridge.py is the only serial port owner -------------------
+BRIDGE_LIDAR_URL = "http://127.0.0.1:8767"
 
 
-def _load_et_lidar():
-    global _ET_LIDAR
-    if _ET_LIDAR is not None:
-        return _ET_LIDAR
-    import sys
-    here = os.path.dirname(os.path.abspath(__file__))
-    for cand in (here, os.path.expanduser("~"), os.path.abspath(os.path.join(here, ".."))):
-        if os.path.isfile(os.path.join(cand, "et_lidar.py")) and cand not in sys.path:
-            sys.path.insert(0, cand)
+class _NoLidarRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def bridge_lidar_request(path="/api/lidar", body=None):
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(
+        BRIDGE_LIDAR_URL + path,
+        data=data,
+        headers={"Content-Type": "application/json"} if data is not None else {},
+        method="POST" if data is not None else "GET",
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoLidarRedirect())
     try:
-        import et_lidar
-        _ET_LIDAR = et_lidar
-    except Exception:
-        _ET_LIDAR = None
-    return _ET_LIDAR
+        response = opener.open(req, timeout=1.5)
+    except urllib.error.HTTPError as exc:
+        response = exc
+    with response:
+        code = response.getcode()
+        result = json.loads(response.read().decode("utf-8"))
+    if not isinstance(result, dict):
+        raise ValueError("Ungueltige LiDAR-Antwort der Bridge")
+    return code, result
 
 
 def lidar_snapshot():
-    mod = _load_et_lidar()
-    if mod is None:
-        return {"ok": False, "connected": False, "available": False,
-                "message": "et_lidar.py nicht gefunden", "points": [],
-                "clearances_m": {"front": None, "left": None, "right": None, "back": None},
-                "config": {}}
     try:
-        snap = mod.get_shared_reader().get_snapshot()
-        snap["available"] = True
+        code, snap = bridge_lidar_request()
+        if code != 200:
+            raise RuntimeError(snap.get("error") or snap.get("message") or ("HTTP %d" % code))
+        if not isinstance(snap.get("points"), list):
+            raise ValueError("LiDAR-Punkte fehlen in der Bridge-Antwort")
         return snap
     except Exception as exc:
-        return {"ok": False, "connected": False, "available": True, "error": repr(exc), "points": []}
+        return {
+            "ok": False, "connected": False, "serial_open": False, "available": False,
+            "port": None, "rpm_hz": None, "speed_dps": None, "point_count": 0,
+            "age_sec": None, "min_obstacle_m": None,
+            "message": "LiDAR nicht verfügbar: et_bridge.py nicht erreichbar oder ohne LiDAR-Daten",
+            "error": str(exc)[:200], "points": [],
+            "clearances_m": {"front": None, "left": None, "right": None, "back": None},
+            "config": {},
+        }
 
 
 QUEST_SCRIPT = os.path.expanduser("~/et_quest_usb.sh")
@@ -1206,10 +1220,6 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/lidar/config":
             if not self._quest_local(mutation=True):
                 return
-            mod = _load_et_lidar()
-            if mod is None:
-                self._json(503, {"ok": False, "error": "et_lidar.py nicht gefunden"})
-                return
             try:
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
@@ -1226,11 +1236,15 @@ class Handler(BaseHTTPRequestHandler):
                     "yaw_offset_deg", "masked_sectors_deg", "stop_distance_m",
                     "collision_stop_enabled", "mount_x_m", "mount_y_m", "travel_cone_deg", "port",
                 ) if k in body}
-                cfg = mod.get_shared_reader().update_config(allowed, persist=True)
             except Exception as exc:
                 self._json(400, {"ok": False, "error": str(exc)[:200]})
                 return
-            self._json(200, {"ok": True, "config": cfg})
+            try:
+                code, result = bridge_lidar_request("/api/lidar/config", allowed)
+            except Exception as exc:
+                self._json(503, {"ok": False, "error": "et_bridge.py nicht erreichbar: " + str(exc)[:200]})
+                return
+            self._json(code, result)
             return
         if parsed.path in ("/api/quest/start", "/api/quest/stop"):
             self._quest_action(parsed.path.rsplit("/", 1)[1])

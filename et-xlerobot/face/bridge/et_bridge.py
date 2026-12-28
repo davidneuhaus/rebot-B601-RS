@@ -746,6 +746,115 @@ def attach_lidar_status(response):
     return response
 
 
+LIDAR_HTTP_HOST = "127.0.0.1"
+LIDAR_HTTP_PORT = 8767
+LIDAR_CONFIG_KEYS = (
+    "yaw_offset_deg", "masked_sectors_deg", "stop_distance_m",
+    "collision_stop_enabled", "mount_x_m", "mount_y_m", "travel_cone_deg", "port",
+)
+
+
+def start_lidar_http(port: int = LIDAR_HTTP_PORT):
+    """Serve the bridge's single LiDAR reader to local clients only."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import urlparse
+
+    class LidarHandler(BaseHTTPRequestHandler):
+        timeout = 3
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def _reply(self, code, obj):
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _local(self):
+            actual = self.server.server_address[1]
+            allowed = {"127.0.0.1:%d" % actual, "localhost:%d" % actual}
+            host = (self.headers.get("Host") or "").lower()
+            if (self.client_address[0] != "127.0.0.1" or host not in allowed
+                    or self.headers.get("Origin") is not None
+                    or (self.headers.get("Sec-Fetch-Site") or "").lower() in ("cross-site", "same-site")):
+                self.close_connection = True
+                self._reply(403, {"ok": False, "error": "LiDAR API is local server-to-server only"})
+                return False
+            return True
+
+        def do_GET(self):
+            if not self._local():
+                return
+            if urlparse(self.path).path not in ("/api/lidar", "/lidar"):
+                self._reply(404, {"ok": False, "error": "not found"})
+                return
+            mod = _load_et_lidar()
+            if mod is None:
+                self._reply(503, {"ok": False, "connected": False, "available": False,
+                                  "message": "et_lidar.py nicht gefunden", "points": []})
+                return
+            try:
+                reader = mod.get_shared_reader()
+                snap = dict(reader.get_snapshot())
+                snap["available"] = True
+                snap["source"] = "et_bridge"
+                snap["owner_pid"] = os.getpid()
+                parser = getattr(reader, "_parser", None)
+                if parser is not None:
+                    snap["packets_ok"] = parser.packets_ok
+                    snap["packets_bad"] = parser.packets_bad
+                self._reply(200, snap)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception as exc:
+                self._reply(503, {"ok": False, "connected": False, "available": False,
+                                  "error": str(exc)[:200], "points": []})
+
+        def do_POST(self):
+            if not self._local():
+                return
+            if urlparse(self.path).path != "/api/lidar/config":
+                self.close_connection = True
+                self._reply(404, {"ok": False, "error": "not found"})
+                return
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                if ctype != "application/json" or length < 0 or length > 8192 or self.headers.get("Transfer-Encoding"):
+                    raise ValueError("Ungueltige Anfrage.")
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                if not isinstance(body, dict):
+                    raise ValueError("JSON-Objekt erwartet")
+                allowed = {k: body[k] for k in LIDAR_CONFIG_KEYS if k in body}
+            except Exception as exc:
+                self.close_connection = True
+                self._reply(400, {"ok": False, "error": str(exc)[:200]})
+                return
+            mod = _load_et_lidar()
+            if mod is None:
+                self._reply(503, {"ok": False, "error": "et_lidar.py nicht gefunden"})
+                return
+            try:
+                cfg = mod.get_shared_reader().update_config(allowed, persist=True)
+            except (ValueError, TypeError) as exc:
+                self._reply(400, {"ok": False, "error": str(exc)[:200]})
+                return
+            except Exception as exc:
+                self._reply(503, {"ok": False, "error": str(exc)[:200]})
+                return
+            self._reply(200, {"ok": True, "config": cfg})
+
+    httpd = ThreadingHTTPServer((LIDAR_HTTP_HOST, port), LidarHandler)
+    httpd.daemon_threads = True
+    thread = threading.Thread(target=httpd.serve_forever, name="et-lidar-http", daemon=True)
+    thread.start()
+    return httpd
+
+
 def lidar_wheel_guard(speed9: int, speed10: int) -> dict:
     """Collision-stop decision for signed wheel speeds. Never raises; inactive without LiDAR."""
     mod = _load_et_lidar()
@@ -2217,12 +2326,30 @@ async def main():
         else:
             print(f"[ET-Bridge] E.T. MCP v1 skipped (no token at {args.mcp_token_file})", flush=True)
 
+    lidar_http = None
+    if not args.sim:
+        try:
+            lidar_mod = _load_et_lidar()
+            if lidar_mod is not None:
+                lidar_mod.get_shared_reader()
+            lidar_http = start_lidar_http()
+            print(f"[ET-Bridge] LiDAR API on http://{LIDAR_HTTP_HOST}:{LIDAR_HTTP_PORT}/api/lidar", flush=True)
+        except Exception as e:
+            print(f"[ET-Bridge] LiDAR API unavailable: {e!r}", flush=True)
+
     mode = "SIMULATION" if args.sim else "HARDWARE"
     print(f"[ET-Bridge] Listening on ws://{args.host}:{args.port} ({mode})", flush=True)
     try:
         async with server:
             await server.serve_forever()
     finally:
+        if lidar_http is not None:
+            lidar_http.shutdown()
+            lidar_http.server_close()
+        if not args.sim and _ET_LIDAR is not None:
+            lidar_reader = getattr(_ET_LIDAR, "_SHARED", None)
+            if lidar_reader is not None:
+                lidar_reader.stop()
         controller._cancel_rps_watchdog()
         if mcp_client is not None:
             mcp_client.stop()
