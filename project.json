@@ -35,9 +35,9 @@
    "en": "Depth camera & smoother closed-loop grasping"
   },
   {
-   "done": false,
-   "de": "360°-LiDAR & autonome Raum-Navigation",
-   "en": "360° LiDAR & autonomous room navigation"
+   "done": true,
+   "de": "360°-LiDAR montiert & erste autonome Heimkehr mit LiDAR (Navigation zwischen Räumen in Arbeit)",
+   "en": "360° LiDAR mounted & first autonomous LiDAR homing (navigation between rooms in progress)"
   },
   {
    "done": false,
@@ -50,7 +50,7 @@
    "title": "Humanoid Logbook",
    "intro": "We are teaching a robot arm not just to execute tasks but to **learn** them: **Seeed reBot B601-RS**, **LeRobot**, teleoperation with a leader arm, recording demonstrations and training locally on a Mac mini. This logbook records every working day – mindset, wins, fails and learnings – so you can rebuild it yourself.",
    "status": {
-    "Phase": "First full autonomous pick and place achieved: E.T. lifted a cup and set it upright in a bowl using only its onboard cameras",
+    "Phase": "First autonomous LiDAR homing: E.T. drove back wirelessly to its home position using a 2D LiDAR, after completing a full bimanual cup relay",
     "Robot": "WowRobo XLeRobot 0.4.0 (\"E.T.\") – dual SO-101 arms + mobile base (Phase 1: reBot B601-RS)",
     "Software": "Feetech servo bus, Quest 3S WebXR teleop, MCP + voice & vision stack",
     "Autonomy": "Onboard-camera pick & place (cup_v24), voice MCP & 3D collision model",
@@ -62,7 +62,7 @@
    "title": "Humanoid-Logbuch",
    "intro": "Wir bringen einem Roboterarm bei, Aufgaben nicht nur auszuführen, sondern zu **lernen**: **Seeed reBot B601-RS**, **LeRobot**, Teleoperation per Leader-Arm, Demonstrationen aufnehmen und lokal auf dem Mac mini trainieren. Dieses Logbuch hält jeden Arbeitstag fest – mit Denkweise, Wins, Fails und Learnings –, damit du es nachbauen kannst.",
    "status": {
-    "Phase": "Erstes vollständiges autonomes Pick and Place geschafft: E.T. hat einen Becher nur mit seinen eigenen Kameras angehoben und aufrecht in eine Schale gestellt",
+    "Phase": "Erste autonome LiDAR-Heimkehr: E.T. ist kabellos mit einem 2D-LiDAR zu seiner Ausgangsposition zurückgefahren und hat zuvor den Becher erfolgreich mit beiden Armen bewegt",
     "Roboter": "WowRobo XLeRobot 0.4.0 („E.T.“) – zwei SO-101-Arme + mobile Basis (Phase 1: reBot B601-RS)",
     "Software": "Feetech-Servobus, Quest-3S-WebXR-Teleop, MCP + Sprach- & Vision-Stack",
     "Autonomie": "Onboard-Kamera-Pick-&-Place (cup_v24), Sprach-MCP & 3D-Kollisionsmodell",
