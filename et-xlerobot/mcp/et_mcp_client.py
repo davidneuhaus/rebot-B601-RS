@@ -216,7 +216,9 @@ GRASP_WRIST_ROLL_DEG = -90.0
 # The older top-down pose ID5=216 -> -161.0 deg twisted the wrist ~63 deg away from
 # the orientation David demonstrated. Both arms use the same tick mapping, and the
 # left arm was not mirrored before, so both keep ID5 ~= 928.
-GRASP_RIM_ROLL_TICK = 928.0
+# cup_v27: David's 2026-12-28 pick and place used J5=1022 and 1024.
+# -90 deg keeps the wrist camera upright and opens the jaws horizontally.
+GRASP_RIM_ROLL_TICK = 1024.0
 GRASP_RIM_ROLL_DEG = (GRASP_RIM_ROLL_TICK - 2048.0) / TICKS_PER_DEG
 # Head pose used during the 2026-12-26 4-point hand-eye calibration (fallback for old files).
 CAL_HEAD_PAN_FALLBACK = 2048
@@ -269,13 +271,19 @@ RIM_REACH_ABORT_MARGIN_M = 0.003
 # above the table is ~= wrist_z - z_table_m. Hover 14.5 cm (above a 10-11 cm cup),
 # rim grasp 9.0 cm above the table.
 # Taught grasp wrist z = -0.0548 m = z_table_m + 0.162 m.
-RIM_HEIGHT_ABOVE_TABLE_M = 0.177  # cup_v26g: wrist z=-0.040 m; 2 cm lower than cup_v26f
+# cup_v27: generalize David's taught grasp point, not his wrist position.
+# Taught pick: grasp z=-0.1478 m, tip z=-0.1789 m, elevation -122.77 deg.
+# At -90 deg the grasp point is 0.120 m below the wrist -> wrist z=-0.0278 m.
+# David asked for a straighter approach, so keep -90 deg in the core workspace.
+RIM_TAUGHT_GRASP_Z_M = -0.1478
+RIM_TAUGHT_PLACE_GRASP_Z_M = -0.1020
+RIM_HEIGHT_ABOVE_TABLE_M = round(RIM_TAUGHT_GRASP_Z_M + 0.120 - DEFAULT_Z_TABLE_M, 3)  # 0.189 -> wrist z=-0.028 m
 # z_table_m + 0.267 m = +0.050 m, high enough that vertical jaw tips clear the cup rim.
 # z=-0.010 leaves the tips near z=-0.166, still below a 10 cm rim.
 # cup_v26c: the jaw tip is 0.157 m from the wrist. At the old hover z=0 the tip was
 # as low as z=-0.157, below a 10-11 cm cup rim (z=-0.117..-0.107).
 # New hover z=+0.080 puts even a vertical tip ~3 cm above an 11 cm cup.
-CUP_GRASP_VERSION = "cup_v26g"
+CUP_GRASP_VERSION = "cup_v27"
 RIM_HOVER_ABOVE_TABLE_M = 0.297  # z_table -0.217 + 0.297 = hover z +0.080
 # Tall-cup parallax: the visible cup body sits lower in the head image than the
 # table-plane projection of the taught grasp. Ground the rim target above the bbox top.
@@ -398,7 +406,7 @@ CUP_V21_TRANSIT_RAISE_M = 0.018
 # and hold the gripper straight down (elevation -90 deg instead of -93 deg).
 # IK: (0.1637, -0.1047, 0.0722), pitch 78.94 deg, roll -98.262 deg, elbow branch +1.
 # et_body_model: 0 hard collisions with the held cup.
-CUP_V23_TRANSIT_TICKS = {1: 1584, 2: 1414, 3: 2360, 4: 3259, 5: 928}
+CUP_V23_TRANSIT_TICKS = {1: 1584, 2: 1414, 3: 2360, 4: 3259, 5: 1024}
 CUP_V23_TRANSIT_RAISE_M = 0.092
 # cup_v25: seamless cupholder placement straight after the post-lift check.
 # cup_v24 video: after the transit lift the cup already hung centred over the white bowl
@@ -413,8 +421,12 @@ CUP_V25_PLACE_Y_M = -0.095
 # Set-down is fully compensated (+6 cm). Transit/above/retreat are raised as far as
 # the vertical wrist allows with J4 margin; horizontal placement coordinates are unchanged.
 CUP_V25_ABOVE_Z_M = 0.128
-# cup_v26g: grasp is 2 cm lower; lower only the set-down by 2 cm and keep high transit/retreat.
-CUP_V25_SET_DOWN_Z_M = 0.038
+# cup_v27: right-arm set-down keeps its previous offset to the grasp (+12 mm).
+CUP_V25_SET_DOWN_Z_M = 0.050
+# Left arm: David's taught placement grasp z=-0.1020 m -> vertical wrist z=+0.018 m.
+CUP_V27_LEFT_SET_DOWN_Z_M = round(RIM_TAUGHT_PLACE_GRASP_Z_M + 0.120, 3)
+# Slightly lower left transit/above height gives J4 more margin at the new, closer point.
+CUP_V27_LEFT_ABOVE_Z_M = 0.120
 CUP_V25_RETREAT_Z_M = 0.128
 CUP_V25_PLACE_ELEV_DEG = -90.0
 CUP_V25_PLACE_TARGETS = ("cupholder",)
@@ -428,9 +440,12 @@ CUP_V26_ARM_BASE_Y_M = {"left": 0.1425, "right": -0.1425}
 # need left y=+0.190: that hits the central mast and the retreat exceeds J4 limits.
 # cup_v26c: David asked to place 5 cm closer to the left arm. Decreasing arm-frame y
 # increases physical robot y (left): +0.0925 -> physical y +0.050 m.
-CUP_V26_LEFT_PLACE_Y_M = 0.0925
+# cup_v27: David's taught placement put the cup in the centre of the white bowl.
+# Use the taught GRASP point (0.0908, +0.0682), not the tilted wrist position.
+CUP_V27_LEFT_PLACE_X_M = 0.0908
+CUP_V26_LEFT_PLACE_Y_M = 0.0682
 # Mirror J1 only. Both arms use the same demonstrated J5 roll (~928-930).
-CUP_V23_TRANSIT_TICKS_LEFT = {1: 2504, 2: 1404, 3: 2370, 4: 3258, 5: 928}
+CUP_V23_TRANSIT_TICKS_LEFT = {1: 2468, 2: 1231, 3: 2574, 4: 3196, 5: 1024}
 
 
 def cupholder_physical_xy(arm: str, x: float, y: float) -> Tuple[float, float]:
@@ -443,8 +458,16 @@ def cupholder_place_xy(arm: str) -> Tuple[float, float]:
     if arm == "right":
         return (CUP_V25_PLACE_X_M, CUP_V25_PLACE_Y_M)
     if arm == "left":
-        return (CUP_V25_PLACE_X_M, CUP_V26_LEFT_PLACE_Y_M)
+        return (CUP_V27_LEFT_PLACE_X_M, CUP_V26_LEFT_PLACE_Y_M)
     raise SafetyViolation(f"Refused cupholder arm={arm!r}: must be 'left' or 'right'.")
+
+
+def cupholder_place_z(arm: str) -> Tuple[float, float, float]:
+    if arm == "left":
+        return (CUP_V27_LEFT_ABOVE_Z_M, CUP_V27_LEFT_SET_DOWN_Z_M, CUP_V27_LEFT_ABOVE_Z_M)
+    return (CUP_V25_ABOVE_Z_M, CUP_V25_SET_DOWN_Z_M, CUP_V25_RETREAT_Z_M)
+
+
 RIM_WRIST_SERVO_TOL = 0.045
 RIM_WRIST_MIN_CONFIDENCE = 0.45
 # cup_v13: minimum wrist-camera confidence for a post-lift "held" to override the head camera.
@@ -1023,12 +1046,37 @@ RIM_HIGH_WRIST_MAX_DRIFT_M = 0.020
 RIM_HIGH_WRIST_TOL_M = 0.005
 
 
+# cup_v27: refit the yaw dependence from the initial high-hover frames of cup_v26f
+# and both cup_v26g runs. The cup_v26g coefficients had the opposite sign: at more
+# negative yaw the cup appeared LOWER in the wrist image, while the target moved up,
+# which drove run 2 inward to the 2 cm limit.
+RIM_HIGH_WRIST_TARGET_CX = 0.8521
+RIM_HIGH_WRIST_TARGET_CY = 0.1468
+RIM_HIGH_WRIST_CX_PER_YAW = 0.2185
+RIM_HIGH_WRIST_CY_PER_YAW = -0.4327
+
+# The high-hover calibration above was recorded at J5=928. Rotate it to the current
+# roll with the same hardware-verified sign as _rim_wrist_rotate_j5_216_to_current().
+_RIM_HIGH_ROLL_PHI = math.radians((GRASP_RIM_ROLL_TICK - 928.0) / TICKS_PER_DEG)
+_RIM_HIGH_C = math.cos(_RIM_HIGH_ROLL_PHI)
+_RIM_HIGH_S = math.sin(_RIM_HIGH_ROLL_PHI)
+
+
+def rim_high_wrist_rotate(cx: float, cy: float) -> Tuple[float, float]:
+    """Rotate a normalized high-hover image point from J5=928 to the current rim roll."""
+    x, y = float(cx) - 0.5, float(cy) - 0.5
+    return (
+        0.5 + _RIM_HIGH_C * x - _RIM_HIGH_S * y,
+        0.5 + _RIM_HIGH_S * x + _RIM_HIGH_C * y,
+    )
+
+
 def rim_high_wrist_target(arm: str, x: float, y: float) -> Tuple[float, float]:
     yaw = math.atan2(float(y), float(x))
     if str(arm) == "right":
         yaw = -yaw
     delta = max(-0.60, min(0.60, yaw - RIM_HIGH_WRIST_REF_YAW_RAD))
-    return (
+    return rim_high_wrist_rotate(
         RIM_HIGH_WRIST_TARGET_CX + RIM_HIGH_WRIST_CX_PER_YAW * delta,
         RIM_HIGH_WRIST_TARGET_CY + RIM_HIGH_WRIST_CY_PER_YAW * delta,
     )
@@ -1038,8 +1086,11 @@ def rim_high_wrist_delta(
     cx: float, cy: float, target_cx: float, target_cy: float
 ) -> Tuple[float, float]:
     """Full estimated high-hover correction; the caller applies gain and bounds."""
-    dcx = float(target_cx) - float(cx)
-    dcy = float(target_cy) - float(cy)
+    nx = float(target_cx) - float(cx)
+    ny = float(target_cy) - float(cy)
+    # Inverse rotation back into the J5=928 calibration frame.
+    dcx = _RIM_HIGH_C * nx + _RIM_HIGH_S * ny
+    dcy = -_RIM_HIGH_S * nx + _RIM_HIGH_C * ny
     return (
         RIM_HIGH_WRIST_DX_DCX * dcx + RIM_HIGH_WRIST_DX_DCY * dcy,
         RIM_HIGH_WRIST_DY_DCX * dcx + RIM_HIGH_WRIST_DY_DCY * dcy,
@@ -1702,6 +1753,7 @@ class EtMcpExecutor:
             "cup_grasp_version": CUP_GRASP_VERSION,
             "rim_hover_above_table_m": RIM_HOVER_ABOVE_TABLE_M,
             "left_cupholder_y_m": CUP_V26_LEFT_PLACE_Y_M,
+            "left_cupholder_x_m": CUP_V27_LEFT_PLACE_X_M,
             "voltage_v": {"left": vl, "right": vr, "min_required_v": MIN_VOLTAGE},
             "voltage_ok": vl >= MIN_VOLTAGE and vr >= MIN_VOLTAGE,
             "servos_expected": 16,
@@ -2674,17 +2726,37 @@ class EtMcpExecutor:
 
     @staticmethod
     def _wrist_clearly_not_held(view: Optional[Dict[str, Any]]) -> bool:
-        """cup_v22: True only for a clear wrist 'not held' note.
+        """True when the active wrist camera explicitly reports the cup is not held.
 
-        A bare found=false (e.g. 'wrist lost', cup out of the wrist view) is not a clear
-        'not held' and must not veto a head-confirmed grasp.
+        cup_v27: recognize paraphrases such as "still standing firmly on the
+        table/cardboard and is not being held or lifted". Confidence is ignored for
+        a negative verdict. An unavailable camera or a bare out-of-view report is
+        not an explicit negative.
         """
         if not isinstance(view, dict) or "error" in view:
             return False
-        note = str(view.get("note", "")).lower()
-        return any(k in note for k in (
-            "still on table", "still sitting", "not held", "not lifted", "empty gripper",
-        ))
+        import re
+        note = " ".join(str(view.get("note", "")).lower().replace("’", "'").split())
+        patterns = (
+            r"\bstill\s+(?:(?:is|firmly|just|there|upright)\s+)*(?:on|standing|sitting|resting|placed)\b",
+            r"\b(?:not|never)\s+(?:(?:being|been|currently|actually|yet)\s+)*(?:held|lifted|grasped|grabbed|picked|gripped|holding|carrying)\b",
+            r"\b(?:isn't|wasn't|isnt|wasn't)\s+(?:being\s+)?(?:held|lifted|in the air|in the gripper)\b",
+            r"\b(?:doesn't|does not|didn't|did not)\s+(?:hold|have|grasp)\b",
+            r"\bempty\s+(?:gripper|jaws?)\b",
+            r"\b(?:gripper|jaws?)\s+(?:is|are)\s+empty\b",
+            r"\bremains?\s+(?:\w+\s+){0,2}?on\s+(?:the\s+)?(?:table|cardboard|tray|surface|box)\b",
+            r"\b(?:left|remained|stayed)\s+(?:behind\s+)?on\s+(?:the\s+)?(?:table|cardboard|tray|surface|box)\b",
+            r"\b(?:standing|sitting|resting)\s+(?:\w+\s+){0,2}?on\s+(?:the\s+)?(?:table|cardboard|tray|surface|box)\b",
+            r"\b(?:dropped|fell|fallen)\b",
+        )
+        # Ignore negated statements such as "no longer standing on the table".
+        for pattern in patterns:
+            for match in re.finditer(pattern, note):
+                before = note[max(0, match.start() - 24):match.start()]
+                if re.search(r"(?:no longer|not|isn't|is not|wasn't)\s*$", before):
+                    continue
+                return True
+        return False
 
     def _combine_post_lift_views(self, views: Dict[str, Any], wrist_cam: str) -> Dict[str, Any]:
         """cup_v13: combine head and wrist post-lift verdicts.
@@ -2706,6 +2778,10 @@ class EtMcpExecutor:
         head_verdict = self._post_lift_view_verdict(views.get("head"))
         wrist_view = views.get(wrist_cam)
         wrist_verdict = self._post_lift_view_verdict(wrist_view)
+        wrist_veto = self._wrist_clearly_not_held(wrist_view)
+        if wrist_veto:
+            held = False
+            wrist_verdict = False
         wrist_confirms = False
         if wrist_verdict is True:
             conf = (wrist_view or {}).get("confidence")
@@ -3044,7 +3120,7 @@ class EtMcpExecutor:
                         "xy_m": [round(cur_x, 4), round(cur_y, 4)], "moved": False,
                         "mode": "rim_topdown", "note": "high-hover wrist error increased; stopped",
                         "target_cx": rim_target_cx, "target_cy": rim_target_cy,
-                        "calibration": "high_hover_v26g",
+                        "calibration": "high_hover_v27",
                     })
                     break
                 previous_high_error = high_error
@@ -3061,7 +3137,7 @@ class EtMcpExecutor:
                 if high_hover:
                     entry.update({
                         "target_cx": rim_target_cx, "target_cy": rim_target_cy,
-                        "calibration": "high_hover_v26g",
+                        "calibration": "high_hover_v27",
                         "drift_m": round(math.hypot(cur_x - anchor_x, cur_y - anchor_y), 4),
                     })
                 log.append(entry)
@@ -3102,6 +3178,32 @@ class EtMcpExecutor:
                             hi = mid
                     cand_x = round(cur_x + dx * lo, 4)
                     cand_y = round(cur_y + dy * lo, 4)
+            if high_hover and drift_clipped:
+                # cup_v27: a wrist correction that exceeds the bound disagrees with the
+                # head camera. Do not descend at the clipped boundary; return to this
+                # attempt's fresh head-camera position.
+                restored = math.hypot(cur_x - anchor_x, cur_y - anchor_y) < 1e-6
+                if not restored:
+                    anchor_hover, _, _ = self._compute_hover_ticks(arm, anchor_x, anchor_y, z_hover_m, z_descend_m)
+                    viol = self._rim_body_violation(arm, anchor_hover)
+                    if viol:
+                        raise SafetyViolation(f"Refused return to head-camera hover: {viol}")
+                    self._move_arm_synchronized(arm, anchor_hover, speed=0.30, hold_after=True)
+                    restored = True
+                log.append({
+                    "step": step, "found": True, "cx": round(w_cx, 4), "cy": round(w_cy, 4),
+                    "err_x": round(err_x, 4), "err_y": round(err_y, 4),
+                    "xy_m": [round(anchor_x, 4), round(anchor_y, 4)],
+                    "moved": not (cur_x == anchor_x and cur_y == anchor_y),
+                    "mode": "rim_topdown", "drift_clipped": True,
+                    "servo_requested_xy_m": [req_x, req_y],
+                    "drift_limit_m": RIM_HIGH_WRIST_MAX_DRIFT_M,
+                    "drift_m": 0.0, "restored_head_position": restored,
+                    "note": "wrist correction exceeded limit; restored fresh head-camera position",
+                    "calibration": "high_hover_v27",
+                })
+                cur_x, cur_y = anchor_x, anchor_y
+                break
             cand_x, cand_y, reach_clipped = self._clip_rim_servo_xy(
                 cur_x, cur_y, cand_x, cand_y, z_descend_m, z_hover_m
             )
@@ -3161,7 +3263,7 @@ class EtMcpExecutor:
                 clip_info.update({
                     "before_xy_m": [round(before_x, 4), round(before_y, 4)],
                     "drift_m": round(math.hypot(cur_x - anchor_x, cur_y - anchor_y), 4),
-                    "calibration": "high_hover_v26g",
+                    "calibration": "high_hover_v27",
                 })
             log.append({
                 "step": step, "found": True, "cx": round(w_cx, 4), "cy": round(w_cy, 4),
@@ -3348,16 +3450,17 @@ class EtMcpExecutor:
             place_x, place_y = cupholder_place_xy(arm)
             self._check_voltage([arm])
             self.adapter.set_torque_limit(arm, 6, SOFT_GRIP_TORQUE)
-            above = self._cupholder_place_ticks(arm, CUP_V25_ABOVE_Z_M)
-            seat = self._cupholder_place_ticks(arm, CUP_V25_SET_DOWN_Z_M)
-            retreat = self._cupholder_place_ticks(arm, CUP_V25_RETREAT_Z_M)
+            above_z, seat_z, retreat_z = cupholder_place_z(arm)
+            above = self._cupholder_place_ticks(arm, above_z)
+            seat = self._cupholder_place_ticks(arm, seat_z)
+            retreat = self._cupholder_place_ticks(arm, retreat_z)
             out["waypoints"] = {
                 "xy_m": [place_x, place_y],
                 "robot_xy_m": list(cupholder_physical_xy(arm, place_x, place_y)),
                 "robot_frame": "+X forward, +Y left (hardware-verified lateral sign)",
-                "above": {"z_m": CUP_V25_ABOVE_Z_M, "ticks": above},
-                "set_down": {"z_m": CUP_V25_SET_DOWN_Z_M, "ticks": seat},
-                "retreat": {"z_m": CUP_V25_RETREAT_Z_M, "ticks": retreat},
+                "above": {"z_m": above_z, "ticks": above},
+                "set_down": {"z_m": seat_z, "ticks": seat},
+                "retreat": {"z_m": retreat_z, "ticks": retreat},
             }
             fin = self._move_arm_synchronized_soft(arm, above, speed=0.3, soft_grip=True)
             out["steps"].append({"step": "above_holder", "final_ticks": fin})
@@ -4056,7 +4159,20 @@ class EtMcpExecutor:
                     k in head_note for k in ("still on table", "still sitting", "not held", "not lifted")
                 )
                 empty_closed = int(grip_tick) < 2220
-                if (
+                if self._wrist_clearly_not_held((post_lift.get("views") or {}).get(wrist_cam)):
+                    # cup_v27: evaluate the active wrist veto before every other branch.
+                    # Neither the head camera nor gripper current can override it.
+                    grasp_detected = False
+                    post_lift["held"] = False
+                    post_lift["wrist_held"] = False
+                    post_lift["wrist_confirms_held"] = False
+                    post_lift["override"] = "wrist_not_held_veto"
+                    grasp_reason = (
+                        "post-lift wrist vision: target still on table / not held in gripper "
+                        "(head camera cannot override the wrist veto) "
+                        f"(sensor said: {grasp_reason})"
+                    )
+                elif (
                     post_lift.get("held") is False
                     and post_lift.get("wrist_confirms_held")
                     and current_ma >= GRASP_CURRENT_MIN_MA

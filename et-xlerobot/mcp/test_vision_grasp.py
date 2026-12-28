@@ -684,7 +684,7 @@ class TestTaughtTopDownIkAndRoomObserver(unittest.TestCase):
             elbow_branch=-1,
         )
         for jid in (1, 2, 3, 4, 5):
-            expected = 928 if jid == 5 else taught[jid]
+            expected = 1024 if jid == 5 else taught[jid]
             self.assertLessEqual(abs(ticks[jid] - expected), 8, (jid, ticks, taught))
         self.assertGreaterEqual(ticks[5], et_mcp_client.JOINT_LIMITS[5][0])
         model = et_body_model.get_body_model()
@@ -738,7 +738,7 @@ class TestTaughtTopDownIkAndRoomObserver(unittest.TestCase):
             self.assertIn(label, imgs)
             self.assertTrue(os.path.isfile(imgs[label]), label)
         self.assertEqual(r["grasp_style_used"], "rim")
-        self.assertEqual(r["table_ticks"][5], 928)
+        self.assertEqual(r["table_ticks"][5], 1024)
         self.assertAlmostEqual(r["z_descend_m"], r["z_table_m"] + et_mcp_client.RIM_HEIGHT_ABOVE_TABLE_M, places=3)
 
     def test_room_observer_missing_does_not_change_grasp(self):
@@ -827,7 +827,7 @@ class TestCupV4RimReachRefusal(unittest.TestCase):
             wrist_roll_deg=et_mcp_client.GRASP_RIM_ROLL_DEG, elbow_branch=1)
         et_mcp_client.validate_arm_ticks("right", rim)
         et_mcp_client.validate_arm_ticks("right", hov)
-        self.assertEqual(rim[5], 928)
+        self.assertEqual(rim[5], 1024)
         rh = math.hypot(x, y)
         self.assertLessEqual(math.sqrt(rh * rh + self.z_rim ** 2), 0.250 + 1e-6)
         self.assertLessEqual(math.sqrt(rh * rh + self.z_hover ** 2), 0.250 + 1e-6)
@@ -840,7 +840,7 @@ class TestCupV4RimReachRefusal(unittest.TestCase):
             wrist_pitch_deg=et_mcp_client.GRASP_RIM_PITCH_DEG,
             wrist_roll_deg=et_mcp_client.GRASP_RIM_ROLL_DEG, elbow_branch=-1)
         for jid in taught:
-            expected = 928 if jid == 5 else taught[jid]
+            expected = 1024 if jid == 5 else taught[jid]
             self.assertLessEqual(abs(ticks[jid] - expected), 2, (jid, ticks))
 
     def test_cup_v4_refused_target_is_pulled_onto_rim_envelope(self):
@@ -1017,8 +1017,8 @@ class TestCupV6TopDownRimUpgrades(unittest.TestCase):
                 )
                 et_mcp_client.validate_arm_ticks("right", rim)
                 et_mcp_client.validate_arm_ticks("right", hov)
-                self.assertEqual(rim[5], 928)
-                self.assertEqual(hov[5], 928)
+                self.assertEqual(rim[5], 1024)
+                self.assertEqual(hov[5], 1024)
                 self.assertLessEqual(math.sqrt(rh * rh + z_rim * z_rim), 0.2508)
                 self.assertLessEqual(math.sqrt(x * x + y * y + z_hover * z_hover), et_mcp_client.WORKSPACE_R_MAX + 1e-6)
 
@@ -1168,7 +1168,7 @@ class TestCupV6TopDownRimUpgrades(unittest.TestCase):
                     self.assertNotIn("retry_kept_previous", reach)
                     if i:
                         self.assertIn("retry_fresh_head_detection", reach)
-                    self.assertAlmostEqual(log["z_descend_m"], -0.040, places=4)
+                    self.assertAlmostEqual(log["z_descend_m"], -0.028, places=4)
 
     def test_wrist_not_found_falls_back(self):
         def locate(img, target, camera):
@@ -1368,7 +1368,7 @@ class TestCupV8ReachPitchAndVerticalDescent(unittest.TestCase):
         # cup_v16: David's kinesthetic pick, elbow branch +1, J5=928.
         ex._rim_elev_deg = -131.47
         ticks, z = ex._compute_table_ticks("right", 0.2065, -0.0833, -0.0918)
-        taught = {1: 1798, 2: 2431, 3: 1830, 4: 2757, 5: 928}
+        taught = {1: 1798, 2: 2431, 3: 1830, 4: 2757, 5: 1024}
         for jid in (1, 2, 3, 4, 5):
             self.assertLessEqual(abs(ticks[jid] - taught[jid]), 4, (jid, ticks))
         self.assertEqual(ex._rim_table_branch_used, 1)
@@ -2421,14 +2421,15 @@ class TestCupV17Run3Fixes(unittest.TestCase):
 
     def test_wrist_matrix_is_j5_216_rotated_by_plus_62_6_deg(self):
         # cup_v18: the cup_v17 rotation sign drove run 4 outward (+y, J1=2274).
-        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_ROLL_DELTA_DEG, 62.578125, places=4)
-        self.assertAlmostEqual(et_mcp_client.GRASP_RIM_ROLL_TICK, 928.0, places=3)
-        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_DX_DCX, -0.02296, places=4)
-        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_DX_DCY, 0.08139, places=4)
-        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_DY_DCX, -0.06967, places=4)
-        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_DY_DCY, -0.08762, places=4)
-        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_TARGET_CX, 0.4454, places=3)
-        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_TARGET_CY, 0.4382, places=3)
+        # cup_v27: J5=1024, rotated from the historical J5=216 calibration.
+        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_ROLL_DELTA_DEG, 71.015625, places=4)
+        self.assertAlmostEqual(et_mcp_client.GRASP_RIM_ROLL_TICK, 1024.0, places=3)
+        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_DX_DCX, -0.03465, places=4)
+        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_DX_DCY, 0.07714, places=4)
+        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_DY_DCX, -0.05606, places=4)
+        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_DY_DCY, -0.09689, places=4)
+        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_TARGET_CX, 0.45506, places=3)
+        self.assertAlmostEqual(et_mcp_client.RIM_WRIST_TARGET_CY, 0.43086, places=3)
 
     def test_run3_wrist_steps_correct_toward_minus_y(self):
         for attempt, step, cx, cy in self.RUN3:
@@ -2631,3 +2632,52 @@ class TestCupV24WristHeldTrayGone(unittest.TestCase):
         im.save(buf, format="PNG")
         pair = base64.b64encode(buf.getvalue()).decode("ascii")
         self.assertIs(et_mcp_client.EtMcpExecutor._pink_still_at_tray_spot(pair), False)
+
+
+class TestCupV27TaughtGeometry(unittest.TestCase):
+    def test_paraphrased_wrist_negative_vetoes_head(self):
+        note = ("The pink cup is visible in the upper left, but it is still standing firmly on the "
+                "table/cardboard and is not being held or lifted by the gripper jaws.")
+        case = TestCupV13WristOverridesHeadFalseNegative("test_sensor_wrist_held_head_not_held_confirms_grasp")
+        case.setUp()
+        try:
+            r, _ = case._run_views(
+                {"head": {"ok": True, "found": True, "note": "gone from tray", "confidence": 0.98},
+                 "wrist_right": {"ok": True, "found": False, "note": note, "confidence": 0}},
+                stall=1997,
+                current_units=115.0,
+            )
+            self.assertFalse(r["grasp_detected"], r)
+            pl = r["attempt_logs"][0].get("post_lift_vision") or {}
+            self.assertEqual(pl.get("override"), "wrist_not_held_veto")
+            self.assertIs(pl.get("held"), False)
+            self.assertIs(pl.get("wrist_held"), False)
+        finally:
+            case.tearDown()
+
+    def test_taught_grasp_and_left_placement_geometry(self):
+        import et_body_model as bm
+        m = et_mcp_client
+        model = bm.get_body_model()
+        e = m.EtMcpExecutor.__new__(m.EtMcpExecutor)
+        e._rim_hold_elevation = True
+        z = round(m.DEFAULT_Z_TABLE_M + m.RIM_HEIGHT_ABOVE_TABLE_M, 4)
+        self.assertAlmostEqual(z, -0.028, places=4)
+        for arm, y in (("left", -0.0310), ("right", 0.0310)):
+            e._set_rim_elevation_for_cup(0.1696, y)
+            ticks, _ = e._compute_table_ticks(arm, 0.1696, y, z)
+            g = model.fk(arm, ticks)
+            self.assertEqual(ticks[5], 1024)
+            self.assertAlmostEqual(model.robot_to_arm(arm, g.grasp)[2], -0.1478, delta=0.001)
+        seat = e._cupholder_place_ticks("left", m.cupholder_place_z("left")[1])
+        gp = model.robot_to_arm("left", model.fk("left", seat).grasp)
+        self.assertLess(math.dist(gp, (0.0908, 0.0682, -0.1020)), 0.001)
+        self.assertEqual(m.cupholder_place_xy("right"), (0.110, -0.095))
+
+    def test_high_hover_camera_rotation_preserves_correction(self):
+        m = et_mcp_client
+        obs, target = (0.80, 0.20), (0.85, 0.15)
+        new = m.rim_high_wrist_delta(*m.rim_high_wrist_rotate(*obs), *m.rim_high_wrist_rotate(*target))
+        dx, dy = target[0] - obs[0], target[1] - obs[1]
+        self.assertAlmostEqual(new[0], m.RIM_HIGH_WRIST_DX_DCX * dx + m.RIM_HIGH_WRIST_DX_DCY * dy, places=9)
+        self.assertAlmostEqual(new[1], m.RIM_HIGH_WRIST_DY_DCX * dx + m.RIM_HIGH_WRIST_DY_DCY * dy, places=9)
