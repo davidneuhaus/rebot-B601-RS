@@ -79,7 +79,7 @@ JOINT_LIMITS: Dict[int, Tuple[int, int]] = {
     3: (700, 3400),   # Elbow flex
     4: (700, 3400),   # Wrist pitch
     5: (200, 3500),   # Wrist roll (cup_v16 taught rim grasp uses tick 928)
-    6: (1900, 3200),  # Gripper
+    6: (1750, 3200),  # Gripper
 }
 
 ARM_START_POSE: Dict[int, int] = {
@@ -283,7 +283,9 @@ RIM_HEIGHT_ABOVE_TABLE_M = round(RIM_TAUGHT_GRASP_Z_M + 0.120 - DEFAULT_Z_TABLE_
 # cup_v26c: the jaw tip is 0.157 m from the wrist. At the old hover z=0 the tip was
 # as low as z=-0.157, below a 10-11 cm cup rim (z=-0.117..-0.107).
 # New hover z=+0.080 puts even a vertical tip ~3 cm above an 11 cm cup.
-CUP_GRASP_VERSION = "cup_v28b"
+CUP_GRASP_VERSION = "cup_v28g_fast"
+UNLOAD_GRIP_TORQUE = 1000
+TAUGHT_LEFT_BOWL = {1: 2468, 2: 1929, 3: 2357, 4: 2712, 5: 1024}
 RIM_HOVER_ABOVE_TABLE_M = 0.297  # z_table -0.217 + 0.297 = hover z +0.080
 # Tall-cup parallax: the visible cup body sits lower in the head image than the
 # table-plane projection of the taught grasp. Ground the rim target above the bbox top.
@@ -1499,12 +1501,12 @@ class EtMcpExecutor:
             for sid in ids:
                 if sid in (9, 10):
                     continue
-                limit = SOFT_GRIP_TORQUE if soft_grip and sid == 6 else HOLD_TORQUE_LIMIT
+                limit = (getattr(self, "_unload_grip_override", None) or SOFT_GRIP_TORQUE) if soft_grip and sid == 6 else HOLD_TORQUE_LIMIT
                 self.adapter.set_torque_limit(side, sid, limit)
         self.adapter.set_torque_enable(side, ids, True)
         if soft_grip:
             # Enabling torque (reg 40) resets the STS3215 torque limit (reg 48) to 1000.
-            self.adapter.set_torque_limit(side, 6, SOFT_GRIP_TORQUE)
+            self.adapter.set_torque_limit(side, 6, (getattr(self, "_unload_grip_override", None) or SOFT_GRIP_TORQUE))
         with self._hold_lock:
             self._held[side].update(ids)
             self._holding_pose = True
@@ -1637,7 +1639,7 @@ class EtMcpExecutor:
         try:
             if soft_grip:
                 # Must follow set_torque_enable and precede the first goal write.
-                self.adapter.set_torque_limit(arm, 6, SOFT_GRIP_TORQUE)
+                self.adapter.set_torque_limit(arm, 6, (getattr(self, "_unload_grip_override", None) or SOFT_GRIP_TORQUE))
             while True:
                 if self.abort_event.is_set():
                     raise InterruptedError("Motion aborted by et_stop")
@@ -3725,6 +3727,96 @@ class EtMcpExecutor:
                 final = self._move_arm_synchronized(arm, ticks, speed=speed, hold_after=True)
         return final
 
+    def _detect_pink_local(self, jpg_bytes: bytes) -> Dict[str, Any]:
+        """Local pink-pixel detection using macOS built-in sips; no cloud calls."""
+        import subprocess, tempfile, struct
+        t0 = time.monotonic()
+        with tempfile.TemporaryDirectory(prefix="et_pink_") as td:
+            src = os.path.join(td, "in.jpg")
+            dst = os.path.join(td, "out.bmp")
+            with open(src, "wb") as fh:
+                fh.write(jpg_bytes)
+            subprocess.run(
+                ["/usr/bin/sips", "-s", "format", "bmp", "-Z", "160", src, "--out", dst],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=5,
+            )
+            with open(dst, "rb") as fh:
+                bmp = fh.read()
+        if len(bmp) < 54 or bmp[:2] != b"BM":
+            raise RuntimeError("sips did not produce a BMP image")
+        offset = struct.unpack_from("<I", bmp, 10)[0]
+        width, height = struct.unpack_from("<ii", bmp, 18)
+        bpp, compression = struct.unpack_from("<HI", bmp, 28)
+        if bpp not in (24, 32) or compression not in (0, 3) or width <= 0 or height == 0:
+            raise RuntimeError(f"unsupported BMP: bpp={bpp}, compression={compression}")
+        h = abs(height)
+        step = bpp // 8
+        stride = ((width * bpp + 31) // 32) * 4
+        count = 0
+        sx = sy = 0
+        for row in range(h):
+            y = h - 1 - row if height > 0 else row
+            base = offset + row * stride
+            for x in range(width):
+                i = base + x * step
+                b, g, r = bmp[i], bmp[i + 1], bmp[i + 2]
+                if r > 155 and (r - g) > 40 and b > 75 and r > b - 20:
+                    count += 1
+                    sx += x
+                    sy += y
+        ratio = count / float(width * h)
+        return {
+            "found": ratio > 0.015,
+            "pink_ratio": round(ratio, 4),
+            "cx": round(sx / float(count) / width, 4) if count else None,
+            "cy": round(sy / float(count) / h, 4) if count else None,
+            "ms": round((time.monotonic() - t0) * 1000.0, 1),
+        }
+
+    def _fast_unload_path(
+        self, arm: str, waypoints: List[Dict[int, int]], speed: float = 0.25,
+        soft_grip: bool = False,
+    ) -> Dict[int, int]:
+        """Continuous interpolated path through the given waypoints."""
+        for wp in waypoints:
+            validate_arm_ticks(arm, wp)
+        ids = sorted(waypoints[0].keys())
+        current = self.adapter.read_arm_positions(arm)
+        start = {sid: int(current[sid]) for sid in ids}
+        max_step = max(2, int(round(MAX_STEP_PER_TICK * speed)))
+        ok = False
+        self._motion_started = True
+        if soft_grip and 6 in ids:
+            self._unload_clamp_goal = int(waypoints[-1][6])
+        self.adapter.set_torque_enable(arm, ids, True)
+        try:
+            if soft_grip:
+                self.adapter.set_torque_limit(arm, 6, UNLOAD_GRIP_TORQUE)
+            for wp in waypoints:
+                delta = max(abs(int(wp[sid]) - start[sid]) for sid in ids)
+                n = max(1, int(math.ceil(delta / float(max_step))))
+                for i in range(1, n + 1):
+                    if self.abort_event.is_set():
+                        raise InterruptedError("Motion aborted by et_stop")
+                    frac = i / float(n)
+                    cmd = {sid: int(round(start[sid] + (int(wp[sid]) - start[sid]) * frac)) for sid in ids}
+                    if soft_grip and 6 in cmd:
+                        cmd[6] = int(wp[6])
+                    self.adapter.write_arm_positions(arm, cmd)
+                    sleep_s = self._tick_sleep_sec()
+                    if sleep_s > 0 and self.abort_event.wait(sleep_s):
+                        raise InterruptedError("Motion aborted by et_stop")
+                start = {sid: int(wp[sid]) for sid in ids}
+            self._interruptible_pause(0.15 if self._tick_sleep_sec() > 0 else 0.0)
+            final = self.adapter.read_arm_positions(arm)
+            ok = True
+            return final
+        finally:
+            self._finish_move(arm, ids, ok, True, True, soft_grip=soft_grip)
+            if ok and soft_grip and 6 in ids:
+                self.adapter.set_torque_limit(arm, 6, UNLOAD_GRIP_TORQUE)
+                self.adapter.write_arm_positions(arm, {6: int(waypoints[-1][6])})
+
     def unload_cup_from_cupholder(
         self,
         arm: str = "left",
@@ -3784,174 +3876,173 @@ class EtMcpExecutor:
             if any(v != 0 for v in wheel_state.values()):
                 raise SafetyViolation(f"Refused unload: wheels are not stopped ({wheel_state}).")
 
-            # cup_v28b: the white bowl is below the head camera's field of view.
-            # Inspect it from above with the active arm's wrist camera instead.
-            bx, by = UNLOAD_BOWL_X_M, UNLOAD_BOWL_Y_M
+            if arm != "left":
+                raise SafetyViolation("Refused unload: the taught bowl pose is for the left arm.")
             open_tick = RIM_GRIPPER_OPEN_TICK
+            close_tick = 1800
+            self._unload_grip_override = UNLOAD_GRIP_TORQUE
             ts_slug = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
             run_dir = os.path.join(self.grasp_runs_dir, f"{ts_slug}_unload")
             os.makedirs(run_dir, exist_ok=True)
-            out["run_dir"] = run_dir
             saved_images: Dict[str, Optional[str]] = {}
             out["saved_images"] = saved_images
 
-            high = self._vertical_ticks(arm, bx, by, UNLOAD_HIGH_Z_M, open_tick)
-            plunge = self._vertical_ticks(arm, bx, by, UNLOAD_BOWL_WRIST_Z_M, open_tick)
-            tray_high = self._vertical_ticks(arm, UNLOAD_TRAY_X_M, UNLOAD_TRAY_Y_M, UNLOAD_HIGH_Z_M)
-            tray_down = self._vertical_ticks(arm, UNLOAD_TRAY_X_M, UNLOAD_TRAY_Y_M, UNLOAD_TRAY_WRIST_Z_M)
+            def hover(z: float) -> Dict[int, int]:
+                # -131.9 deg is unreachable this high; use the closest reachable
+                # elevation while keeping the wrist directly above the taught pose.
+                for elev in (-131.9, -105.0, -100.0, -95.0, -90.0):
+                    try:
+                        pitch = rim_pitch_for_elevation(arm, 0.1549, 0.1163, z, 1, elev_deg=elev)
+                        t = compute_so101_ik(arm, 0.1549, 0.1163, z, wrist_pitch_deg=pitch,
+                                             wrist_roll_deg=GRASP_RIM_ROLL_DEG, elbow_branch=1)
+                        t = {int(k): int(v) for k, v in t.items()}
+                        t[1] = TAUGHT_LEFT_BOWL[1]
+                        t[5] = TAUGHT_LEFT_BOWL[5]
+                        t[6] = open_tick
+                        validate_arm_ticks(arm, t)
+                        return t
+                    except SafetyViolation:
+                        continue
+                raise SafetyViolation(f"No reachable hover pose above the taught bowl pose at z={z:.3f}")
+
+            def line(a: Dict[int, int], b: Dict[int, int], n: int = 4) -> List[Dict[int, int]]:
+                return [
+                    {k: int(round(a[k] + (b[k] - a[k]) * i / float(n))) for k in a}
+                    for i in range(1, n + 1)
+                ]
+
+            high = hover(0.115)
+            lift_high = hover(0.110)
+            low = dict(TAUGHT_LEFT_BOWL)
+            low[6] = open_tick
+
+            def aligned(z: float) -> Dict[int, int]:
+                # Keep the gripper's world orientation constant at -131.9 deg.
+                # J4 compensates for shoulder and elbow motion to preserve it.
+                pitch = rim_pitch_for_elevation(arm, 0.1549, 0.1163, z, 1, elev_deg=-131.9)
+                t = compute_so101_ik(arm, 0.1549, 0.1163, z, wrist_pitch_deg=pitch,
+                                     wrist_roll_deg=GRASP_RIM_ROLL_DEG, elbow_branch=1)
+                t = {int(k): int(v) for k, v in t.items()}
+                t[1] = TAUGHT_LEFT_BOWL[1]
+                t[5] = TAUGHT_LEFT_BOWL[5]
+                t[6] = open_tick
+                validate_arm_ticks(arm, t)
+                return t
+
+            pre = aligned(0.065)
+            plunge = [aligned(0.065 + (-0.0127 - 0.065) * i / 4.0) for i in range(1, 4)] + [dict(low)]
+            tray_high = self._vertical_ticks(arm, UNLOAD_TRAY_X_M, UNLOAD_TRAY_Y_M, UNLOAD_HIGH_Z_M, open_tick)
+            tray_down = self._vertical_ticks(arm, UNLOAD_TRAY_X_M, UNLOAD_TRAY_Y_M, UNLOAD_TRAY_WRIST_Z_M, open_tick)
             tray_up = self._vertical_ticks(arm, UNLOAD_TRAY_X_M, UNLOAD_TRAY_Y_M, UNLOAD_RETRACT_Z_M, open_tick)
             out["waypoints"] = {
-                "bowl_xy_m": [bx, by],
-                "high_z_m": UNLOAD_HIGH_Z_M,
-                "bowl_wrist_z_m": UNLOAD_BOWL_WRIST_Z_M,
-                "bowl_grasp_z_m": UNLOAD_BOWL_GRASP_Z_M,
+                "taught_left_bowl": dict(TAUGHT_LEFT_BOWL),
+                "high": high, "pre_plunge": pre, "lift_high": lift_high,
+                "high_z_m": 0.115, "pre_plunge_z_m": 0.065, "lift_z_m": 0.110,
+                "plunge_elevation_deg": -131.9,
+                "high_elevation_deg": round(so101_gripper_elevation_deg(high), 1),
+                "lift_elevation_deg": round(so101_gripper_elevation_deg(lift_high), 1),
                 "tray_xy_m": [UNLOAD_TRAY_X_M, UNLOAD_TRAY_Y_M],
-                "tray_wrist_z_m": UNLOAD_TRAY_WRIST_Z_M,
-                "tray_grasp_z_m": UNLOAD_TRAY_GRASP_Z_M,
-                "elevation_deg": -90.0,
-                "j5_tick": 1024,
             }
 
+            def local_view(filename: str) -> Dict[str, Any]:
+                snap = self.adapter.snap("wrist_left")
+                saved_images[filename] = self._save_run_image(run_dir, filename, snap)
+                b64 = snap.get("image_base64") or ""
+                if not b64:
+                    raise RuntimeError("wrist_left camera returned no image")
+                return self._detect_pink_local(base64.b64decode(b64))
+
             held = False
-            for attempt in range(1, max_retries + 2):
+            for attempt in range(1, 2):  # One grasp attempt per run.
                 attempt_log: Dict[str, Any] = {"attempt": attempt}
                 moved = True
                 self.adapter.set_torque_limit(arm, 6, FULL_TORQUE)
-                self._move_arm_interpolated(arm, {6: open_tick}, speed=0.45, hold_after=True, apply_hold_limit=False)
-                fin = self._move_arm_synchronized(arm, high, speed=0.35, hold_after=True)
+                fin = self._fast_unload_path(arm, [high], speed=0.25)
                 out["steps"].append({"step": "high_above_bowl", "attempt": attempt, "final_ticks": fin})
-                self._interruptible_pause(0.25)
-                wrist_cam = "wrist_left" if arm == "left" else "wrist_right"
-                bowl: Dict[str, Any] = {
-                    "camera": wrist_cam,
-                    "taught_xy_m": [UNLOAD_BOWL_X_M, UNLOAD_BOWL_Y_M],
-                    "used_xy_m": [bx, by],
-                    "cup_visible": False,
-                }
+                filename = "unload_wrist_above_bowl.jpg" if attempt == 1 else f"unload_wrist_above_bowl_{attempt}.jpg"
+                bowl = local_view(filename)
                 out["bowl_camera"] = bowl
-                try:
-                    snap = self.adapter.snap(wrist_cam)
-                    filename = "unload_wrist_above_bowl.jpg" if attempt == 1 else f"unload_wrist_above_bowl_{attempt}.jpg"
-                    saved_images[filename] = self._save_run_image(run_dir, filename, snap)
-                    b64 = snap.get("image_base64") or ""
-                    if not b64:
-                        bowl["error"] = f"{wrist_cam} camera returned no image"
-                    else:
-                        question = (
-                            f"The '{target}' visible inside the white bowl below the robot gripper. "
-                            f"Set found=true only if the {target} is clearly visible standing in the white bowl "
-                            f"below the gripper. Set found=false if the {target} is not visible there."
-                        )
-                        loc = self.adapter.locate_object(b64, question, wrist_cam)
-                        bowl["locate"] = {
-                            "found": loc.get("found") is True,
-                            "cx": loc.get("cx"),
-                            "cy": loc.get("cy"),
-                            "confidence": loc.get("confidence"),
-                            "note": str(loc.get("note", ""))[:240],
-                            "model": loc.get("model"),
-                        }
-                        bowl["cup_visible"] = loc.get("found") is True
-                except InterruptedError:
-                    raise
-                except Exception as exc:
-                    bowl["error"] = f"{wrist_cam} bowl check failed: {str(exc)[:200]}"
-                out["steps"].append({"step": "wrist_above_bowl_check", "attempt": attempt, "result": dict(bowl)})
-                if not bowl["cup_visible"]:
-                    out["error"] = bowl.get("error") or f"cup not confirmed inside the white bowl by {wrist_cam}"
+                if not bowl["found"]:
+                    out["error"] = "cup not confirmed inside the white bowl by local wrist_left detection"
                     return out
-                fin = self._move_vertical_column(
-                    arm, bx, by, UNLOAD_HIGH_Z_M, UNLOAD_BOWL_WRIST_Z_M, speed=0.25, gripper=open_tick
-                )
+
+                # Finish rotating the wrist well above the cup before descending.
+                fin = self._fast_unload_path(arm, [pre], speed=0.25)
+                self._interruptible_pause(0.20)
+                out["steps"].append({"step": "aligned_pre_plunge", "attempt": attempt, "final_ticks": fin})
+                fin = self._fast_unload_path(arm, plunge, speed=0.20)
                 out["steps"].append({"step": "vertical_plunge_bowl", "attempt": attempt, "final_ticks": fin})
 
-                self.adapter.set_torque_limit(arm, 6, SOFT_GRIP_TORQUE)
+                self.adapter.set_torque_limit(arm, 6, UNLOAD_GRIP_TORQUE)
                 self._move_arm_interpolated(
-                    arm, {6: GRIP_RIM_CLOSED_POS}, speed=0.40, hold_after=True,
+                    arm, {6: close_tick}, speed=0.40, hold_after=True,
                     apply_hold_limit=False, soft_grip=True,
                 )
-                self.adapter.set_torque_limit(arm, 6, SOFT_GRIP_TORQUE)
-                self.adapter.write_arm_positions(arm, {6: GRIP_RIM_CLOSED_POS})
-                self._wait_gripper_settled(arm, GRIP_RIM_CLOSED_POS)
-                self._interruptible_pause(0.3)
-                grip_tick = int(self.adapter.read_arm_positions(arm).get(6, 0))
+                self.adapter.set_torque_limit(arm, 6, UNLOAD_GRIP_TORQUE)
+                self.adapter.write_arm_positions(arm, {6: close_tick})
+                self._interruptible_pause(0.35)
+                grip_tick = int(self.adapter.read_arm_positions(arm)[6])
                 attempt_log["gripper_tick"] = grip_tick
 
-                lift = dict(high)
-                lift[6] = grip_tick
-                fin = self._move_vertical_column(
-                    arm, bx, by, UNLOAD_BOWL_WRIST_Z_M, UNLOAD_HIGH_Z_M,
-                    speed=0.28, gripper=grip_tick, soft_grip=True,
-                )
+                low_closed = dict(low)
+                low_closed[6] = close_tick
+                lifted = dict(lift_high)
+                lifted[6] = close_tick
+                lift_path = [dict(t) for t in reversed([pre] + plunge[:-1])]
+                for t in lift_path:
+                    t[6] = close_tick
+                # First pull straight out of the bowl at a constant -131.9 deg.
+                initial_lift = self._fast_unload_path(arm, lift_path, speed=0.22, soft_grip=True)
+                out["steps"].append({"step": "initial_lift_constant_orientation", "attempt": attempt, "final_ticks": initial_lift})
+                # Only after clearing the bowl, rise higher and allow the wrist to rotate.
+                fin = self._fast_unload_path(arm, [lifted], speed=0.22, soft_grip=True)
                 out["steps"].append({"step": "vertical_lift_out_of_bowl", "attempt": attempt, "final_ticks": fin})
 
-                post: Dict[str, Any] = {"camera": wrist_cam, "held": False}
+                post: Dict[str, Any] = {"camera": "wrist_left"}
                 try:
-                    filename = f"unload_{attempt}_post_lift_{wrist_cam}.jpg"
-                    snap = self.adapter.snap(wrist_cam)
-                    saved_images[filename] = self._save_run_image(run_dir, filename, snap)
-                    b64 = snap.get("image_base64") or ""
-                    if not b64:
-                        raise RuntimeError(f"{wrist_cam} camera returned no image")
-                    question = (
-                        f"VERIFICATION QUESTION: Is the '{target}' currently held between the robot gripper jaws "
-                        f"and lifted above the white bowl? Set found=true only if the {target} is visibly held "
-                        f"in the gripper jaws. Set found=false if the {target} remains inside the white bowl "
-                        f"or the gripper is empty."
-                    )
-                    loc = self.adapter.locate_object(b64, question, wrist_cam)
-                    view = {
-                        "found": loc.get("found") is True,
-                        "note": str(loc.get("note", ""))[:240],
-                        "confidence": loc.get("confidence"),
-                        "model": loc.get("model"),
-                    }
-                    held = view["found"] is True
-                    if self._wrist_clearly_not_held(view):
-                        held = False
-                        post["override"] = "wrist_not_held_veto"
-                    post["view"] = view
-                    post["held"] = held
-                    post["wrist_held"] = held
+                    post.update(local_view(f"unload_{attempt}_post_lift_wrist_left.jpg"))
                 except InterruptedError:
                     raise
                 except Exception as exc:
-                    held = False
                     post["error"] = str(exc)[:200]
+                lift_grip = int(fin.get(6, grip_tick))
+                post["gripper_tick"] = lift_grip
+                pink_roi = (
+                    bool(post.get("found"))
+                    and post.get("cx") is not None and post.get("cy") is not None
+                    and 0.20 <= float(post["cx"]) <= 0.80
+                    and 0.35 <= float(post["cy"]) <= 0.95
+                )
+                held = float(post.get("pink_ratio") or 0.0) >= 0.025 or lift_grip >= 2000
+                post["j6_after_close"] = grip_tick
+                post["j6_after_lift"] = lift_grip
+                print(f"[cup_v28g_fast] j6_after_close={grip_tick} j6_after_lift={lift_grip} pink_ratio={post.get('pink_ratio')} held={held}", flush=True)
+                post["held"] = held
                 attempt_log["post_lift"] = post
                 attempt_log["held"] = held
                 out["attempts"].append(attempt_log)
-                if "error" in post:
-                    # Do not release a possibly held cup when verification is unavailable.
-                    out["error"] = "post-lift wrist verification unavailable; stopping unload"
-                    return out
                 if held:
                     break
-                self.adapter.set_torque_limit(arm, 6, FULL_TORQUE)
-                self._move_arm_interpolated(arm, {6: open_tick}, speed=0.45, hold_after=True, apply_hold_limit=False)
+                # No confirmed grasp: park immediately without transiting to the tray.
+                out["error"] = f"no confirmed grasp (J6={lift_grip}); parking without transiting to tray"
+                return out
 
             if not held:
                 out["error"] = "cup was not lifted out of the white bowl"
                 return out
 
             carry = dict(tray_high)
-            carry[6] = int(self.adapter.read_arm_positions(arm).get(6, GRIP_RIM_CLOSED_POS))
-            fin = self._move_arm_synchronized_soft(arm, carry, speed=0.30, soft_grip=True)
+            carry[6] = close_tick
+            fin = self._fast_unload_path(arm, [carry], speed=0.25, soft_grip=True)
             out["steps"].append({"step": "transit_over_tray", "final_ticks": fin})
             seat = dict(tray_down)
-            seat[6] = carry[6]
-            fin = self._move_vertical_column(
-                arm, UNLOAD_TRAY_X_M, UNLOAD_TRAY_Y_M, UNLOAD_HIGH_Z_M, UNLOAD_TRAY_WRIST_Z_M,
-                speed=0.22, gripper=carry[6], soft_grip=True,
-            )
+            seat[6] = close_tick
+            fin = self._fast_unload_path(arm, line(carry, seat, 8), speed=0.20, soft_grip=True)
             out["steps"].append({"step": "vertical_set_down_tray", "final_ticks": fin})
             self.adapter.set_torque_limit(arm, 6, FULL_TORQUE)
-            self._move_arm_interpolated(arm, {6: open_tick}, speed=0.45, hold_after=True, apply_hold_limit=False)
-            self._interruptible_pause(0.25)
-            fin = self._move_vertical_column(
-                arm, UNLOAD_TRAY_X_M, UNLOAD_TRAY_Y_M, UNLOAD_TRAY_WRIST_Z_M, UNLOAD_RETRACT_Z_M,
-                speed=0.30, gripper=open_tick,
-            )
+            self._move_arm_interpolated(arm, {6: open_tick}, speed=0.50, hold_after=True, apply_hold_limit=False)
+            self._interruptible_pause(0.15)
+            fin = self._fast_unload_path(arm, line(tray_down, tray_up, 4), speed=0.25)
             out["steps"].append({"step": "vertical_retract", "final_ticks": fin})
             out["ok"] = True
             out["released"] = True
@@ -3968,7 +4059,7 @@ class EtMcpExecutor:
                 pass
             if moved:
                 try:
-                    park = self._tool_park({"speed": 0.3, "arm": arm})
+                    park = self._tool_park({"speed": 0.5, "arm": arm})
                     out["park"] = {
                         "parked": bool(park.get("parked")),
                         "torque_disabled": bool(park.get("torque_disabled")),
@@ -3988,6 +4079,16 @@ class EtMcpExecutor:
                 self.adapter.zero_wheels()
             except Exception:
                 pass
+            if moved:
+                try:
+                    self.adapter.set_torque_limit(arm, 6, FULL_TORQUE)
+                except Exception:
+                    pass
+            try:
+                self._all_torque_off()
+            except Exception as exc:
+                out["cleanup_error"] = str(exc)[:200]
+            self._unload_grip_override = None
             if out.get("run_dir"):
                 try:
                     out["elapsed_sec"] = round(time.monotonic() - started, 3)
