@@ -283,7 +283,7 @@ RIM_HEIGHT_ABOVE_TABLE_M = round(RIM_TAUGHT_GRASP_Z_M + 0.120 - DEFAULT_Z_TABLE_
 # cup_v26c: the jaw tip is 0.157 m from the wrist. At the old hover z=0 the tip was
 # as low as z=-0.157, below a 10-11 cm cup rim (z=-0.117..-0.107).
 # New hover z=+0.080 puts even a vertical tip ~3 cm above an 11 cm cup.
-CUP_GRASP_VERSION = "cup_v28"
+CUP_GRASP_VERSION = "cup_v28b"
 RIM_HOVER_ABOVE_TABLE_M = 0.297  # z_table -0.217 + 0.297 = hover z +0.080
 # Tall-cup parallax: the visible cup body sits lower in the head image than the
 # table-plane projection of the taught grasp. Ground the rim target above the bbox top.
@@ -3747,6 +3747,7 @@ class EtMcpExecutor:
             "attempts": [],
         }
         moved = False
+        started = time.monotonic()
         try:
             volts = {}
             for side in ("left", "right"):
@@ -3765,13 +3766,34 @@ class EtMcpExecutor:
                     f"Refused unload: the {parked['other_arm']} arm is not parked with reg 40 = 0."
                 )
 
-            bowl = self._bowl_camera_center(arm, target)
-            out["bowl_camera"] = bowl
-            if not bowl.get("cup_visible"):
-                out["error"] = bowl.get("error") or "cup not confirmed inside the white bowl"
-                return out
-            bx, by = bowl["used_xy_m"]
+            # The base must be stationary before the arm moves.
+            wheel_state = {}
+            bus_owner = getattr(self.adapter, "ctrl", None)
+            if bus_owner is not None and hasattr(bus_owner, "_bus"):
+                bus = bus_owner._bus("right")
+                for wid in (9, 10):
+                    data = bus.read_bytes(wid, 46, 2)
+                    if not data or len(data) != 2:
+                        raise SafetyViolation(f"Refused unload: wheel {wid} speed is unreadable.")
+                    wheel_state[wid] = int.from_bytes(data, "little")
+            else:
+                sim_wheels = getattr(self.adapter, "wheel_speeds", None)
+                if isinstance(sim_wheels, dict):
+                    wheel_state = {wid: int(sim_wheels.get(wid, 0)) for wid in (9, 10)}
+            out["wheel_goal_speed_reg46"] = wheel_state
+            if any(v != 0 for v in wheel_state.values()):
+                raise SafetyViolation(f"Refused unload: wheels are not stopped ({wheel_state}).")
+
+            # cup_v28b: the white bowl is below the head camera's field of view.
+            # Inspect it from above with the active arm's wrist camera instead.
+            bx, by = UNLOAD_BOWL_X_M, UNLOAD_BOWL_Y_M
             open_tick = RIM_GRIPPER_OPEN_TICK
+            ts_slug = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+            run_dir = os.path.join(self.grasp_runs_dir, f"{ts_slug}_unload")
+            os.makedirs(run_dir, exist_ok=True)
+            out["run_dir"] = run_dir
+            saved_images: Dict[str, Optional[str]] = {}
+            out["saved_images"] = saved_images
 
             high = self._vertical_ticks(arm, bx, by, UNLOAD_HIGH_Z_M, open_tick)
             plunge = self._vertical_ticks(arm, bx, by, UNLOAD_BOWL_WRIST_Z_M, open_tick)
@@ -3793,12 +3815,51 @@ class EtMcpExecutor:
             held = False
             for attempt in range(1, max_retries + 2):
                 attempt_log: Dict[str, Any] = {"attempt": attempt}
+                moved = True
                 self.adapter.set_torque_limit(arm, 6, FULL_TORQUE)
                 self._move_arm_interpolated(arm, {6: open_tick}, speed=0.45, hold_after=True, apply_hold_limit=False)
-                moved = True
                 fin = self._move_arm_synchronized(arm, high, speed=0.35, hold_after=True)
                 out["steps"].append({"step": "high_above_bowl", "attempt": attempt, "final_ticks": fin})
                 self._interruptible_pause(0.25)
+                wrist_cam = "wrist_left" if arm == "left" else "wrist_right"
+                bowl: Dict[str, Any] = {
+                    "camera": wrist_cam,
+                    "taught_xy_m": [UNLOAD_BOWL_X_M, UNLOAD_BOWL_Y_M],
+                    "used_xy_m": [bx, by],
+                    "cup_visible": False,
+                }
+                out["bowl_camera"] = bowl
+                try:
+                    snap = self.adapter.snap(wrist_cam)
+                    filename = "unload_wrist_above_bowl.jpg" if attempt == 1 else f"unload_wrist_above_bowl_{attempt}.jpg"
+                    saved_images[filename] = self._save_run_image(run_dir, filename, snap)
+                    b64 = snap.get("image_base64") or ""
+                    if not b64:
+                        bowl["error"] = f"{wrist_cam} camera returned no image"
+                    else:
+                        question = (
+                            f"The '{target}' visible inside the white bowl below the robot gripper. "
+                            f"Set found=true only if the {target} is clearly visible standing in the white bowl "
+                            f"below the gripper. Set found=false if the {target} is not visible there."
+                        )
+                        loc = self.adapter.locate_object(b64, question, wrist_cam)
+                        bowl["locate"] = {
+                            "found": loc.get("found") is True,
+                            "cx": loc.get("cx"),
+                            "cy": loc.get("cy"),
+                            "confidence": loc.get("confidence"),
+                            "note": str(loc.get("note", ""))[:240],
+                            "model": loc.get("model"),
+                        }
+                        bowl["cup_visible"] = loc.get("found") is True
+                except InterruptedError:
+                    raise
+                except Exception as exc:
+                    bowl["error"] = f"{wrist_cam} bowl check failed: {str(exc)[:200]}"
+                out["steps"].append({"step": "wrist_above_bowl_check", "attempt": attempt, "result": dict(bowl)})
+                if not bowl["cup_visible"]:
+                    out["error"] = bowl.get("error") or f"cup not confirmed inside the white bowl by {wrist_cam}"
+                    return out
                 fin = self._move_vertical_column(
                     arm, bx, by, UNLOAD_HIGH_Z_M, UNLOAD_BOWL_WRIST_Z_M, speed=0.25, gripper=open_tick
                 )
@@ -3824,23 +3885,46 @@ class EtMcpExecutor:
                 )
                 out["steps"].append({"step": "vertical_lift_out_of_bowl", "attempt": attempt, "final_ticks": fin})
 
-                wrist_cam = "wrist_left" if arm == "left" else "wrist_right"
-                post = self._post_lift_vision_check(target, wrist_cam, "/tmp", f"unload_{attempt}_", {})
-                if self._wrist_clearly_not_held((post.get("views") or {}).get(wrist_cam)):
-                    post["held"] = False
-                    post["override"] = "wrist_not_held_veto"
-                attempt_log["post_lift"] = {
-                    "held": post.get("held"),
-                    "wrist_held": post.get("wrist_held"),
-                    "override": post.get("override"),
-                }
-                held = post.get("held") is True
-                # If vision is unavailable, accept a rim close that did not reach the empty band.
-                if post.get("held") is None and grip_tick > 2020:
-                    held = True
-                    attempt_log["held_fallback"] = "vision unavailable; gripper stopped wider than empty close"
+                post: Dict[str, Any] = {"camera": wrist_cam, "held": False}
+                try:
+                    filename = f"unload_{attempt}_post_lift_{wrist_cam}.jpg"
+                    snap = self.adapter.snap(wrist_cam)
+                    saved_images[filename] = self._save_run_image(run_dir, filename, snap)
+                    b64 = snap.get("image_base64") or ""
+                    if not b64:
+                        raise RuntimeError(f"{wrist_cam} camera returned no image")
+                    question = (
+                        f"VERIFICATION QUESTION: Is the '{target}' currently held between the robot gripper jaws "
+                        f"and lifted above the white bowl? Set found=true only if the {target} is visibly held "
+                        f"in the gripper jaws. Set found=false if the {target} remains inside the white bowl "
+                        f"or the gripper is empty."
+                    )
+                    loc = self.adapter.locate_object(b64, question, wrist_cam)
+                    view = {
+                        "found": loc.get("found") is True,
+                        "note": str(loc.get("note", ""))[:240],
+                        "confidence": loc.get("confidence"),
+                        "model": loc.get("model"),
+                    }
+                    held = view["found"] is True
+                    if self._wrist_clearly_not_held(view):
+                        held = False
+                        post["override"] = "wrist_not_held_veto"
+                    post["view"] = view
+                    post["held"] = held
+                    post["wrist_held"] = held
+                except InterruptedError:
+                    raise
+                except Exception as exc:
+                    held = False
+                    post["error"] = str(exc)[:200]
+                attempt_log["post_lift"] = post
                 attempt_log["held"] = held
                 out["attempts"].append(attempt_log)
+                if "error" in post:
+                    # Do not release a possibly held cup when verification is unavailable.
+                    out["error"] = "post-lift wrist verification unavailable; stopping unload"
+                    return out
                 if held:
                     break
                 self.adapter.set_torque_limit(arm, 6, FULL_TORQUE)
@@ -3904,6 +3988,13 @@ class EtMcpExecutor:
                 self.adapter.zero_wheels()
             except Exception:
                 pass
+            if out.get("run_dir"):
+                try:
+                    out["elapsed_sec"] = round(time.monotonic() - started, 3)
+                    with open(os.path.join(out["run_dir"], "unload_result.json"), "w") as fh:
+                        json.dump(out, fh, indent=2, default=str)
+                except Exception:
+                    pass
 
 
     def _tool_grasp_object(self, args: Dict[str, Any]) -> Dict[str, Any]:
