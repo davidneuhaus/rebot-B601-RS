@@ -283,7 +283,20 @@ RIM_HEIGHT_ABOVE_TABLE_M = round(RIM_TAUGHT_GRASP_Z_M + 0.120 - DEFAULT_Z_TABLE_
 # cup_v26c: the jaw tip is 0.157 m from the wrist. At the old hover z=0 the tip was
 # as low as z=-0.157, below a 10-11 cm cup rim (z=-0.117..-0.107).
 # New hover z=+0.080 puts even a vertical tip ~3 cm above an 11 cm cup.
-CUP_GRASP_VERSION = "cup_v28g_fast"
+CUP_GRASP_VERSION = "cup_v29f_rim"
+OBJECT_PROFILES: Dict[str, Dict[str, Any]] = {
+    "cup": {
+        "diameter_m": 0.072,
+        "radius_m": 0.036,
+        "wall_thickness_m": 0.002,
+        "height_m": 0.105,
+        "grasp_primitive": "static_jaw_rim_pinch",
+        "pre_grasp_opening_tick": 2550,
+        "plunge_depth_m": 0.053,  # cup_v29d: 2.5 cm deeper than cup_v29c (tips ~1 cm above rim)
+        "clamp_tick": 1800,
+        "clamp_torque": 1000,
+    }
+}
 UNLOAD_GRIP_TORQUE = 1000
 TAUGHT_LEFT_BOWL = {1: 2468, 2: 1929, 3: 2357, 4: 2712, 5: 1024}
 RIM_HOVER_ABOVE_TABLE_M = 0.297  # z_table -0.217 + 0.297 = hover z +0.080
@@ -418,6 +431,12 @@ CUP_V23_TRANSIT_RAISE_M = 0.092
 # et_body_model: 0 hard collisions with the held cup for transit -> above -> set-down,
 # and 0 hard collisions for the vertical retreat and the park (cup released).
 CUP_V25_PLACE_X_M = 0.110
+# cup_v29f: v29e dropped the hanging cup ~4.5-5 cm too far forward (+X) onto the front
+# bowl rim. Right-arm cupholder drop-off moves 4.75 cm back toward E.T. (-X); Y unchanged.
+CUP_V29F_RIGHT_PLACE_X_M = 0.0625
+# cup_v29f: pre-drop transit and hover raised by 2 cm so the hanging cup clears the bowl rim.
+CUP_V29F_RIGHT_RAISE_M = 0.020
+RIGHT_V29F_TRANSIT_TICKS = {1: 1677, 2: 1704, 3: 2167, 4: 3066, 5: 930}
 CUP_V25_PLACE_Y_M = -0.095
 # cup_v26e: the cup is grasped 6 cm higher, so it hangs 6 cm lower below the wrist.
 # Set-down is fully compensated (+6 cm). Transit/above/retreat are raised as far as
@@ -461,8 +480,8 @@ UNLOAD_HIGH_Z_M = 0.120
 UNLOAD_TRAY_X_M = 0.175
 UNLOAD_TRAY_Y_M = -0.020
 # Standing rim grasp on the cardboard is grasp_z=-0.1478. Set down ~4 mm higher.
-UNLOAD_TRAY_GRASP_Z_M = -0.1440
-UNLOAD_TRAY_WRIST_Z_M = round(UNLOAD_TRAY_GRASP_Z_M + 0.120, 3)  # -0.024
+UNLOAD_TRAY_GRASP_Z_M = -0.1540
+UNLOAD_TRAY_WRIST_Z_M = round(UNLOAD_TRAY_GRASP_Z_M + 0.120, 3)  # -0.034
 UNLOAD_RETRACT_Z_M = 0.100
 UNLOAD_LATERAL_CLAMP_M = 0.020
 UNLOAD_BOWL_ACCEPT_M = 0.060
@@ -494,7 +513,7 @@ def cupholder_physical_xy(arm: str, x: float, y: float) -> Tuple[float, float]:
 
 def cupholder_place_xy(arm: str) -> Tuple[float, float]:
     if arm == "right":
-        return (CUP_V25_PLACE_X_M, CUP_V25_PLACE_Y_M)
+        return (CUP_V29F_RIGHT_PLACE_X_M, CUP_V25_PLACE_Y_M)
     if arm == "left":
         return (CUP_V27_LEFT_PLACE_X_M, CUP_V26_LEFT_PLACE_Y_M)
     raise SafetyViolation(f"Refused cupholder arm={arm!r}: must be 'left' or 'right'.")
@@ -504,7 +523,7 @@ def cupholder_place_z(arm: str) -> Tuple[float, float, float]:
     if arm == "left":
         return (CUP_V27_LEFT_ABOVE_Z_M, CUP_V27_LEFT_SET_DOWN_Z_M, CUP_V27_LEFT_ABOVE_Z_M)
     # cup_v28: right placement returns to the cup_v25b heights that placed 2/2.
-    return (RIGHT_V25B_ABOVE_Z_M, RIGHT_V25B_SET_DOWN_Z_M, RIGHT_V25B_RETREAT_Z_M)
+    return (RIGHT_V25B_ABOVE_Z_M + CUP_V29F_RIGHT_RAISE_M, RIGHT_V25B_SET_DOWN_Z_M, RIGHT_V25B_RETREAT_Z_M)
 
 
 def rim_roll_deg_for_arm(arm: str) -> float:
@@ -3727,7 +3746,7 @@ class EtMcpExecutor:
                 final = self._move_arm_synchronized(arm, ticks, speed=speed, hold_after=True)
         return final
 
-    def _detect_pink_local(self, jpg_bytes: bytes) -> Dict[str, Any]:
+    def _detect_pink_local(self, jpg_bytes: bytes, largest_component: bool = False, min_ratio: float = 0.015) -> Dict[str, Any]:
         """Local pink-pixel detection using macOS built-in sips; no cloud calls."""
         import subprocess, tempfile, struct
         t0 = time.monotonic()
@@ -3754,6 +3773,8 @@ class EtMcpExecutor:
         stride = ((width * bpp + 31) // 32) * 4
         count = 0
         sx = sy = 0
+        xs: List[int] = []
+        ys: List[int] = []
         for row in range(h):
             y = h - 1 - row if height > 0 else row
             base = offset + row * stride
@@ -3764,12 +3785,68 @@ class EtMcpExecutor:
                     count += 1
                     sx += x
                     sy += y
+                    xs.append(x)
+                    ys.append(y)
+        jaw_total = 0
+        jaw_pink = 0
+        for row in range(h):
+            y = h - 1 - row if height > 0 else row
+            if (y + 0.5) / float(h) < 0.45:
+                continue
+            base = offset + row * stride
+            for x in range(int(math.ceil(0.25 * width)), int(math.ceil(0.85 * width))):
+                i = base + x * step
+                b, g, r = bmp[i], bmp[i + 1], bmp[i + 2]
+                jaw_total += 1
+                if r > 155 and (r - g) > 40 and b > 75 and r > b - 20:
+                    jaw_pink += 1
+        jaw_ratio = jaw_pink / float(jaw_total) if jaw_total else 0.0
+        if largest_component and count:
+            # Ignore scattered background pink (Christmas decorations, clothing).
+            remaining = set(zip(xs, ys))
+            best = []
+            neighbors = [(dx, dy) for dx in (-2, -1, 0, 1, 2) for dy in (-2, -1, 0, 1, 2) if dx or dy]
+            while remaining:
+                seed = remaining.pop()
+                comp = [seed]
+                stack = [seed]
+                while stack:
+                    px, py = stack.pop()
+                    for dx, dy in neighbors:
+                        q = (px + dx, py + dy)
+                        if q in remaining:
+                            remaining.remove(q)
+                            comp.append(q)
+                            stack.append(q)
+                if len(comp) > len(best):
+                    best = comp
+            xs = [q[0] for q in best]
+            ys = [q[1] for q in best]
+            count = len(best)
+            sx, sy = sum(xs), sum(ys)
         ratio = count / float(width * h)
+        bbox = None
+        if count:
+            xs.sort()
+            ys.sort()
+            lo = int(0.05 * (count - 1))
+            hi = int(0.95 * (count - 1))
+            bbox = [
+                round(xs[lo] / float(width), 4),
+                round(ys[lo] / float(h), 4),
+                round((xs[hi] + 1) / float(width), 4),
+                round((ys[hi] + 1) / float(h), 4),
+            ]
         return {
-            "found": ratio > 0.015,
+            "found": ratio > min_ratio,
             "pink_ratio": round(ratio, 4),
             "cx": round(sx / float(count) / width, 4) if count else None,
             "cy": round(sy / float(count) / h, 4) if count else None,
+            "bbox": bbox,
+            "width_norm": round(bbox[2] - bbox[0], 4) if bbox else 0.0,
+            "height_norm": round(bbox[3] - bbox[1], 4) if bbox else 0.0,
+            "jaw_pink_ratio": round(jaw_ratio, 4),
+            "jaw_region": [0.25, 0.45, 0.85, 1.0],
             "ms": round((time.monotonic() - t0) * 1000.0, 1),
         }
 
@@ -3931,13 +4008,45 @@ class EtMcpExecutor:
 
             pre = aligned(0.065)
             plunge = [aligned(0.065 + (-0.0127 - 0.065) * i / 4.0) for i in range(1, 4)] + [dict(low)]
+            # Lift the grasped cup straight up. When the wrist must rotate at
+            # higher positions, move the wrist so the grasp point itself stays fixed.
+            straight_lift: List[Dict[int, int]] = []
+            straight_lift_log: List[Dict[str, Any]] = []
+            lift_heights = [-0.102 + (-0.045 + 0.102) * i / 6.0 for i in range(1, 7)]
+            lift_heights += [-0.045 + (0.015 + 0.045) * i / 12.0 for i in range(1, 13)]
+            yaw = math.atan2(0.1163 - 0.0682, 0.1549 - 0.0908)
+            grasp_len = math.sqrt((0.1549 - 0.0908) ** 2 + (0.1163 - 0.0682) ** 2 + (-0.0127 + 0.102) ** 2)
+            for gz in lift_heights:
+                if gz <= -0.030:
+                    elev = -131.9
+                else:
+                    elev = -131.9 + (-90.0 + 131.9) * (gz + 0.030) / (0.015 + 0.030)
+                a = math.radians(elev)
+                wx = 0.0908 - grasp_len * math.cos(a) * math.cos(yaw)
+                wy = 0.0682 - grasp_len * math.cos(a) * math.sin(yaw)
+                wz = gz - grasp_len * math.sin(a)
+                pitch = rim_pitch_for_elevation(arm, wx, wy, wz, 1, elev_deg=elev)
+                t = compute_so101_ik(arm, wx, wy, wz, wrist_pitch_deg=pitch,
+                                     wrist_roll_deg=GRASP_RIM_ROLL_DEG, elbow_branch=1)
+                t = {int(k): int(v) for k, v in t.items()}
+                t[6] = open_tick
+                validate_arm_ticks(arm, t)
+                straight_lift.append(t)
+                straight_lift_log.append({
+                    "grasp_xyz_m": [0.0908, 0.0682, round(gz, 4)],
+                    "wrist_xyz_m": [round(wx, 4), round(wy, 4), round(wz, 4)],
+                    "elevation_deg": round(elev, 1),
+                })
+            lift_high = dict(straight_lift[-1])
+
             tray_high = self._vertical_ticks(arm, UNLOAD_TRAY_X_M, UNLOAD_TRAY_Y_M, UNLOAD_HIGH_Z_M, open_tick)
             tray_down = self._vertical_ticks(arm, UNLOAD_TRAY_X_M, UNLOAD_TRAY_Y_M, UNLOAD_TRAY_WRIST_Z_M, open_tick)
             tray_up = self._vertical_ticks(arm, UNLOAD_TRAY_X_M, UNLOAD_TRAY_Y_M, UNLOAD_RETRACT_Z_M, open_tick)
             out["waypoints"] = {
                 "taught_left_bowl": dict(TAUGHT_LEFT_BOWL),
                 "high": high, "pre_plunge": pre, "lift_high": lift_high,
-                "high_z_m": 0.115, "pre_plunge_z_m": 0.065, "lift_z_m": 0.110,
+                "high_z_m": 0.115, "pre_plunge_z_m": 0.065, "lift_grasp_z_m": 0.015, "straight_lift": straight_lift_log,
+                "tray_wrist_z_m": UNLOAD_TRAY_WRIST_Z_M, "tray_grasp_z_m": UNLOAD_TRAY_GRASP_Z_M,
                 "plunge_elevation_deg": -131.9,
                 "high_elevation_deg": round(so101_gripper_elevation_deg(high), 1),
                 "lift_elevation_deg": round(so101_gripper_elevation_deg(lift_high), 1),
@@ -3988,14 +4097,11 @@ class EtMcpExecutor:
                 low_closed[6] = close_tick
                 lifted = dict(lift_high)
                 lifted[6] = close_tick
-                lift_path = [dict(t) for t in reversed([pre] + plunge[:-1])]
+                lift_path = [dict(t) for t in straight_lift]
                 for t in lift_path:
                     t[6] = close_tick
-                # First pull straight out of the bowl at a constant -131.9 deg.
-                initial_lift = self._fast_unload_path(arm, lift_path, speed=0.22, soft_grip=True)
-                out["steps"].append({"step": "initial_lift_constant_orientation", "attempt": attempt, "final_ticks": initial_lift})
-                # Only after clearing the bowl, rise higher and allow the wrist to rotate.
-                fin = self._fast_unload_path(arm, [lifted], speed=0.22, soft_grip=True)
+                # Keep the grasp point fixed in x/y until the cup is clear of the bowl.
+                fin = self._fast_unload_path(arm, lift_path, speed=0.22, soft_grip=True)
                 out["steps"].append({"step": "vertical_lift_out_of_bowl", "attempt": attempt, "final_ticks": fin})
 
                 post: Dict[str, Any] = {"camera": "wrist_left"}
@@ -4016,7 +4122,7 @@ class EtMcpExecutor:
                 held = float(post.get("pink_ratio") or 0.0) >= 0.025 or lift_grip >= 2000
                 post["j6_after_close"] = grip_tick
                 post["j6_after_lift"] = lift_grip
-                print(f"[cup_v28g_fast] j6_after_close={grip_tick} j6_after_lift={lift_grip} pink_ratio={post.get('pink_ratio')} held={held}", flush=True)
+                print(f"[cup_v28h_fast] j6_after_close={grip_tick} j6_after_lift={lift_grip} pink_ratio={post.get('pink_ratio')} held={held}", flush=True)
                 post["held"] = held
                 attempt_log["post_lift"] = post
                 attempt_log["held"] = held
@@ -4037,7 +4143,11 @@ class EtMcpExecutor:
             out["steps"].append({"step": "transit_over_tray", "final_ticks": fin})
             seat = dict(tray_down)
             seat[6] = close_tick
-            fin = self._fast_unload_path(arm, line(carry, seat, 8), speed=0.20, soft_grip=True)
+            near_tray = self._vertical_ticks(arm, UNLOAD_TRAY_X_M, UNLOAD_TRAY_Y_M,
+                                             UNLOAD_TRAY_WRIST_Z_M + 0.010, close_tick)
+            self._fast_unload_path(arm, line(carry, near_tray, 8), speed=0.20, soft_grip=True)
+            fin = self._fast_unload_path(arm, line(near_tray, seat, 2), speed=0.10, soft_grip=True)
+            self._interruptible_pause(0.20)
             out["steps"].append({"step": "vertical_set_down_tray", "final_ticks": fin})
             self.adapter.set_torque_limit(arm, 6, FULL_TORQUE)
             self._move_arm_interpolated(arm, {6: open_tick}, speed=0.50, hold_after=True, apply_hold_limit=False)
@@ -4098,6 +4208,460 @@ class EtMcpExecutor:
                     pass
 
 
+    def _right_cup_rim_pinch(
+        self, target: str, place_target: str, max_retries: int = 2, z_table_m: float = DEFAULT_Z_TABLE_M
+    ) -> Dict[str, Any]:
+        """Right-arm static-jaw rim pinch using only local colour detection."""
+        arm = "right"
+        profile = OBJECT_PROFILES["cup"]
+        opened = int(profile["pre_grasp_opening_tick"])
+        clamp = int(profile["clamp_tick"])
+        started = time.monotonic()
+        ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+        run_dir = os.path.join(self.grasp_runs_dir, f"{ts}_right_rim")
+        os.makedirs(run_dir, exist_ok=True)
+        out: Dict[str, Any] = {
+            "ok": False, "action": "right_cup_rim_pinch", "cup_grasp_version": CUP_GRASP_VERSION,
+            "arm": arm, "place_target": place_target, "object_profile": dict(profile),
+            "run_dir": run_dir, "steps": [], "attempts": [], "saved_images": {},
+            "grasp_detected": False,
+        }
+        moved = False
+
+        def view(cam: str, name: str) -> Dict[str, Any]:
+            snap = self._snap_with_retry(cam)
+            out["saved_images"][name] = self._save_run_image(run_dir, name, snap)
+            b64 = snap.get("image_base64") or ""
+            if not b64:
+                raise RuntimeError(f"{cam} camera returned no image")
+            return self._detect_pink_local(
+                base64.b64decode(b64), largest_component=True,
+                min_ratio=0.003 if cam == "head" else 0.015,
+            )
+
+        def ik(x: float, y: float, z: float, elev: float, grip: int) -> Dict[int, int]:
+            pitch = rim_pitch_for_elevation(arm, x, y, z, 1, elev_deg=elev)
+            t = compute_so101_ik(arm, x, y, z, wrist_pitch_deg=pitch,
+                                 wrist_roll_deg=RIGHT_V25B_ROLL_DEG, elbow_branch=1)
+            t = {int(k): int(v) for k, v in t.items()}
+            t[6] = int(grip)
+            validate_arm_ticks(arm, t)
+            return t
+
+        rim_z = float(z_table_m) + float(profile["height_m"])
+        grasp_z = rim_z - float(profile["plunge_depth_m"])  # cup_v29d: -0.165 m at default table
+        hover_z = float(z_table_m) + 0.162                  # -0.055 m tip clearance
+        lift_z = hover_z
+
+        def plan(cx: float, cy: float) -> Dict[str, Any]:
+            radius = math.hypot(cx, cy)
+            if cx <= 0.02 or radius < 0.08 or radius > 0.30 or abs(cy) > 0.22:
+                raise SafetyViolation(
+                    f"Cup at ({cx:.3f}, {cy:.3f}) m is outside the safe right-arm workspace."
+                )
+            # J5=928: jaws open laterally. +Y is the outer side (moving jaw outside,
+            # static jaw inside the cup). Keep X centered on the cup.
+            rx, ry = cx, cy + 0.032
+            if math.hypot(rx, ry) > 0.2505 or abs(ry) > 0.22:
+                raise SafetyViolation(
+                    f"Rim target ({rx:.3f}, {ry:.3f}) m is outside the safe right-arm workspace."
+                )
+            previous = rim_forward_elevation_deg(radius, arm="right")
+            if previous < -90.0:
+                preferred = min(-90.0, previous + 12.0)
+            else:
+                preferred = previous - 12.0
+            # cup_v29d: David's side photo of cup_v29c (commanded -103 deg) shows the jaws
+            # ~43 deg forward of vertical. -90 deg is straight down in the model and lies
+            # further FORWARD, so rotate the wrist backward (more negative elevation).
+            # -126 deg is the steepest backward lean reachable from the rim hover down to
+            # grasp_z=-0.165 with J4 <= 3350; the fully compensating ~-146 deg puts the
+            # wrist beyond full arm extension (r > 0.25 m).
+            candidates = [-126.0, -124.0, -122.0, -120.0, -118.0]
+            last = None
+            for elev in candidates:
+                try:
+                    # cup_v29d: rim hover tip z=-0.075 m (~3.7 cm above the modelled rim),
+                    # low enough that the backward -126 deg lean keeps J4 <= 3350.
+                    high_z = float(z_table_m) + 0.142
+                    def column(z0: float, z1: float, grip: int) -> List[Dict[int, int]]:
+                        n = max(1, int(math.ceil(abs(z1 - z0) / 0.010)))
+                        result = []
+                        for i in range(n + 1):
+                            z = z0 + (z1 - z0) * i / float(n)
+                            wx, wy, wz = wrist_target_for_tip(rx, ry, z, elev_deg=elev, length_m=RIM_TIP_LENGTH_M)
+                            t = ik(wx, wy, wz, elev, grip)
+                            if t[4] > 3350:
+                                raise SafetyViolation("wrist pitch too close to its limit")
+                            result.append(t)
+                        return result
+                    down = column(high_z, grasp_z, opened)
+                    up = column(grasp_z, high_z, clamp)
+                    for t in down + up[1:]:
+                        viol = self._rim_body_violation(arm, t)
+                        if viol:
+                            raise SafetyViolation(str(viol))
+                    return {
+                        "rim_xy_m": [round(rx, 4), round(ry, 4)],
+                        "rim_offset_xy_m": [round(rx - cx, 4), round(ry - cy, 4)],
+                        "rim_clamped": False,
+                        "previous_elevation_deg": round(previous, 2),
+                        "elevation_deg": round(elev, 2),
+                        "hover_z_m": round(high_z, 4),
+                        "down": down, "up": up,
+                    }
+                except SafetyViolation as exc:
+                    last = exc
+            raise SafetyViolation(
+                f"Cup at ({cx:.3f}, {cy:.3f}) m has no safe right-arm rim trajectory: {last}"
+            )
+
+        try:
+            volts = {}
+            for side in ("left", "right"):
+                v = float(self.adapter.read_voltage(side))
+                volts[side] = round(v, 2)
+                if v < UNLOAD_MIN_VOLTAGE_V:
+                    raise SafetyViolation(
+                        f"Refused rim grasp: {side} board voltage is {v:.2f} V. "
+                        "Please hold the Anker SOLIX power button for 3 seconds."
+                    )
+            out["voltage_v"] = volts
+            parked = self._other_arm_parked(arm)
+            if not parked["parked"]:
+                raise SafetyViolation("Refused rim grasp: the left arm is not parked with torque off.")
+            self.adapter.zero_wheels()
+            self._unload_grip_override = int(profile["clamp_torque"])
+
+            moved = True
+            cal_head = {}
+            for sid, val in ((7, self.calibration.head_pan), (8, self.calibration.head_tilt)):
+                lo, hi = HEAD_LIMITS[sid]
+                cal_head[sid] = max(lo, min(hi, int(val)))
+            self._move_head_interpolated(cal_head, speed=0.35, hold_after=True)
+            for _ in range(4):
+                self._interruptible_pause(0.25)
+                hp = self.adapter.read_head_positions()
+                if all(abs(int(hp.get(sid, -9999)) - val) <= HEAD_LOCK_TOL_TICKS for sid, val in cal_head.items()):
+                    break
+                self.adapter.write_head_positions(dict(cal_head))
+            hp = self.adapter.read_head_positions()
+            if any(abs(int(hp.get(sid, -9999)) - val) > 40 for sid, val in cal_head.items()):
+                raise SafetyViolation(f"Head did not reach its calibrated pose: {hp}")
+
+            held = False
+            chosen = None
+            for attempt in range(1, max(0, min(3, int(max_retries))) + 2):
+                prefix = "" if attempt == 1 else f"attempt_{attempt}_"
+                log: Dict[str, Any] = {"attempt": attempt}
+                out["attempts"].append(log)
+                head = view("head", prefix + "head.jpg")
+                log["head"] = head
+                out["head"] = head
+                if not head["found"]:
+                    out["error"] = "pink cup not found by local head-camera detection"
+                    break
+
+                # Use the existing tall-object parallax correction and right-arm bias.
+                cx, cy, parallax = self._tall_object_table_xy(head, float(head["cx"]), float(head["cy"]))
+                cy = float(cy) + float(RIM_HEAD_LATERAL_BIAS_M)
+                cx = float(cx)
+                log["cup_xy_m"] = [round(cx, 4), round(cy, 4)]
+                log["parallax"] = parallax
+                out["cup_xy_m"] = log["cup_xy_m"]
+                p = plan(cx, cy)
+                log["initial_rim_xy_m"] = p["rim_xy_m"]
+
+                self.adapter.set_torque_limit(arm, 6, FULL_TORQUE)
+                via = self._rim_approach_via(arm, cx, cy)
+                via = dict(via)
+                via[6] = opened
+                self._fast_unload_path(arm, [via], speed=0.35)
+
+                # The right wrist-camera calibration was recorded with the wrist over
+                # the cup point. Align there, then transfer to the rim pre-grasp pose.
+                # cup_v29e: the v29d observation pose (wrist z=0.000, elevation ~-113..-122)
+                # put the jaw tips at z~-0.134..-0.144, below the rim top (-0.112), and the
+                # joint-space move from the high via waypoint down into it swept the tips
+                # through the cup (David: first approach shifted the cup). Observe from a
+                # raised wrist (z=0.090) at -105 deg: jaw grasp point z~-0.026, tips z~-0.062,
+                # i.e. >= 5 cm above the rim top. The wrist stays over the cup point.
+                obs_elev = -105.0
+                obs_z = 0.090
+
+                def observation(x: float, y: float) -> Dict[int, int]:
+                    return ik(x, y, obs_z, obs_elev, opened)
+
+                try:
+                    obs = observation(cx, cy)
+                except SafetyViolation:
+                    obs = None
+                if obs is not None:
+                    self._fast_unload_path(arm, [obs], speed=0.30)
+                    out["steps"].append({"step": "wrist_observation", "attempt": attempt})
+                else:
+                    # cup_v29e: fallback also stays high above the rim (grasp z=-0.030, -105 deg).
+                    frx, fry = p["rim_xy_m"]
+                    self._fast_unload_path(
+                        arm,
+                        [ik(*wrist_target_for_tip(frx, fry, -0.030, elev_deg=-105.0, length_m=RIM_TIP_LENGTH_M), -105.0, opened)],
+                        speed=0.30,
+                    )
+                    out["steps"].append({"step": "rim_high_clearance", "attempt": attempt, "tip_z_m": -0.030})
+
+                servo = []
+                log["wrist_servo"] = servo
+                seen = False
+                for step in range(1, 3):
+                    w = view("wrist_right", f"{prefix}wrist_right_step_{step}.jpg")
+                    entry: Dict[str, Any] = {"step": step, "vision": w, "moved": False}
+                    servo.append(entry)
+                    if not w["found"]:
+                        break
+                    seen = True
+                    if obs is None:
+                        break
+                    dx, dy = rim_topdown_wrist_delta(
+                        float(w["cx"]), float(w["cy"]),
+                        RIGHT_V25B_WRIST_TARGET_CX, RIGHT_V25B_WRIST_TARGET_CY,
+                        profile="right_v25b",
+                    )
+                    dx = max(-0.025, min(0.025, dx))
+                    dy = max(-0.025, min(0.025, dy))
+                    entry["delta_xy_m"] = [round(dx, 4), round(dy, 4)]
+                    if math.hypot(dx, dy) < 0.003:
+                        break
+                    nx, ny = cx + dx, cy + dy
+                    try:
+                        next_plan = plan(nx, ny)
+                        next_obs = observation(nx, ny)
+                    except SafetyViolation as exc:
+                        entry["refused"] = str(exc)[:200]
+                        break
+                    self._fast_unload_path(arm, [next_obs], speed=0.25)
+                    cx, cy, p = nx, ny, next_plan
+                    entry["moved"] = True
+
+                if not seen:
+                    out["error"] = "pink cup not seen by right wrist camera; not descending"
+                    break
+
+                transfer_z = float(p["hover_z_m"])
+                # cup_v29e: every lateral move happens high (grasp point z=-0.030, -105 deg,
+                # tips z~-0.066, ~4.6 cm above the rim top). Only once directly above the rim
+                # target does the arm descend vertically to the -0.075 rim hover, pitch in
+                # place to the steep grasp elevation, and then plunge straight down.
+                clear_elev = -105.0
+                clear_z = -0.030
+                e_steep = float(p["elevation_deg"])
+                rx, ry = p["rim_xy_m"]
+
+                def tip_ticks(tx: float, ty: float, tz: float, e: float) -> Dict[int, int]:
+                    t = ik(*wrist_target_for_tip(tx, ty, tz, elev_deg=e, length_m=RIM_TIP_LENGTH_M), e, opened)
+                    if t[4] > 3350:
+                        raise SafetyViolation("wrist pitch too close to its limit")
+                    viol = self._rim_body_violation(arm, t)
+                    if viol:
+                        raise SafetyViolation(str(viol))
+                    return t
+
+                if obs is not None:
+                    g_obs = self._body_model()
+                    if g_obs is not None:
+                        geo = g_obs.fk(arm, obs)
+                        sx, sy, _sz = g_obs.robot_to_arm(arm, geo.grasp)
+                    else:
+                        yaw = math.atan2(cy, cx)
+                        sx = cx + RIM_TIP_LENGTH_M * math.cos(math.radians(obs_elev)) * math.cos(yaw)
+                        sy = cy + RIM_TIP_LENGTH_M * math.cos(math.radians(obs_elev)) * math.sin(yaw)
+                else:
+                    sx, sy = cx, cy
+                transfer = []
+                n = max(1, int(math.ceil(math.hypot(rx - sx, ry - sy) / 0.010)))
+                for i in range(1, n + 1):
+                    f = i / float(n)
+                    transfer.append(tip_ticks(sx + (rx - sx) * f, sy + (ry - sy) * f, clear_z, clear_elev))
+                self._fast_unload_path(arm, transfer, speed=0.25)
+                out["steps"].append({
+                    "step": "high_clearance_transfer", "attempt": attempt,
+                    "tip_z_m": clear_z, "elevation_deg": clear_elev,
+                })
+
+                descend = []
+                n = max(1, int(math.ceil(abs(transfer_z - clear_z) / 0.010)))
+                for i in range(1, n + 1):
+                    z = clear_z + (transfer_z - clear_z) * i / float(n)
+                    descend.append(tip_ticks(rx, ry, z, clear_elev))
+                self._fast_unload_path(arm, descend, speed=0.20)
+                out["steps"].append({
+                    "step": "vertical_descend_over_rim", "attempt": attempt,
+                    "tip_z_m": round(transfer_z, 4), "elevation_deg": clear_elev,
+                })
+
+                pitch = []
+                n = max(1, int(math.ceil(abs(e_steep - clear_elev) / 3.0)))
+                for i in range(1, n + 1):
+                    e = clear_elev + (e_steep - clear_elev) * i / float(n)
+                    pitch.append(tip_ticks(rx, ry, transfer_z, e))
+                pitch[-1] = dict(p["down"][0])
+                self._fast_unload_path(arm, pitch, speed=0.20)
+                out["steps"].append({
+                    "step": "pitch_to_steep_over_rim", "attempt": attempt,
+                    "tip_z_m": round(transfer_z, 4), "elevation_deg": round(e_steep, 2),
+                })
+                aligned = view("wrist_right", "right_rim_aligned_wrist.jpg")
+                log["aligned_wrist"] = aligned
+                log["aligned_cup_xy_m"] = [round(cx, 4), round(cy, 4)]
+                log["rim_xy_m"] = p["rim_xy_m"]
+                log["rim_offset_xy_m"] = p["rim_offset_xy_m"]
+                log["rim_clamped"] = p["rim_clamped"]
+                log["previous_elevation_deg"] = p["previous_elevation_deg"]
+                log["elevation_deg"] = p["elevation_deg"]
+                log["grasp_z_m"] = round(grasp_z, 4)
+                log["hover_z_m"] = round(transfer_z, 4)
+                out["rim_xy_m"] = p["rim_xy_m"]
+                out["steps"].append({"step": "rim_hover_aligned", "attempt": attempt})
+                if not aligned["found"]:
+                    out["error"] = "pink cup not seen from the rim hover pose; not descending"
+                    break
+
+                self._fast_unload_path(arm, p["down"][1:], speed=0.18)
+                out["steps"].append({"step": "vertical_plunge", "attempt": attempt})
+
+                self.adapter.set_torque_limit(arm, 6, int(profile["clamp_torque"]))
+                self._move_arm_interpolated(
+                    arm, {6: clamp}, speed=0.40, hold_after=True,
+                    apply_hold_limit=False, soft_grip=True,
+                )
+                self.adapter.set_torque_limit(arm, 6, int(profile["clamp_torque"]))
+                self.adapter.write_arm_positions(arm, {6: clamp})
+                self._interruptible_pause(0.35)
+                log["j6_after_close"] = int(self.adapter.read_arm_positions(arm)[6])
+
+                fin = self._fast_unload_path(arm, p["up"][1:], speed=0.20, soft_grip=True)
+                out["steps"].append({"step": "vertical_lift", "attempt": attempt})
+                post = view("wrist_right", prefix + "post_lift_wrist_right.jpg")
+                j6 = int(fin.get(6, 0))
+                post["j6_after_lift"] = j6
+                try:
+                    post["current_ma"] = round(self.adapter.read_current_units(arm, 6) * CURRENT_MA_PER_UNIT, 1)
+                except Exception:
+                    post["current_ma"] = None
+                # Compare with the head camera to see whether the cup left the tray.
+                try:
+                    head_after = view("head", prefix + "post_lift_head.jpg")
+                    post["head_after"] = head_after
+                except InterruptedError:
+                    raise
+                except Exception as exc:
+                    head_after = None
+                    post["head_error"] = str(exc)[:160]
+                still_on_tray = False
+                if head_after and head_after.get("found"):
+                    still_on_tray = math.hypot(
+                        float(head_after["cx"]) - float(head["cx"]),
+                        float(head_after["cy"]) - float(head["cy"]),
+                    ) < 0.06
+                jaw_ratio = float(post.get("jaw_pink_ratio") or 0.0)
+                # A thin cup wall gives nearly the same J6 as an empty close;
+                # therefore pink directly between the jaws is mandatory.
+                held = (
+                    jaw_ratio >= 0.025
+                    and 1960 <= j6 <= 2350
+                    and not still_on_tray
+                )
+                post["still_on_tray"] = still_on_tray
+                post["held"] = held
+                log["post_lift"] = post
+                log["held"] = held
+                if held:
+                    chosen = p
+                    break
+
+                # Not held: do not transit to the bowl; park immediately in finally.
+                out["error"] = (
+                    f"right arm did not confirm a held cup: J6={j6}, "
+                    f"pink ratio between jaws={jaw_ratio:.4f}, still_on_tray={still_on_tray}"
+                )
+                break
+
+            if not held or chosen is None:
+                out.setdefault("error", "right arm did not confirm a held cup")
+                return out
+            out["grasp_detected"] = True
+
+            # The new grasp is higher on the cup than the previous right-arm grasp;
+            # raise the placement by that difference so the cup is not pushed down.
+            previous_grasp_z = float(z_table_m) + RIGHT_V25B_HEIGHT_ABOVE_TABLE_M - RIM_TIP_LENGTH_M * math.sin(math.radians(130.0))
+            compensation = max(0.0, min(0.030, grasp_z - previous_grasp_z))
+            above_z, seat_z, retreat_z = cupholder_place_z(arm)
+            above_z += compensation
+            seat_z += compensation
+            retreat_z = max(retreat_z, above_z)
+
+            def place(z: float, grip: int) -> Dict[int, int]:
+                t = self._cupholder_place_ticks(arm, z)
+                t[6] = grip
+                validate_arm_ticks(arm, t)
+                return t
+
+            transit = dict(RIGHT_V29F_TRANSIT_TICKS)
+            transit[6] = clamp
+            above = place(above_z, clamp)
+            seat = place(seat_z, clamp)
+            retreat = place(retreat_z, 2700)
+            self._fast_unload_path(arm, [transit, above], speed=0.25, soft_grip=True)
+            out["steps"].append({"step": "transit_to_white_bowl", "place_xy_m": list(cupholder_place_xy(arm))})
+
+            def line(a: Dict[int, int], b: Dict[int, int], n: int) -> List[Dict[int, int]]:
+                return [{k: int(round(a[k] + (b[k] - a[k]) * i / float(n))) for k in a} for i in range(1, n + 1)]
+
+            self._fast_unload_path(arm, line(above, seat, 6), speed=0.15, soft_grip=True)
+            out["steps"].append({"step": "set_down_white_bowl", "wrist_z_m": round(seat_z, 4)})
+            self.adapter.set_torque_limit(arm, 6, FULL_TORQUE)
+            self._move_arm_interpolated(arm, {6: 2700}, speed=0.45, hold_after=True, apply_hold_limit=False)
+            self._interruptible_pause(0.25)
+            out["released"] = True
+            seat_open = dict(seat)
+            seat_open[6] = 2700
+            self._fast_unload_path(arm, line(seat_open, retreat, 4), speed=0.22)
+            out["steps"].append({"step": "vertical_retract", "attempt": len(out["attempts"])})
+            out["ok"] = True
+            out["stage"] = "placed"
+            return out
+        except InterruptedError:
+            out["error"] = "interrupted"
+            raise
+        except Exception as exc:
+            out["error"] = str(exc)[:300]
+            return out
+        finally:
+            try:
+                self.adapter.zero_wheels()
+            except Exception:
+                pass
+            try:
+                if moved:
+                    park = self._tool_park({"speed": 0.4, "arm": arm})
+                    out["park"] = {"parked": bool(park.get("parked")), "torque_disabled": bool(park.get("torque_disabled"))}
+            except Exception as exc:
+                out["park"] = {"parked": False, "error": str(exc)[:200]}
+            try:
+                self.adapter.set_torque_limit(arm, 6, FULL_TORQUE)
+            except Exception:
+                pass
+            try:
+                self._all_torque_off()
+            except Exception as exc:
+                out["cleanup_error"] = str(exc)[:200]
+            self._unload_grip_override = None
+            out["elapsed_sec"] = round(time.monotonic() - started, 3)
+            try:
+                with open(os.path.join(run_dir, "telemetry.json"), "w", encoding="utf-8") as fh:
+                    json.dump(out, fh, indent=2, default=str)
+            except Exception:
+                pass
+
     def _tool_grasp_object(self, args: Dict[str, Any]) -> Dict[str, Any]:
         _t_grasp_start = time.monotonic()
         _timings: Dict[str, float] = {}
@@ -4141,6 +4705,26 @@ class EtMcpExecutor:
                 target=target,
                 max_retries=max_retries,
             )
+
+        if (
+            arm_arg == "right"
+            and place_target in ("cupholder", "cupholder_and_unload")
+            and grasp_style in ("auto", "rim")
+            and any(k in target.lower() for k in ("pink", "rosa", "cup", "becher"))
+        ):
+            result = self._right_cup_rim_pinch(target, place_target, max_retries=max_retries, z_table_m=z_table_m)
+            if place_target == "cupholder_and_unload" and result.get("ok"):
+                t_unload = time.monotonic()
+                unload = self.unload_cup_from_cupholder(arm="left", target=target, max_retries=1)
+                unload["unload_sec"] = round(time.monotonic() - t_unload, 3)
+                result["unload"] = unload
+                result["ok"] = bool(unload.get("ok"))
+                try:
+                    with open(os.path.join(result["run_dir"], "telemetry.json"), "w", encoding="utf-8") as fh:
+                        json.dump(result, fh, indent=2, default=str)
+                except Exception:
+                    pass
+            return result
 
         # Prepare run directory for images & telemetry
         ts_slug = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d_%H%M%S")
@@ -5016,7 +5600,7 @@ class EtMcpExecutor:
                 unload = self.unload_cup_from_cupholder(
                     arm=unload_arm,
                     target=target,
-                    max_retries=max_retries,
+                    max_retries=1,
                 )
                 unload["unload_sec"] = round(time.monotonic() - _t_unload, 3)
                 summary["unload"] = unload
