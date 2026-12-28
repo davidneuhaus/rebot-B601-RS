@@ -182,7 +182,7 @@ def build_lang(L):
     stand = "".join(f"<li><span>{E(k)}</span><strong>{E(v)}</strong></li>" for k,v in status.items())
     stand += f'<li><span>{t["entries"]}</span><strong>{n}</strong></li>'
     if n: stand += f'<li><span>{t["last"]}</span><strong>{entries[-1]["date"].strftime("%d.%m.%Y" if L=="de" else "%Y-%m-%d")}</strong></li>'
-    prog = CFG["milestones"]; done = sum(1 for x in prog if x["done"]); pct = round(100*done/len(prog)) if prog else 0
+    prog = CFG["milestones"]; done = sum(1 for x in prog if x["done"]); pct = int(100*done/len(prog) + 0.5) if prog else 0  # round .5 up
     ms = "".join(f'<li class="{"done" if x["done"] else ""}"><span class="chk">{"✓" if x["done"] else ""}</span>{E(x[L])}</li>' for x in prog)
     chapters = "".join(f'<li><a href="tag/{e["slug"]}.html"><span class="no">{t["day"]} {e["no"]}</span><span class="ct"><strong>{E(e["title"])}</strong><small>{t["fmt"](e["date"],t)} · {e["mins"]} {t["min"]}</small><span class="sum">{inline(e["summary"])}</span></span></a></li>' for e in reversed(entries))
     dfmt = lambda d: d.strftime("%d.%m.") if L=="de" else d.strftime("%m/%d")
