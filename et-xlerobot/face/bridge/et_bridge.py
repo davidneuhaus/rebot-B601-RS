@@ -292,8 +292,22 @@ def discover_cameras(profiler_output: str = None, overrides: dict = None) -> dic
         uids["wrist_right"] = et_cams[2]["uid"]
         details["wrist_right"] = et_cams[2]
 
-    # Room camera: prefer dedicated external USB webcam, fall back to built-in MacBook camera
+    # Room camera: prefer the Logitech C920 by name (UID changes with the USB port,
+    # e.g. 0x1120000046d08e5 -> 0x3120000046d08e5), then any other external USB webcam,
+    # and only then the built-in MacBook camera.
+    def _is_logitech_c920(cam: dict) -> bool:
+        blob = " ".join([
+            str(cam.get("name") or ""),
+            str(cam.get("model_id") or ""),
+            str(cam.get("uid") or ""),
+        ]).lower()
+        return ("c920" in blob) or ("logitech" in blob) or ("046d08e5" in blob) or (
+            "vendorid_1133" in blob and "productid_2277" in blob
+        )
     external_cams = [c for c in other_cams if not _is_builtin_or_virtual_cam(c)]
+    logitech_cams = [c for c in external_cams if _is_logitech_c920(c)]
+    if logitech_cams:
+        external_cams = logitech_cams + [c for c in external_cams if c not in logitech_cams]
     builtin_cams = [
         c for c in other_cams
         if (c.get("uid", "").upper() == BUILTIN_MACBOOK_CAM_UID)
