@@ -869,6 +869,14 @@ def start_lidar_http(port: int = LIDAR_HTTP_PORT, controller=None):
             if not self._local():
                 return
             _p = urlparse(self.path).path
+            if _p == "/api/head":
+                try:
+                    self._reply(200, get_head_pose(_CAM_STREAM_CONTROLLER[0] if _CAM_STREAM_CONTROLLER else controller))
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                except Exception as exc:
+                    self._reply(503, {"ok": False, "error": str(exc)[:200]})
+                return
             if _p.startswith("/api/camstream/"):
                 stream = get_head_cam_stream(_CAM_STREAM_CONTROLLER[0]) if _CAM_STREAM_CONTROLLER else None
                 if stream is None:
@@ -1232,6 +1240,10 @@ class HeadCamStream(object):
                         os.unlink(os.path.join(CAM_STREAM_DIR, n))
                     except OSError:
                         pass
+                try:
+                    get_head_pose(self.ctrl)   # HETX-99: refresh head tilt at stream start
+                except Exception:
+                    pass
                 self.ctrl.apply_d415_uvc_if_needed("head")
                 env = self.ctrl._cam_helper_env("head")
                 log = open(os.path.join(CAM_STREAM_DIR, "helper.log"), "ab")
@@ -1297,6 +1309,72 @@ class HeadCamStream(object):
 
 
 _HEAD_CAM_STREAM = None
+
+
+
+# --- HETX-99: head pose cache for the floor guard (D415 rides on the pan/tilt head) ---
+HEAD_POSE_CACHE_PATH = os.path.expanduser("~/.et_head_pose.json")
+_HEAD_POSE_CACHE = {"pan": None, "tilt": None, "t_unix": 0.0, "source": None}
+_HEAD_POSE_LOCK = threading.Lock()
+
+
+def note_head_pose(pan, tilt, source="bridge"):
+    if tilt is None:
+        return
+    with _HEAD_POSE_LOCK:
+        _HEAD_POSE_CACHE.update(pan=None if pan is None else int(pan), tilt=int(tilt),
+                                t_unix=time.time(), source=source)
+        snap = dict(_HEAD_POSE_CACHE)
+    try:
+        tmp = HEAD_POSE_CACHE_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(snap, f)
+        os.replace(tmp, HEAD_POSE_CACHE_PATH)
+    except Exception:
+        pass
+
+
+def get_head_pose(controller, allow_live=True):
+    """Live head read if the serial bus is free (never blocks motion), else cached pose."""
+    if allow_live and controller is not None and not getattr(controller, "sim", False):
+        lock = controller._serial_lock
+        if lock.acquire(blocking=False):
+            try:
+                if not controller._busy:
+                    bus = controller.left
+                    opened = False
+                    try:
+                        if bus.fd is None:
+                            bus.open()
+                            opened = True
+                        p7 = bus.read_position(7)
+                        p8 = bus.read_position(8)
+                    finally:
+                        if opened:
+                            try:
+                                bus.close()
+                            except Exception:
+                                pass
+                    if p8 is not None:
+                        note_head_pose(p7, p8, "live")
+            except Exception:
+                pass
+            finally:
+                lock.release()
+    with _HEAD_POSE_LOCK:
+        snap = dict(_HEAD_POSE_CACHE)
+    if snap.get("tilt") is None:
+        try:
+            with open(HEAD_POSE_CACHE_PATH, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            if d.get("tilt") is not None:
+                snap = dict(d, source="cache_file")
+        except Exception:
+            pass
+    snap["ok"] = snap.get("tilt") is not None
+    if snap.get("t_unix"):
+        snap["age_s"] = round(max(0.0, time.time() - float(snap["t_unix"])), 2)
+    return snap
 
 
 def get_head_cam_stream(controller):
@@ -2549,7 +2627,9 @@ def _build_mcp_client(controller: ETRobotController, mcp_url: str, token: str):
                 if p is None:
                     raise RuntimeError(f"Linkes Board Kopf-Servo {sid}: keine Position lesbar.")
                 out[sid] = int(p)
+            note_head_pose(out.get(7), out.get(8), "bridge_read")
             return out
+
 
         def write_arm_positions(self, arm: str, targets):
             bus = self._ensure_open(arm)
@@ -2560,6 +2640,14 @@ def _build_mcp_client(controller: ETRobotController, mcp_url: str, token: str):
             bus = self._ensure_open("left")
             for sid, pos in targets.items():
                 bus.move_to(int(sid), int(pos), speed=380)
+            try:
+                t = {int(k): int(v) for k, v in targets.items()}
+                if 8 in t:
+                    with _HEAD_POSE_LOCK:
+                        pan = t.get(7, _HEAD_POSE_CACHE.get("pan"))
+                    note_head_pose(pan, t[8], "bridge_write")
+            except Exception:
+                pass
 
         def set_torque_enable(self, side: str, servo_ids, enabled: bool) -> None:
             bus = self._ensure_open(side)
@@ -2856,6 +2944,12 @@ async def main():
             if lidar_mod is not None:
                 lidar_mod.get_shared_reader()
             _CAM_STREAM_CONTROLLER[:] = [controller]
+            try:
+                import et_floor_guard as _fg_mod
+                _fg_mod.set_head_pose_provider(lambda: get_head_pose(controller))
+                get_head_pose(controller)
+            except Exception as _e:
+                print(f"[ET-Bridge] head pose provider unavailable: {_e!r}", flush=True)
             lidar_http = start_lidar_http(controller=controller)
             print(f"[ET-Bridge] LiDAR API on http://{LIDAR_HTTP_HOST}:{LIDAR_HTTP_PORT}/api/lidar", flush=True)
         except Exception as e:

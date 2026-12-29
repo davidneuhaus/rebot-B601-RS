@@ -866,6 +866,9 @@ def analyze_rgb(w, h, rgb, config=None, debug_path=None, source=None):
         "calibration_uncertain": bool(cfg.get("calibration_uncertain", False)),
         "nearest_visible_floor_m": cfg.get("nearest_visible_floor_m"),
     })
+    if cfg.get("head_geometry") is not None or cfg.get("head_tilt_source"):
+        result["head_geometry"] = cfg.get("head_geometry")
+        result["head_tilt_source"] = cfg.get("head_tilt_source")
     if debug_path:
         _write_debug(debug_path, w, h, rgb, G, merged, selfm, result, cfg)
         result["debug_png"] = debug_path
@@ -1093,6 +1096,12 @@ def load_camera_geometry(path=None):
         mount = raw.get("mount") or {}
         if "height_m" not in mount or "pitch_deg" not in mount:
             return {}
+        if mount.get("moves_with_head_tilt"):
+            live = {}
+            apply_live_head_geometry(live, mount)
+            if live.get("head_geometry"):
+                return live
+            # head tilt unknown -> fall back to the static mount values below (conservative)
         tbl, nearest_m = compute_row_distance_table(
             mount["height_m"], mount["pitch_deg"], mount.get("vfov_deg", 42.5)
         )
@@ -1101,9 +1110,123 @@ def load_camera_geometry(path=None):
             out["row_distance"] = tbl
         # If nearest visible floor is beyond ~0.90 m, near-field floor (0.3-0.9 m) is in a blind spot
         out["calibration_uncertain"] = bool(nearest_m is None or nearest_m > 0.90)
+        if mount.get("moves_with_head_tilt"):
+            out["calibration_uncertain"] = True
+            out["head_tilt_source"] = "unknown"
         return out
     except Exception:
         return {}
+
+
+
+# --------------------------------------------------------------------------
+# HETX-99: D415 on the pan/tilt head -> geometry follows the live tilt servo (ID 8)
+# --------------------------------------------------------------------------
+HEAD_POSE_CACHE_PATH = os.path.expanduser("~/.et_head_pose.json")
+HEAD_POSE_URL = "http://127.0.0.1:8767/api/head"
+TICKS_PER_DEG = 4096.0 / 360.0
+_HEAD_POSE_PROVIDER = None   # set by et_bridge.py (same process): callable -> dict(pan, tilt, source)
+
+
+def set_head_pose_provider(fn):
+    """Bridge registers a reader that returns the live (or cached) head pose."""
+    global _HEAD_POSE_PROVIDER
+    _HEAD_POSE_PROVIDER = fn
+
+
+def read_head_pose(max_cache_age_s=None):
+    """Current head pose {pan, tilt, source}. Prefers the bridge provider (live read if the
+    serial bus is free, else bridge cache), then the bridge HTTP API, then the cache file."""
+    fn = _HEAD_POSE_PROVIDER
+    if fn is not None:
+        try:
+            pose = fn()
+            if pose and pose.get("tilt") is not None:
+                return pose
+        except Exception:
+            pass
+    else:
+        try:
+            d = _http_json(HEAD_POSE_URL, timeout=0.6)
+            if isinstance(d, dict) and d.get("tilt") is not None:
+                return d
+        except Exception:
+            pass
+    try:
+        with open(HEAD_POSE_CACHE_PATH, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict) and d.get("tilt") is not None:
+            if max_cache_age_s is not None and time.time() - float(d.get("t_unix", 0)) > max_cache_age_s:
+                return None
+            d.setdefault("source", "cache_file")
+            return d
+    except Exception:
+        pass
+    return None
+
+
+def tilt_ticks_to_down_deg(tilt_ticks, zero_ticks=1850):
+    """STS3215: 4096 ticks = 360 deg. ID 8: HIGHER ticks = tilt DOWN (verified 24.12.2026).
+    Returns degrees below the straight-ahead zero (positive = looking down)."""
+    return (float(tilt_ticks) - float(zero_ticks)) / TICKS_PER_DEG
+
+
+def head_tilt_geometry(mount, tilt_ticks):
+    """Camera pitch/height for the D415 sitting on the pan/tilt head.
+    pitch_deg < 0 = optical axis down (convention of compute_row_distance_table).
+    The camera sits `camera_above_tilt_axis_m` above and `camera_forward_of_tilt_axis_m`
+    in front of the tilt axis; both rotate with the head."""
+    zero = float(mount.get("tilt_zero_ticks", 1850))
+    off = float(mount.get("mount_pitch_offset_deg", 0.0))
+    down = tilt_ticks_to_down_deg(tilt_ticks, zero) - off   # offset > 0: camera looks higher than head
+    pitch = -down
+    axis_h = float(mount.get("tilt_axis_height_m", 0.79))
+    up = float(mount.get("camera_above_tilt_axis_m", 0.058))
+    fwd = float(mount.get("camera_forward_of_tilt_axis_m", 0.02))
+    th = math.radians(down)
+    height = axis_h + up * math.cos(th) - fwd * math.sin(th)
+    forward = fwd * math.cos(th) + up * math.sin(th)
+    return {"pitch_deg": round(pitch, 2), "height_m": round(height, 3),
+            "forward_of_axis_m": round(forward, 3), "tilt_ticks": int(tilt_ticks),
+            "down_deg": round(down, 2)}
+
+
+def _load_mount(path=None):
+    try:
+        with open(path or CAMERA_CONFIG_PATH, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        m = raw.get("mount") if isinstance(raw, dict) else None
+        return m if isinstance(m, dict) else {}
+    except Exception:
+        return {}
+
+
+def apply_live_head_geometry(cfg, mount=None, pose=None):
+    """Update detector cfg dict in place from the live head tilt. Returns info dict or None."""
+    mount = _load_mount() if mount is None else mount
+    if not mount.get("moves_with_head_tilt"):
+        return None
+    pose = read_head_pose() if pose is None else pose
+    if not pose or pose.get("tilt") is None:
+        cfg["calibration_uncertain"] = True
+        cfg["head_tilt_source"] = "unknown"
+        return {"head_tilt_source": "unknown"}
+    g = head_tilt_geometry(mount, pose["tilt"])
+    tbl, nearest_m = compute_row_distance_table(g["height_m"], g["pitch_deg"], mount.get("vfov_deg", 42.5))
+    # distances are measured from the camera; shift to the robot centre / tilt axis
+    shift = g["forward_of_axis_m"]
+    tbl = [[r, round(max(0.05, d + shift), 2)] for r, d in tbl]
+    if nearest_m is not None:
+        nearest_m = round(nearest_m + shift, 2)
+    cfg["nearest_visible_floor_m"] = nearest_m
+    if len(tbl) >= 3:
+        cfg["row_distance"] = tbl
+    cfg["calibration_uncertain"] = bool(nearest_m is None or nearest_m > 0.90)
+    cfg["head_tilt_source"] = pose.get("source", "unknown")
+    cfg["head_geometry"] = g
+    if pose.get("pan") is not None:
+        cfg["head_pan_ticks"] = int(pose["pan"])
+    return dict(g, head_tilt_source=cfg["head_tilt_source"], nearest_visible_floor_m=nearest_m)
 
 
 def fuse_depth_obstacles(result, depth_obstacles, stop_m=0.75, slow_m=1.12):
@@ -1373,6 +1496,10 @@ class LiveFloorGuard(object):
         dbg = None
         if self.cfg.get("log_frames") and self.stats["logged_frames"] < int(self.cfg.get("log_max_frames", 400)):
             dbg = os.path.join(self.log_dir, "f%04d.png" % (self.stats["frames_processed"] + 1))
+        try:
+            apply_live_head_geometry(self.guard.cfg)   # HETX-99: follow live head tilt
+        except Exception:
+            pass
         t0 = time.perf_counter()
         res = floor_guard_hook(image=fr["data"], guard=self.guard, debug_path=dbg)
         lat = (time.perf_counter() - t0) * 1000.0

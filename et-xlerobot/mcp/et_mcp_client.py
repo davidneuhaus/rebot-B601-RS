@@ -117,6 +117,28 @@ HEAD_TILT_DEG_MAX = 30.0
 
 # Head pan (ID 7), verified on hardware in et_bridge.py: NEGATIVE = left, POSITIVE = right.
 # Head tilt (ID 8): LOWER = up, HIGHER = down.
+# HETX-99: D415 sits on the pan/tilt head. Drive pose: pan centre, tilt ~25.5 deg below the 1850 straight-ahead reference
+# (higher ticks = down, 4096 ticks = 360 deg) so the floor is visible from ~0.5-0.6 m
+# while the room stays partly in view. Grasp/table pose stays the hand-eye calibration
+# pose (pan 2048 / tilt ~1952) until the hand-eye calibration is redone for the D415.
+DRIVE_HEAD_POSE: Dict[int, int] = {7: 2048, 8: 2140}
+DRIVE_HEAD_SPEED = 0.3
+HEAD_POSE_CACHE_PATH = os.path.expanduser("~/.et_head_pose.json")
+
+
+def _cache_head_pose(head: Dict[int, int], source: str) -> None:
+    try:
+        if 8 not in head:
+            return
+        tmp = HEAD_POSE_CACHE_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"pan": int(head.get(7, 2048)), "tilt": int(head[8]),
+                       "t_unix": time.time(), "source": source}, fh)
+        os.replace(tmp, HEAD_POSE_CACHE_PATH)
+    except Exception:
+        pass
+
+
 HEAD_PRESETS: Dict[str, Tuple[int, int]] = {
     "center": (2048, 1850),
     "left": (1528, 1850),    # 2048 - 520
@@ -2685,6 +2707,31 @@ class EtMcpExecutor:
         self._motion_started = True
         adapter.prepare_wheels()
 
+    def _set_drive_head_pose(self) -> Dict[str, Any]:
+        """HETX-99: gently put the head (pan/tilt only) into the drive pose before driving."""
+        info: Dict[str, Any] = {"target": {str(k): v for k, v in DRIVE_HEAD_POSE.items()}}
+        try:
+            self._check_voltage(["left"])
+            before = self.adapter.read_head_positions()
+            info["before"] = {str(k): v for k, v in before.items()}
+            if all(abs(int(before.get(sid, -9999)) - v) <= 25 for sid, v in DRIVE_HEAD_POSE.items()):
+                final = before
+                info["moved"] = False
+            else:
+                final = self._move_head_interpolated(dict(DRIVE_HEAD_POSE), DRIVE_HEAD_SPEED, hold_after=True)
+                info["moved"] = True
+            info["after"] = {str(k): v for k, v in final.items()}
+            info["ok"] = all(abs(int(final.get(sid, -9999)) - v) <= 40 for sid, v in DRIVE_HEAD_POSE.items())
+            _cache_head_pose({int(k): int(v) for k, v in final.items()}, "drive_pose")
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            # Never block driving because of the head; the floor guard stays conservative
+            # if the tilt is unknown or the floor is not visible.
+            info["ok"] = False
+            info["error"] = f"{type(exc).__name__}: {exc}"[:200]
+        return info
+
     def _stop_wheels_safe(self) -> None:
         """Guaranteed stop: reg 46 = 0 on wheels 9 & 10, then reg 40 = 0 (torque off)."""
         adapter = self.adapter
@@ -2711,6 +2758,7 @@ class EtMcpExecutor:
         yaw_tol_deg: float,
         wall_timeout_s: float,
     ) -> Dict[str, Any]:
+        head_drive_pose = self._set_drive_head_pose()
         nav = self._load_et_nav()
         mode_norm = str(mode or "continuous").strip().lower()
         if mode_norm not in ("continuous", "step"):
@@ -2730,6 +2778,8 @@ class EtMcpExecutor:
                     abort_check=self.abort_event.is_set,
                 )
                 self._audit_nav_result(tool_name, res_nav)
+                if isinstance(res_nav, dict):
+                    res_nav["head_drive_pose"] = head_drive_pose
                 return res_nav
             res_nav = nav.go_to_waypoint(
                 drive_fn=self._tool_drive,
@@ -2742,6 +2792,8 @@ class EtMcpExecutor:
                 abort_check=self.abort_event.is_set,
             )
             self._audit_nav_result(tool_name, res_nav)
+            if isinstance(res_nav, dict):
+                res_nav["head_drive_pose"] = head_drive_pose
             return res_nav
         except ValueError as exc:
             raise SafetyViolation(f"Refused {tool_name}: {exc}")

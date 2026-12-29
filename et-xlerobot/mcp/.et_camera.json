@@ -4,14 +4,29 @@
   "fallback_head_uid": "0x11100005a39230",
   "rotate_180": false,
   "mount": {
-    "type": "fixed_below_head",
-    "moves_with_head_tilt": false,
+    "type": "on_pan_tilt_head",
+    "moves_with_head_tilt": true,
     "height_m": 0.85,
     "pitch_deg": 0,
     "hfov_deg": 69.4,
     "vfov_deg": 42.5,
-    "recommended_pitch_deg": -35,
-    "note": "Temporaer waagerecht unter dem Kopf montiert (0 deg -> Boden erst ab ~2,18 m sichtbar). Fuer Floor Guard + Tisch-Greifen auf ~35 deg nach unten neigen und pitch_deg auf -35.0 setzen."
+    "note": "Seit 29.12.2026 20:57: D415 sitzt oben auf der alten Kopfkamera auf dem Pan/Tilt-Kopf und schwenkt/neigt mit. Pitch = -(tilt8 - 1850)/11.378 - mount_pitch_offset_deg (negativ = nach unten). Hoehe = tilt_axis_height + above*cos - forward*sin. Schaetzung aus Foto: D415-Mitte ca. 5.8 cm ueber der Neigeachse. Fallback height_m/pitch_deg gelten nur, wenn die Kopfneigung unbekannt ist.",
+    "tilt_zero_ticks": 1850,
+    "mount_pitch_offset_deg": 0.0,
+    "tilt_axis_height_m": 0.79,
+    "camera_above_tilt_axis_m": 0.058,
+    "camera_forward_of_tilt_axis_m": 0.02,
+    "drive_pose": {
+      "pan": 2048,
+      "tilt": 2140,
+      "tilt_deg": -25.5,
+      "note": "Live getestet 29.12. 21:07: bei 2140 ist der Boden bis zum unteren Bildrand sichtbar und oben bleibt ein Streifen Raum; ab ~2180 verschwindet der Raum, bei 2214 sieht man nur noch Boden und eigene Arme."
+    },
+    "grasp_pose": {
+      "pan": 2048,
+      "tilt": 1952,
+      "note": "Hand-Auge-Kalibrierpose beibehalten, bis die Kalibrierung fuer die D415 neu gemacht ist."
+    }
   },
   "exposure": {
     "uvc_enabled": true,
