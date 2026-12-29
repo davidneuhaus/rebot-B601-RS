@@ -4355,16 +4355,81 @@ def near_wall_escape_decision(
 
 
 
-# Side / near-field sweep safety. Footprint includes drive wheels; margin 0.10 m.
+# Side / near-field sweep safety. Coordinates are relative to the wheel-axis centre.
 SWEEP_FRONT_M = 0.34
 SWEEP_REAR_M = -0.32
 SWEEP_HALF_WIDTH_M = 0.30
 SWEEP_MARGIN_M = 0.10
+SWEEP_CORNER_RADIUS_M = max(
+    math.hypot(cx, cy)
+    for cx in (SWEEP_FRONT_M, SWEEP_REAR_M)
+    for cy in (-SWEEP_HALF_WIDTH_M, SWEEP_HALF_WIDTH_M)
+)
+SWEEP_OUTER_RADIUS_M = SWEEP_CORNER_RADIUS_M + SWEEP_MARGIN_M
+SWEEP_LIDAR_INNER_RADIUS_M = CORRIDOR_SELF_MIN_RANGE_M
+SWEEP_ESCAPE_STEP_M = 0.15
+SWEEP_ESCAPE_MAX_M = 0.60
+SWEEP_ESCAPE_SPEED = 600
+SWEEP_ESCAPE_MPS_AT_600 = 0.091  # profile: 600 for ~1.1 s ~= 10 cm
+
+
+def _sweep_clearance(x: float, y: float) -> float:
+    """Euclidean distance from a point to the physical base, including wheels."""
+    dx = max(SWEEP_REAR_M - x, 0.0, x - SWEEP_FRONT_M)
+    dy = max(abs(y) - SWEEP_HALF_WIDTH_M, 0.0)
+    return math.hypot(dx, dy)
 
 
 def _point_in_swept_footprint(x: float, y: float, margin: float = SWEEP_MARGIN_M) -> bool:
-    return (SWEEP_REAR_M - margin <= x <= SWEEP_FRONT_M + margin
-            and abs(y) <= SWEEP_HALF_WIDTH_M + margin)
+    # Rounded margin: expanding both axes as a rectangle overstates the corners.
+    return _sweep_clearance(x, y) <= margin + 1e-9
+
+
+_SWEEP_CFG_CACHE: Dict[str, Any] = {"key": None, "cfg": {}}
+
+
+def _sweep_lidar_config() -> Dict[str, Any]:
+    path = os.path.expanduser("~/.et_lidar_config.json")
+    try:
+        key = (path, os.path.getmtime(path))
+        if _SWEEP_CFG_CACHE["key"] != key:
+            with open(path, "r", encoding="utf-8") as fh:
+                cfg = json.load(fh)
+            _SWEEP_CFG_CACHE["cfg"] = cfg if isinstance(cfg, dict) else {}
+            _SWEEP_CFG_CACHE["key"] = key
+        return _SWEEP_CFG_CACHE["cfg"]
+    except Exception:
+        return {}
+
+
+def _sweep_lidar_all(polar_pts: Optional[Sequence[Sequence[float]]]) -> List[Tuple[float, float]]:
+    """LiDAR points in base coordinates, excluding all configured self-hit masks."""
+    cfg = _sweep_lidar_config()
+    sectors = []
+    for sec in cfg.get("masked_sectors_deg") or []:
+        try:
+            sectors.append((float(sec[0]), float(sec[1])))
+        except Exception:
+            continue
+    out = []
+    for p in polar_pts or []:
+        try:
+            a = float(p[0])
+            d = float(p[1])
+        except Exception:
+            continue
+        ang = math.radians(a) if math.isfinite(a) else float("nan")
+        if not (math.isfinite(ang) and math.isfinite(d)):
+            continue
+        if d < SWEEP_LIDAR_INNER_RADIUS_M or d > 2.5:
+            continue
+        if is_lidar_self_hit(a, d):
+            continue
+        if any(_angle_in_sector(a, s0, s1) for s0, s1 in sectors):
+            continue
+        # /api/lidar already returns points in base_link coordinates.
+        out.append((d * math.cos(ang), d * math.sin(ang)))
+    return out
 
 
 def footprint_sweep_hit(
@@ -4372,13 +4437,14 @@ def footprint_sweep_hit(
     s9: float,
     s10: float,
     turn_deg: float = 0.0,
+    lidar_points: Optional[Sequence[Sequence[float]]] = None,
 ) -> Optional[Tuple[float, float]]:
     """Return a robot-frame point that the footprint would sweep, or None.
 
     Turn-in-place checks the commanded heading change in 5 degree steps.
-    An arc checks a short forward curve. Straight driving is left to the corridor.
+    An arc checks a short curve. Straight driving is left to the corridor.
     """
-    if not points:
+    if not points and not lidar_points:
         return None
     spin = (s9 * s10) > 0 and (abs(s9) + abs(s10)) > 40
     arc = (s9 * s10) < 0 and abs(abs(s9) - abs(s10)) > 80
@@ -4386,40 +4452,87 @@ def footprint_sweep_hit(
         return None
     samples = []
     if spin:
-        delta = float(turn_deg)
-        if abs(delta) < 8.0:
-            # Both wheels negative = clockwise = negative yaw.
-            sign = -1.0 if s9 < 0 else 1.0
-            delta = sign * 90.0
+        sign = -1.0 if s9 < 0 else 1.0
+        delta = abs(float(turn_deg or 0.0))
+        if delta < 8.0:
+            delta = 90.0
+        delta = sign * min(delta, 180.0)
         steps = max(1, int(math.ceil(abs(delta) / 5.0)))
-        for i in range(steps + 1):
+        for i in range(1, steps + 1):
             samples.append((0.0, 0.0, math.radians(delta * i / steps)))
     else:
-        # Forward arc. Positive (s9+s10) is counter-clockwise on this base.
+        # Positive (s9+s10) is counter-clockwise on this base.
         yaw_cmd = (float(s9) + float(s10)) / 2.0
-        dist = 0.45
-        steps = 6
-        for i in range(steps + 1):
+        linear = (-float(s9) + float(s10)) / 2.0
+        dist = 0.45 if linear >= 0.0 else -0.15
+        total_yaw = math.radians(yaw_cmd / 700.0 * 35.0)
+        steps = 9
+        for i in range(1, steps + 1):
             frac = i / float(steps)
-            samples.append((dist * frac, 0.0, math.radians(yaw_cmd / 700.0 * 35.0 * frac)))
-    for px, py, yaw in samples:
-        c, sn = math.cos(-yaw), math.sin(-yaw)
-        for p in points:
+            yaw = total_yaw * frac
+            length = dist * frac
+            if abs(yaw) > 1e-6:
+                px = length * math.sin(yaw) / yaw
+                py = length * (1.0 - math.cos(yaw)) / yaw
+            else:
+                px, py = length, 0.0
+            samples.append((px, py, yaw))
+
+    candidates = []
+    for source, seq in (("depth", points or []), ("lidar", lidar_points or [])):
+        for p in seq:
             try:
                 x, y = float(p[0]), float(p[1])
             except Exception:
                 continue
+            if not (math.isfinite(x) and math.isfinite(y)):
+                continue
+            r = math.hypot(x, y)
+            if source == "lidar" and r < SWEEP_LIDAR_INNER_RADIUS_M:
+                continue
+            if spin and r > SWEEP_OUTER_RADIUS_M + 1e-9:
+                continue
+            if arc and r > SWEEP_OUTER_RADIUS_M + 0.50:
+                continue
+            candidates.append((x, y, source))
+
+    hits = []
+    for x, y, source in candidates:
+        initial = _sweep_clearance(x, y)
+        if initial <= 0.0:
+            hits.append((0.0, x, y))
+            continue
+        # An arc swings both ends of the base: keep the full side clearance
+        # around a low obstacle already beside the wheels.
+        if arc and initial <= SWEEP_MARGIN_M and SWEEP_REAR_M <= x <= SWEEP_FRONT_M:
+            hits.append((initial, x, y))
+            continue
+        for px, py, yaw in samples:
+            c, sn = math.cos(yaw), math.sin(yaw)
             dx, dy = x - px, y - py
-            xr = c * dx - sn * dy
-            yr = sn * dx + c * dy
-            if _point_in_swept_footprint(xr, yr):
-                return (round(x, 3), round(y, 3))
-    return None
+            xr = c * dx + sn * dy
+            yr = -sn * dx + c * dy
+            clearance = _sweep_clearance(xr, yr)
+            if clearance <= SWEEP_MARGIN_M + 1e-9:
+                # Moving farther away from an obstacle already inside the margin
+                # is allowed, unless the physical base itself would touch it.
+                if clearance < initial - 1e-6 or clearance <= 0.0:
+                    hits.append((clearance, x, y))
+                    break
+    if not hits:
+        return None
+    hits.sort(key=lambda h: (round(_sweep_clearance(h[1], h[2]), 4), h[0]))
+    return (round(hits[0][1], 3), round(hits[0][2], 3))
 
 
 def depth_points_from_live(cam_live: Any) -> List[Tuple[float, float]]:
-    guard = getattr(cam_live, "guard", None) if cam_live is not None else None
-    mem = getattr(guard, "_depth_memory", None) if guard is not None else None
+    if cam_live is None:
+        return []
+    # LiveFloorGuard stores its depth memory directly; older wrappers use .guard.
+    mem = getattr(cam_live, "_depth_memory", None)
+    if mem is None:
+        guard = getattr(cam_live, "guard", None)
+        mem = getattr(guard, "_depth_memory", None) if guard is not None else None
     if mem is None or not hasattr(mem, "robot_points"):
         return []
     try:
@@ -4429,21 +4542,482 @@ def depth_points_from_live(cam_live: Any) -> List[Tuple[float, float]]:
 
 
 def lidar_points_robot(polar_pts: Optional[Sequence[Sequence[float]]]) -> List[Tuple[float, float]]:
+    """LiDAR points in the rotation annulus, at the LiDAR mounting plane."""
+    return [
+        (x, y) for x, y in _sweep_lidar_all(polar_pts)
+        if SWEEP_LIDAR_INNER_RADIUS_M <= math.hypot(x, y) <= SWEEP_OUTER_RADIUS_M + 1e-9
+    ]
+
+
+def sweep_straight_check(
+    lidar_scan: Optional[Sequence[Sequence[float]]],
+    depth_points: Sequence[Sequence[float]],
+    direction: str,
+    distance_m: float,
+    camera_blocked: bool = False,
+) -> Dict[str, Any]:
+    """Check a straight escape against LiDAR and, going forward, depth obstacles."""
+    if not lidar_scan:
+        return {"clear": False, "reason": "lidar_unavailable", "obstacle": None}
+    forward = direction == "forward"
+    if forward and camera_blocked:
+        return {"clear": False, "reason": "camera_obstacle", "obstacle": None}
+    sign = 1.0 if forward else -1.0
+    leading = SWEEP_FRONT_M if forward else -SWEEP_REAR_M
+    trailing = SWEEP_REAR_M if forward else -SWEEP_FRONT_M
+    sources = [("lidar", _sweep_lidar_all(lidar_scan)),
+               ("depth", list(depth_points or []))]
+    nearest = None
+    for source, pts in sources:
+        for p in pts:
+            try:
+                x, y = float(p[0]), float(p[1])
+            except Exception:
+                continue
+            if not (math.isfinite(x) and math.isfinite(y)):
+                continue
+            u = sign * x
+            # Leave 3 cm lateral clearance while allowing straight motion alongside
+            # a shelf or past a shoe that is outside the wheel track.
+            if abs(y) > SWEEP_HALF_WIDTH_M + 0.03:
+                continue
+            if u < trailing:
+                continue
+            if u <= leading + distance_m + SWEEP_MARGIN_M:
+                gap = u - leading
+                if nearest is None or abs(gap) < abs(nearest[0]):
+                    nearest = (gap, x, y, source)
+    if nearest is not None:
+        return {"clear": False, "reason": nearest[3] + "_obstacle",
+                "obstacle": [round(nearest[1], 3), round(nearest[2], 3)]}
+    return {"clear": True, "reason": None, "obstacle": None}
+
+
+def _sweep_shift(points: Sequence[Sequence[float]], displacement: float) -> List[Tuple[float, float]]:
     out = []
-    for p in polar_pts or []:
+    for p in points or []:
         try:
-            ang = math.radians(float(p[0]))
-            d = float(p[1])
+            out.append((float(p[0]) - displacement, float(p[1])))
         except Exception:
             continue
-        if not (math.isfinite(ang) and math.isfinite(d)):
-            continue
-        if d < CORRIDOR_SELF_MIN_RANGE_M or d > 2.5:
-            continue
-        if is_lidar_self_hit(float(p[0]), d):
-            continue
-        out.append((d * math.cos(ang), d * math.sin(ang)))
     return out
+
+
+def plan_sweep_escape(
+    lidar_scan: Optional[Sequence[Sequence[float]]],
+    depth_points: Sequence[Sequence[float]],
+    s9: float,
+    s10: float,
+    turn_deg: float = 0.0,
+    home_departure: bool = False,
+    departure_robot: Optional[Sequence[float]] = None,
+    camera_forward_blocked: bool = False,
+    max_distance_m: float = SWEEP_ESCAPE_MAX_M,
+) -> Dict[str, Any]:
+    """Pure analysis: choose turn, straight forward, straight reverse, or abort."""
+    lidar_turn = lidar_points_robot(lidar_scan)
+    depth = list(depth_points or [])
+    hit = footprint_sweep_hit(depth, s9, s10, turn_deg=turn_deg, lidar_points=lidar_turn)
+    cfg = _sweep_lidar_config()
+    result: Dict[str, Any] = {
+        "action": "turn",
+        "hit_xy_robot": list(hit) if hit is not None else None,
+        "corner_radius_m": round(SWEEP_CORNER_RADIUS_M, 3),
+        "outer_radius_m": round(SWEEP_OUTER_RADIUS_M, 3),
+        "lidar_mount_height_m": cfg.get("mount_height_m"),
+        "lidar_points_in_annulus": len(lidar_turn),
+        "home_departure": bool(home_departure),
+    }
+    if departure_robot is not None:
+        result["home_departure_robot"] = [round(float(departure_robot[0]), 3), round(float(departure_robot[1]), 3)]
+    if hit is None and not home_departure:
+        return result
+
+    limit = max(0.0, min(SWEEP_ESCAPE_MAX_M, float(max_distance_m)))
+    directions: Dict[str, Any] = {}
+    for direction in ("forward", "backward"):
+        sign = 1.0 if direction == "forward" else -1.0
+        info: Dict[str, Any] = {"clear": False, "distance_m": None}
+        for i in range(1, 5):
+            d = round(SWEEP_ESCAPE_STEP_M * i, 3)
+            if d > limit + 1e-6:
+                break
+            straight = sweep_straight_check(
+                lidar_scan, depth, direction, d,
+                camera_blocked=camera_forward_blocked if direction == "forward" else False,
+            )
+            if not straight["clear"]:
+                info["blocked_reason"] = straight["reason"]
+                info["obstacle"] = straight["obstacle"]
+                break
+            info["clear"] = True
+            displacement = sign * d
+            after = footprint_sweep_hit(
+                _sweep_shift(depth, displacement), s9, s10, turn_deg=turn_deg,
+                lidar_points=[
+                    p for p in _sweep_shift(_sweep_lidar_all(lidar_scan), displacement)
+                    if SWEEP_LIDAR_INNER_RADIUS_M <= math.hypot(p[0], p[1]) <= SWEEP_OUTER_RADIUS_M + 1e-9
+                ],
+            )
+            if after is None:
+                info["distance_m"] = d
+                break
+        directions[direction] = info
+    result["forward"] = directions["forward"]
+    result["backward"] = directions["backward"]
+    for direction in ("forward", "backward"):
+        d = directions[direction]["distance_m"]
+        if d is not None:
+            result["action"] = direction
+            result["distance_m"] = d
+            result["sequence"] = [direction, "turn"]
+            return result
+    if hit is None:
+        # An optional home departure must not prevent an otherwise clear turn.
+        return result
+    result["action"] = "abort"
+    result["reason_de"] = side_sweep_reason_de(hit, result)
+    return result
+
+
+def side_sweep_reason_de(hit: Optional[Sequence[float]], details: Optional[Dict[str, Any]] = None) -> str:
+    def cm(v: float) -> str:
+        return "%d cm" % int(round(max(0.0, v) * 100.0))
+
+    if hit is None:
+        where = "Die Sensoren liefern keinen sicheren Weg zum Drehen."
+    else:
+        x, y = float(hit[0]), float(hit[1])
+        lateral = _sweep_clearance(x, y)
+        if abs(y) > SWEEP_HALF_WIDTH_M and SWEEP_REAR_M <= x <= SWEEP_FRONT_M:
+            side = "links" if y > 0 else "rechts"
+        elif x < SWEEP_REAR_M:
+            side = "hinten"
+            if y > SWEEP_HALF_WIDTH_M:
+                side = "hinten links"
+            elif y < -SWEEP_HALF_WIDTH_M:
+                side = "hinten rechts"
+        elif x > SWEEP_FRONT_M:
+            side = "vorne"
+            if y > SWEEP_HALF_WIDTH_M:
+                side = "vorne links"
+            elif y < -SWEEP_HALF_WIDTH_M:
+                side = "vorne rechts"
+        else:
+            side = "links" if y > 0.05 else ("rechts" if y < -0.05 else ("vorne" if x >= 0 else "hinten"))
+        where = (
+            f"E.T. kann sich nicht drehen: {side} ist ein Hindernis "
+            f"{cm(lateral)} vom Fahrgestell entfernt "
+            f"({cm(math.hypot(x, y))} von der Radachse)."
+        )
+    extra = []
+    details = details or {}
+    for key, label in (("forward", "vorne"), ("backward", "hinten")):
+        info = details.get(key)
+        if not isinstance(info, dict) or info.get("distance_m") is not None:
+            continue
+        reason = info.get("blocked_reason")
+        obs = info.get("obstacle")
+        if reason == "lidar_unavailable":
+            extra.append(f"{label}: keine aktuellen LiDAR-Daten")
+        elif obs:
+            extra.append(f"{label} blockiert nach {cm(_sweep_clearance(float(obs[0]), float(obs[1])))}")
+        elif reason == "camera_obstacle":
+            extra.append(f"{label}: die Kamera sieht ein Hindernis")
+        elif info.get("clear"):
+            extra.append(f"{label}: auch nach maximal 60 cm nicht genug Platz zum Drehen")
+    suffix = (" " + "; ".join(extra) + ".") if extra else ""
+    return where + " Kein sicherer Ausweg geradeaus oder rückwärts." + suffix + " Ich habe angehalten."
+
+
+def _sweep_lidar_progress(reference: Sequence[Sequence[float]], current: Sequence[Sequence[float]],
+                          direction: str) -> Optional[float]:
+    """Estimate straight travel by aligning two LiDAR scans; None if unreliable."""
+    ref = _sweep_lidar_all(reference)
+    cur = _sweep_lidar_all(current)
+    if len(ref) < 30 or len(cur) < 30:
+        return None
+    ref = [p for p in ref if math.hypot(p[0], p[1]) < 2.4]
+    cur = [p for p in cur if math.hypot(p[0], p[1]) < 2.4]
+    if len(ref) < 30 or len(cur) < 30:
+        return None
+    cell = 0.08
+    grid: Dict[Tuple[int, int], List[Tuple[float, float]]] = {}
+    for p in ref:
+        grid.setdefault((int(math.floor(p[0] / cell)), int(math.floor(p[1] / cell))), []).append(p)
+    stride = max(1, len(cur) // 70)
+    cur = cur[::stride]
+    sign = 1.0 if direction == "forward" else -1.0
+    best = None
+    for i in range(0, 36):
+        d = i * 0.01
+        cost = 0.0
+        for x, y in cur:
+            wx = x + sign * d
+            gx, gy = int(math.floor(wx / cell)), int(math.floor(y / cell))
+            nearest = 0.08 ** 2
+            for ix in (gx - 1, gx, gx + 1):
+                for iy in (gy - 1, gy, gy + 1):
+                    for rx, ry in grid.get((ix, iy), ()):
+                        q = (wx - rx) ** 2 + (y - ry) ** 2
+                        if q < nearest:
+                            nearest = q
+            cost += math.sqrt(nearest)
+        cost /= len(cur)
+        if best is None or cost < best[0] - 1e-6:
+            best = (cost, d)
+    if best is None or best[0] > 0.035:
+        return None
+    return best[1]
+
+
+def execute_sweep_escape(
+    plan: Dict[str, Any],
+    *,
+    read_scan: Callable[[], Any],
+    read_depth: Callable[[], Any],
+    set_wheels: Callable[[int, int], None],
+    integrate: Callable[[], float],
+    clock: Callable[[], float],
+    sleep: Callable[[float], None],
+    motion: Callable[[int, int], None],
+    turn_command: Callable[[], Tuple[float, float, float]],
+    abort: Optional[Callable[[], bool]] = None,
+    camera: Optional[Callable[[], bool]] = None,
+    guard: Optional[Callable[[str], Dict[str, Any]]] = None,
+    health: Optional[Callable[[int, int], Optional[Dict[str, Any]]]] = None,
+    timed_out: Optional[Callable[[], bool]] = None,
+) -> Dict[str, Any]:
+    """Execute a planned escape in small, sensor-checked straight steps."""
+    direction = plan["action"]
+    total = 0.0
+    steps = []
+    last_hit = plan.get("hit_xy_robot")
+    current_plan = plan
+
+    def stop() -> None:
+        try:
+            set_wheels(0, 0)
+        finally:
+            motion(0, 0)
+
+    def result(status: str, **kw: Any) -> Dict[str, Any]:
+        out = {"status": status, "direction": direction, "moved_m": round(total, 3), "steps": steps}
+        out.update(kw)
+        return out
+
+    def blocked(hit: Any, details: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        chosen = list(hit) if hit is not None else (list(last_hit) if last_hit is not None else None)
+        return result("blocked", hit_xy_robot=chosen, reason_de=side_sweep_reason_de(chosen, details))
+
+    tried = {direction}
+    try:
+        while total < SWEEP_ESCAPE_MAX_M - 0.005:
+            if abort is not None and abort():
+                return result("abort", stopped_by="et_stop")
+            if timed_out is not None and timed_out():
+                return result("abort", stopped_by="wall_timeout")
+            sign = 1 if direction == "forward" else -1
+            remaining = SWEEP_ESCAPE_MAX_M - total
+            step_len = min(SWEEP_ESCAPE_STEP_M, remaining)
+
+            scan = read_scan()
+            cam_blocked = bool(camera()) if (camera is not None and direction == "forward") else False
+            depth = read_depth()
+            straight = sweep_straight_check(scan, depth, direction, step_len, camera_blocked=cam_blocked)
+            guard_bad = False
+            if guard is not None:
+                try:
+                    g = guard(direction)
+                    guard_bad = g.get("state") != "clear"
+                except Exception:
+                    guard_bad = True
+            if not straight["clear"] or guard_bad:
+                integrate()
+                stop()
+                a, b, angle = turn_command()
+                hit = footprint_sweep_hit(depth, a, b, turn_deg=angle, lidar_points=lidar_points_robot(scan)) if scan else last_hit
+                if scan and hit is None:
+                    return result("clear")
+                # Try the other direction only if the current one became blocked.
+                other = "backward" if direction == "forward" else "forward"
+                alt = plan_sweep_escape(
+                    scan, depth, a, b, turn_deg=angle,
+                    camera_forward_blocked=cam_blocked,
+                    max_distance_m=SWEEP_ESCAPE_MAX_M - total,
+                )
+                if alt.get("action") == other and other not in tried:
+                    direction = other
+                    tried.add(other)
+                    continue
+                return blocked(hit, alt)
+
+            moved = 0.0
+            reference_scan = scan
+            step_start = clock()
+            integrate()
+            poll = 0.05
+            last_sensor = step_start
+            interrupted = False
+            while moved < step_len - 1e-4:
+                if abort is not None and abort():
+                    return result("abort", stopped_by="et_stop")
+                if timed_out is not None and timed_out():
+                    return result("abort", stopped_by="wall_timeout")
+                elapsed = clock() - step_start
+                if elapsed > 12.0:
+                    integrate()
+                    stop()
+                    return blocked(last_hit, current_plan)
+                speed = int(round(SWEEP_ESCAPE_SPEED * min(1.0, max(0.55, 0.55 + elapsed / 0.5 * 0.45))))
+                w9, w10 = (-speed, speed) if sign > 0 else (speed, -speed)
+                set_wheels(w9, w10)
+                motion(w9, w10)
+                sleep(poll)
+                ds = abs(float(integrate()))
+                moved += ds
+                total += ds
+                if health is not None:
+                    fault = health(w9, w10)
+                    if fault:
+                        return result("abort", stopped_by="wheel_health_stop", wheel_fault=fault)
+                if clock() - last_sensor >= 0.15:
+                    last_sensor = clock()
+                    scan = read_scan()
+                    if scan:
+                        measured = _sweep_lidar_progress(reference_scan, scan, direction)
+                        if measured is not None and measured > moved + 0.01:
+                            total += measured - moved
+                            moved = measured
+                    depth = read_depth()
+                    ahead = max(0.0, step_len - moved)
+                    chk = sweep_straight_check(scan, depth, direction, min(ahead, step_len), camera_blocked=False)
+                    if guard is not None:
+                        try:
+                            g = guard(direction)
+                            if g.get("state") != "clear":
+                                chk = {"clear": False, "reason": "lidar_guard", "obstacle": None}
+                        except Exception:
+                            chk = {"clear": False, "reason": "lidar_unavailable", "obstacle": None}
+                    if not chk["clear"]:
+                        interrupted = True
+                        break
+            stop()
+            steps.append({"direction": direction, "moved_m": round(moved, 3)})
+
+            scan = read_scan()
+            cam_blocked = bool(camera()) if camera is not None else False
+            depth = read_depth()
+            if not scan:
+                return blocked(last_hit, {"forward": {"clear": False, "reason": "lidar_unavailable"}})
+            a, b, angle = turn_command()
+            hit = footprint_sweep_hit(depth, a, b, turn_deg=angle, lidar_points=lidar_points_robot(scan))
+            if hit is None:
+                return result("clear")
+            last_hit = list(hit)
+            remaining = SWEEP_ESCAPE_MAX_M - total
+            current_plan = plan_sweep_escape(
+                scan, depth, a, b, turn_deg=angle,
+                camera_forward_blocked=cam_blocked,
+                max_distance_m=max(0.0, remaining),
+            )
+            if interrupted:
+                other = "backward" if direction == "forward" else "forward"
+                if current_plan.get("action") in (direction, other) and (
+                    current_plan.get("action") == direction or other not in tried
+                ):
+                    direction = current_plan["action"]
+                    tried.add(direction)
+                    continue
+                return blocked(hit, current_plan)
+            # Continue in the current direction while it still leads to a clear turn.
+            same = current_plan.get(direction, {})
+            if same.get("distance_m") is None:
+                alt_action = current_plan.get("action")
+                if alt_action in ("forward", "backward") and alt_action not in tried:
+                    direction = alt_action
+                    tried.add(direction)
+                else:
+                    return blocked(hit, current_plan)
+        return blocked(last_hit, current_plan)
+    finally:
+        try:
+            set_wheels(0, 0)
+        finally:
+            motion(0, 0)
+
+
+def stationary_sweep_analysis(
+    destination: str = "vor_kueche",
+    lidar_url: str = DEFAULT_LIDAR_API_URL,
+    map_graph_path: str = DEFAULT_MAP_GRAPH_PATH,
+    floor_map_path: str = DEFAULT_FLOOR_MAP_PATH,
+    pose: Optional[Sequence[float]] = None,
+) -> Dict[str, Any]:
+    """Read-only analysis of leaving the current position. Never commands motors."""
+    scan_data = fetch_lidar_scan(url=lidar_url, timeout_s=1.0)
+    scan = scan_data.get("points") or []
+    with open(map_graph_path, "r", encoding="utf-8") as fh:
+        graph = json.load(fh)
+    wps = graph.get("waypoints") or {}
+    name = resolve_waypoint_name(destination, wps)
+    if name not in wps:
+        raise ValueError("Unknown waypoint: %s" % destination)
+    gp = wps[name].get("pose") or {}
+    goal = (float(gp.get("x_m", 0.0)), float(gp.get("y_m", 0.0)))
+    if pose is None:
+        saved = load_last_pose()
+        if saved is None:
+            raise ValueError("No saved pose")
+        pose = (float(saved["x_m"]), float(saved["y_m"]), float(saved["yaw_deg"]))
+    rx, ry, yaw = [float(v) for v in pose]
+    fm = FloorMap.load(floor_map_path)
+    dep = None
+    target = goal
+    if fm is not None:
+        dep = compute_home_departure_waypoint(fm, (rx, ry), goal)
+        plan = plan_path_astar(fm, (rx, ry), goal)
+        if plan.get("ok") and len(plan.get("waypoints") or []) > 1:
+            w = plan["waypoints"][1]
+            target = (float(w["x_m"]), float(w["y_m"]))
+    _, bearing, _ = compute_goal_deltas(rx, ry, yaw, target[0], target[1], yaw)
+    sign = 1.0 if bearing >= 0 else -1.0
+    s9 = s10 = sign * DRIVE_SPEED_TURN
+
+    depth = []
+    depth_info: Dict[str, Any] = {"available": False}
+    try:
+        import et_realsense
+        import et_depth_corridor
+        cfg = et_realsense.load_camera_config()
+        latest, legacy = et_depth_corridor.fetch(cfg)
+        if latest is not None:
+            analysis = et_depth_corridor.analyze(latest, cfg)
+            depth = [(o[0], o[1]) for o in analysis.get("obstacles", [])]
+            depth_info = {"available": True, "obstacles": len(depth), "seq": latest.get("seq")}
+        elif legacy is not None:
+            depth_info = {"available": False, "legacy": True}
+    except Exception as exc:
+        depth_info = {"available": False, "error": str(exc)}
+
+    dep_robot = None
+    if dep is not None:
+        _, db, _ = compute_goal_deltas(rx, ry, yaw, dep[0], dep[1], yaw)
+        dd = math.hypot(dep[0] - rx, dep[1] - ry)
+        dep_robot = (dd * math.cos(math.radians(db)), dd * math.sin(math.radians(db)))
+    at_home = math.hypot(rx, ry) <= HOME_DEPARTURE_RADIUS_M
+    result = plan_sweep_escape(scan, depth, s9, s10, turn_deg=bearing,
+                               home_departure=at_home, departure_robot=dep_robot)
+    result.update({
+        "stationary": True,
+        "destination": name,
+        "pose": [rx, ry, yaw],
+        "bearing_deg": round(bearing, 2),
+        "depth": depth_info,
+        "forward_escape_possible": (result.get("forward") or {}).get("distance_m") is not None,
+        "home_departure_xy": list(dep) if dep is not None else None,
+    })
+    return result
 
 
 def footprint_corridor_check_marker_escape() -> None:
@@ -6063,6 +6637,13 @@ def go_to_waypoint_continuous(
                 trace.append({"tick": 0, "action": "near_wall_escape", "escape": escape_info})
                 _sleep(0.2)
 
+        sweep_state: Dict[str, Any] = {
+            "home_pending": (not is_home_goal and math.hypot(rx0, ry0) <= HOME_DEPARTURE_RADIUS_M),
+            "count": 0,
+            "last_xy": None,
+        }
+        sweep_escapes: List[Dict[str, Any]] = []
+        sweep_reason_de: Optional[str] = None
         spin_accum_deg = 0.0
         spin_prev_yaw: Optional[float] = None
         spin_anchor: Optional[Tuple[float, float]] = None
@@ -6643,6 +7224,12 @@ def go_to_waypoint_continuous(
                 s9, s10 = ramped[0], ramped[1]
             ramp_prev[0], ramp_prev[1] = s9, s10
             sweep_pts = depth_points_from_live(cam_live)
+            if sweep_state["home_pending"] and math.hypot(rx - rx0, ry - ry0) >= SWEEP_ESCAPE_STEP_M:
+                sweep_state["home_pending"] = False
+            sweep_active = (s9 != 0 or s10 != 0) and (
+                (s9 * s10 > 0 and abs(s9) + abs(s10) > 40)
+                or (s9 * s10 < 0 and abs(abs(s9) - abs(s10)) > 80)
+            )
             if guard_dir == "turn" or (s9 * s10 < 0 and abs(abs(s9) - abs(s10)) > 80):
                 try:
                     scan_pts = None
@@ -6650,20 +7237,215 @@ def go_to_waypoint_continuous(
                         scan_pts = corridor_scan_fn()
                     elif _LAST_LIVE_SCAN.get("points"):
                         scan_pts = _LAST_LIVE_SCAN.get("points")
-                    sweep_pts = list(sweep_pts) + lidar_points_robot(scan_pts)
+                    sweep_lidar = lidar_points_robot(scan_pts)
                 except Exception:
-                    pass
-                hit = footprint_sweep_hit(sweep_pts, s9, s10, turn_deg=float(bearing) if guard_dir == "turn" else 0.0)
-                if hit is not None:
+                    scan_pts = None
+                    sweep_lidar = []
+                if ctrl_mode in ("align_yaw", "turn_before_dock"):
+                    sweep_turn = float(yaw_err)
+                elif ctrl_mode == "spin_back_dock":
+                    sweep_turn = float(normalize_deg(float(bearing) - 180.0))
+                elif guard_dir == "turn":
+                    sweep_turn = float(bearing)
+                else:
+                    sweep_turn = 0.0
+                hit = footprint_sweep_hit(sweep_pts, s9, s10, turn_deg=sweep_turn, lidar_points=sweep_lidar)
+                sweep_home = bool(sweep_state["home_pending"] and sweep_active)
+                if hit is not None or sweep_home:
+                    _odom_integrate()
                     try:
                         set_wheels_fn(0, 0)
                     except Exception:
                         pass
-                    stopped_by = "side_sweep_obstacle"
-                    trace.append({"tick": ticks_executed, "action": "side_sweep_obstacle",
-                                  "guard_dir": guard_dir, "hit_xy_robot": [hit[0], hit[1]],
-                                  "wheel_speeds": [s9, s10]})
-                    break
+                    odom_cmd[0], odom_cmd[1] = 0, 0
+                    ramp_prev[0], ramp_prev[1] = 0, 0
+
+                    def _sw_motion(a: int, b: int) -> None:
+                        if cam_live is not None:
+                            try:
+                                if hasattr(cam_live, "note_motion"):
+                                    cam_live.note_motion(odom_cmd[0], odom_cmd[1])
+                                if hasattr(cam_live, "set_applied_motion"):
+                                    cam_live.set_applied_motion(a, b)
+                            except Exception:
+                                pass
+
+                    _sw_motion(0, 0)
+                    sw_accum = [0.0]
+
+                    def _sw_read_scan() -> Any:
+                        try:
+                            if corridor_scan_fn is not None:
+                                return corridor_scan_fn()
+                            if _real_robot:
+                                return fetch_lidar_scan(url=lidar_url, timeout_s=0.5).get("points")
+                            return _LAST_LIVE_SCAN.get("points")
+                        except Exception:
+                            return None
+
+                    def _sw_integrate() -> float:
+                        before = odom_pred
+                        prev_t = odom_cmd_t[0]
+                        prev9, prev10 = odom_cmd[0], odom_cmd[1]
+                        _odom_integrate()
+                        after = odom_pred
+                        d = 0.0
+                        if before is not None and after is not None:
+                            d = math.hypot(after[0] - before[0], after[1] - before[1])
+                        # The escape must never exceed its limit if encoder-based or
+                        # time-based odometry uses the older, slower speed calibration.
+                        if (prev9 != 0 or prev10 != 0) and last_odom_source[0] != "encoder":
+                            dt = max(0.0, min(1.0, odom_cmd_t[0] - prev_t))
+                            linear = abs((-float(prev9) + float(prev10)) / 2.0)
+                            d = max(d, dt * linear / 600.0 * SWEEP_ESCAPE_MPS_AT_600)
+                        return d
+
+                    def _sw_set(a: int, b: int) -> None:
+                        sw_accum[0] += _sw_integrate()
+                        set_wheels_fn(a, b)
+                        odom_cmd[0], odom_cmd[1] = a, b
+
+                    def _sw_distance() -> float:
+                        d = sw_accum[0] + _sw_integrate()
+                        sw_accum[0] = 0.0
+                        return d
+
+                    def _sw_camera() -> bool:
+                        if cam_live is None:
+                            return False
+                        try:
+                            dec = cam_live.decide("forward", near_home=False,
+                                                  goal_dist_m=math.hypot(final_goal_x - rx, final_goal_y - ry))
+                        except Exception:
+                            return True
+                        return bool(isinstance(dec, dict) and dec.get("action") == "stop")
+
+                    sw_original = (s9, s10, sweep_turn, ctrl_mode)
+                    sw_target = (
+                        (float(sub_waypoints[sub_idx]["x_m"]), float(sub_waypoints[sub_idx]["y_m"]))
+                        if sub_waypoints else (final_goal_x, final_goal_y)
+                    )
+
+                    def _sw_turn_command() -> Tuple[float, float, float]:
+                        a0, b0, angle0, mode0 = sw_original
+                        pose = odom_pred if odom_pred is not None else (rx, ry, ryaw)
+                        if mode0 in ("align_yaw", "turn_before_dock"):
+                            angle = normalize_deg(final_goal_yaw - pose[2])
+                        else:
+                            _, angle, _ = compute_goal_deltas(pose[0], pose[1], pose[2],
+                                                              sw_target[0], sw_target[1], final_goal_yaw)
+                            if mode0 == "spin_back_dock":
+                                angle = normalize_deg(angle - 180.0)
+                        if a0 * b0 < 0:
+                            # Preserve the original arc when only a gentle curve is needed.
+                            if abs(angle) <= 35.0 and mode0 == "cruise":
+                                return float(a0), float(b0), 0.0
+                        if abs(angle) < 8.0:
+                            return 0.0, 0.0, 0.0
+                        sgn = 1.0 if angle > 0 else -1.0
+                        return sgn * DRIVE_SPEED_TURN, sgn * DRIVE_SPEED_TURN, float(angle)
+
+                    sw_scan = _sw_read_scan()
+                    sw_cam_blocked = _sw_camera()
+                    sw_depth = depth_points_from_live(cam_live)
+                    dep_robot = None
+                    if sweep_home:
+                        dep_world = None
+                        try:
+                            if isinstance(astar_plan_info, dict):
+                                dep_world = astar_plan_info.get("home_departure_xy")
+                            if dep_world is None and has_floor_map and fm is not None:
+                                dep_world = compute_home_departure_waypoint(
+                                    fm, (rx, ry), (final_goal_x, final_goal_y))
+                        except Exception:
+                            dep_world = None
+                        if dep_world is not None:
+                            _, dep_bearing, _ = compute_goal_deltas(
+                                rx, ry, ryaw, float(dep_world[0]), float(dep_world[1]), ryaw)
+                            dep_d = math.hypot(float(dep_world[0]) - rx, float(dep_world[1]) - ry)
+                            dep_robot = (dep_d * math.cos(math.radians(dep_bearing)),
+                                         dep_d * math.sin(math.radians(dep_bearing)))
+
+                    sw_plan = plan_sweep_escape(
+                        sw_scan, sw_depth, s9, s10, turn_deg=sweep_turn,
+                        home_departure=sweep_home, departure_robot=dep_robot,
+                        camera_forward_blocked=sw_cam_blocked,
+                    )
+                    if sweep_home:
+                        sweep_state["home_pending"] = False
+                    # The original arc/turn may have become blocked only after refreshing depth.
+                    if sw_plan.get("action") in ("forward", "backward"):
+                        last_sw = sweep_state.get("last_xy")
+                        if last_sw is not None and math.hypot(rx - last_sw[0], ry - last_sw[1]) > 1.0:
+                            sweep_state["count"] = 0
+                        if sweep_state["count"] >= 3:
+                            sw_hit = sw_plan.get("hit_xy_robot") or (list(hit) if hit is not None else None)
+                            if sw_hit is not None:
+                                sw_plan = dict(sw_plan, action="abort",
+                                               reason_de=side_sweep_reason_de(sw_hit))
+                            else:
+                                sw_plan = dict(sw_plan, action="turn")
+
+                    sw_result = None
+                    if sw_plan.get("action") in ("forward", "backward"):
+                        trace.append({
+                            "tick": ticks_executed, "action": "side_sweep_escape_start",
+                            "direction": sw_plan["action"], "planned_m": sw_plan["distance_m"],
+                            "home_departure": sweep_home,
+                            "home_departure_robot": sw_plan.get("home_departure_robot"),
+                            "hit_xy_robot": sw_plan.get("hit_xy_robot"),
+                        })
+                        _publish_home_dock_clearance(None)
+                        sw_result = execute_sweep_escape(
+                            sw_plan,
+                            read_scan=_sw_read_scan,
+                            read_depth=lambda: depth_points_from_live(cam_live),
+                            set_wheels=_sw_set,
+                            integrate=_sw_distance,
+                            clock=_clock,
+                            sleep=_sleep,
+                            motion=_sw_motion,
+                            turn_command=_sw_turn_command,
+                            abort=abort_check,
+                            camera=_sw_camera,
+                            guard=lidar_guard_fn,
+                            health=lambda a, b: wheel_health.poll(_clock(), a, b),
+                            timed_out=lambda: _clock() - t0 >= wall_timeout_s,
+                        )
+                        _sw_distance()
+                        ramp_prev[0], ramp_prev[1] = 0, 0
+                        stall_ref = None
+                        locked_turn_sign = 0
+                        sweep_state["count"] += 1
+                        if odom_pred is not None:
+                            sweep_state["last_xy"] = (odom_pred[0], odom_pred[1])
+                            prior_pose = odom_pred
+                            prev_pose = odom_pred
+                            spin_prev_yaw = odom_pred[2]
+                        trace.append({"tick": ticks_executed, "action": "side_sweep_escape_end", **sw_result})
+                        sweep_escapes.append(dict(sw_result))
+                        if sw_result["status"] == "clear":
+                            continue
+                        if sw_result["status"] == "abort":
+                            stopped_by = sw_result.get("stopped_by", "et_stop")
+                            if sw_result.get("wheel_fault"):
+                                wheel_fault = sw_result["wheel_fault"]
+                            break
+
+                    if sw_plan.get("action") == "abort" or (sw_result is not None and sw_result["status"] == "blocked"):
+                        sw_failure = sw_result if sw_result is not None else sw_plan
+                        sw_hit = sw_failure.get("hit_xy_robot")
+                        sweep_reason_de = sw_failure.get("reason_de") or side_sweep_reason_de(sw_hit)
+                        try:
+                            set_wheels_fn(0, 0)
+                        except Exception:
+                            pass
+                        stopped_by = "side_sweep_obstacle"
+                        trace.append({"tick": ticks_executed, "action": "side_sweep_obstacle",
+                                      "guard_dir": guard_dir, "hit_xy_robot": sw_hit,
+                                      "wheel_speeds": [s9, s10], "reason_de": sweep_reason_de,
+                                      "forward": sw_plan.get("forward"), "backward": sw_plan.get("backward")})
+                        break
             set_wheels_fn(s9, s10)
             _odom_integrate()
             odom_cmd[0], odom_cmd[1] = s9, s10
@@ -6849,6 +7631,8 @@ def go_to_waypoint_continuous(
         pass
     if escape_info is not None:
         out["near_wall_escape"] = escape_info
+    if sweep_escapes:
+        out["side_sweep_escapes"] = sweep_escapes
     out["replans_count"] = len(replans)
     out["replans"] = replans
     out["replans_uncounted"] = uncounted_replan_log
@@ -6882,6 +7666,8 @@ def go_to_waypoint_continuous(
     if cam_stop_info is not None:
         out["camera_stop"] = cam_stop_info
         out["reason_de"] = cam_stop_info.get("reason_de")
+    if stopped_by == "side_sweep_obstacle":
+        out["reason_de"] = sweep_reason_de or side_sweep_reason_de(None)
     try:
         out["wheel_health"] = wheel_health.summary()
     except Exception:

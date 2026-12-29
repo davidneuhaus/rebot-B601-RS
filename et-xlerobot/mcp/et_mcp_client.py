@@ -2789,6 +2789,15 @@ class EtMcpExecutor:
                     lidar_url=ET_DRIVE_LIDAR_URL,
                     abort_check=self.abort_event.is_set,
                 )
+                if isinstance(res_nav, dict) and res_nav.get("stopped_by") == "side_sweep_obstacle":
+                    if not res_nav.get("reason_de"):
+                        hit = None
+                        for event in reversed(res_nav.get("trace") or []):
+                            if event.get("action") == "side_sweep_obstacle":
+                                hit = event.get("hit_xy_robot")
+                                break
+                        res_nav["reason_de"] = nav.side_sweep_reason_de(hit)
+                    res_nav["message"] = res_nav["reason_de"]
                 self._audit_nav_result(tool_name, res_nav)
                 if isinstance(res_nav, dict):
                     res_nav["head_drive_pose"] = head_drive_pose
@@ -2836,6 +2845,13 @@ class EtMcpExecutor:
                 "pose_rejected_reason": fp.get("pose_rejected_reason") if isinstance(fp, dict) else None,
                 "odom_fallback_steps": res.get("odom_fallback_steps"),
             }
+            if res.get("stopped_by") == "side_sweep_obstacle":
+                record["reason_de"] = res.get("reason_de")
+            if res.get("side_sweep_escapes"):
+                record["side_sweep_escapes"] = [
+                    {"direction": e.get("direction"), "moved_m": e.get("moved_m"), "status": e.get("status")}
+                    for e in res["side_sweep_escapes"]
+                ]
             with self._audit_lock:
                 with open(self.audit_log_path, "a", encoding="utf-8") as fh:
                     fh.write(json.dumps(record, ensure_ascii=False) + chr(10))
@@ -2868,6 +2884,11 @@ class EtMcpExecutor:
             )
         except ValueError as exc:
             raise SafetyViolation(f"Refused et_localize: {exc}")
+
+    def stationary_sweep_analysis(self, target: str = "vor_kueche") -> Dict[str, Any]:
+        """Check turn clearance and escape options without moving the robot."""
+        nav = self._load_et_nav()
+        return nav.stationary_sweep_analysis(destination=target, lidar_url=ET_DRIVE_LIDAR_URL)
 
     def _tool_go_home(self, args: Dict[str, Any]) -> Dict[str, Any]:
         waypoint = args.get("waypoint", "home")
