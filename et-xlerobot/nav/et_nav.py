@@ -2775,6 +2775,34 @@ class DynamicObstacleLayer:
         self.add_obstacle_world(wx, wy, radius_m=radius_m, now=now, source="camera", record=True)
         return (round(wx, 3), round(wy, 3))
 
+    def add_depth_obstacle(
+        self,
+        rx: float,
+        ry: float,
+        ryaw_deg: float,
+        distance_m: float,
+        lateral_m: Optional[float],
+        now: float,
+        radius_m: float = 0.22,
+    ) -> Tuple[float, float]:
+        """Insert a depth-corridor obstacle using its robot-frame lateral offset.
+
+        distance_m is measured from the front edge of the base, lateral_m is +left.
+        """
+        front = 0.321
+        try:
+            import et_depth_corridor
+            front = float(et_depth_corridor.settings().get("front_offset_m", front))
+        except Exception:
+            pass
+        fwd = max(0.05, float(distance_m)) + front
+        lat = 0.0 if lateral_m is None else float(lateral_m)
+        yaw = math.radians(ryaw_deg)
+        wx = rx + fwd * math.cos(yaw) - lat * math.sin(yaw)
+        wy = ry + fwd * math.sin(yaw) + lat * math.cos(yaw)
+        self.add_obstacle_world(wx, wy, radius_m=radius_m, now=now, source="depth", record=True)
+        return (round(wx, 3), round(wy, 3))
+
     def cluster_for(self, ox: float, oy: float, merge_m: float = DYNAMIC_OBS_CLUSTER_MERGE_M) -> Dict[str, Any]:
         """Return the cluster containing (ox, oy), merging detections within merge_m of any member."""
         best = None
@@ -5784,6 +5812,11 @@ def go_to_waypoint_continuous(
             pass
         ramp_prev[0], ramp_prev[1] = 0, 0
         odom_cmd[0], odom_cmd[1] = 0, 0
+        if cam_live is not None and hasattr(cam_live, "set_applied_motion"):
+            try:
+                cam_live.set_applied_motion(0, 0)
+            except Exception:
+                pass
         _odom_integrate()
         # Cluster accounting: re-detections of the same obstacle (within 0.30 m of an
         # existing cluster member) do not consume the replan budget again, unless E.T.
@@ -5936,6 +5969,11 @@ def go_to_waypoint_continuous(
                 trace.append({"tick": 0, "action": "near_wall_escape", "escape": escape_info})
                 _sleep(0.2)
 
+        spin_accum_deg = 0.0
+        spin_prev_yaw: Optional[float] = None
+        spin_anchor: Optional[Tuple[float, float]] = None
+        spin_limit_deg = 540.0
+
         while True:
             tick_t0 = _clock()
             if abort_check is not None and abort_check():
@@ -6059,6 +6097,36 @@ def go_to_waypoint_continuous(
             last_loc = loc
             rx, ry, ryaw = rx_raw, ry_raw, ryaw_raw
             prev_pose = (rx, ry, ryaw)
+            # Depth memory must follow rotation even while the camera guard is
+            # skipped during turn-in-place. Advance with the last applied command.
+            if cam_live is not None and hasattr(cam_live, "note_motion"):
+                try:
+                    cam_live.note_motion(odom_cmd[0], odom_cmd[1])
+                except Exception:
+                    pass
+            if spin_prev_yaw is None:
+                spin_prev_yaw = ryaw
+                spin_anchor = (rx, ry)
+            else:
+                spin_accum_deg += abs(normalize_deg(ryaw - spin_prev_yaw))
+                spin_prev_yaw = ryaw
+                if spin_anchor is not None and math.hypot(rx - spin_anchor[0], ry - spin_anchor[1]) >= 0.20:
+                    spin_accum_deg = 0.0
+                    spin_anchor = (rx, ry)
+            if spin_accum_deg > spin_limit_deg:
+                stopped_by = "turn_in_place_limit"
+                try:
+                    set_wheels_fn(0, 0)
+                except Exception:
+                    pass
+                trace.append({
+                    "tick": ticks_executed,
+                    "action": "turn_in_place_limit",
+                    "turned_deg": round(spin_accum_deg, 1),
+                    "pose": [round(rx, 3), round(ry, 3), round(ryaw, 2)],
+                    "reason_de": "E.T. hat sich mehr als 540 Grad auf der Stelle gedreht, ohne voranzukommen. Ich habe angehalten.",
+                })
+                break
             prior_pose = prev_pose
             odom_pred = prev_pose
             conf = float(loc.get("confidence", 0.0))
@@ -6371,19 +6439,32 @@ def go_to_waypoint_continuous(
                         set_wheels_fn(0, 0)
                     except Exception:
                         pass
+                    if cam_live is not None and hasattr(cam_live, "set_applied_motion"):
+                        try:
+                            cam_live.set_applied_motion(0, 0)
+                        except Exception:
+                            pass
                     if enable_replanning and dyn_obs is not None and not home_dock_zone:
                         cam_obs_list = cam_stop_info.get("obstacles") or []
                         center_cam = [o for o in cam_obs_list if o.get("lane") == "center"] or cam_obs_list
                         obs_xy_cam: Optional[Tuple[float, float]] = None
                         if center_cam:
                             for co in center_cam[:2]:
-                                obs_xy_cam = dyn_obs.add_camera_obstacle(
-                                    rx, ry, ryaw,
-                                    float(co.get("distance_m") or cam_stop_info.get("nearest_m") or 0.65),
-                                    str(co.get("side") or "center"),
-                                    now_cam,
-                                    center_x=co.get("center_x"),
-                                )
+                                if co.get("kind") == "depth_obstacle" or co.get("lateral_m") is not None:
+                                    obs_xy_cam = dyn_obs.add_depth_obstacle(
+                                        rx, ry, ryaw,
+                                        float(co.get("distance_m") or cam_stop_info.get("nearest_m") or 0.65),
+                                        co.get("lateral_m"),
+                                        now_cam,
+                                    )
+                                else:
+                                    obs_xy_cam = dyn_obs.add_camera_obstacle(
+                                        rx, ry, ryaw,
+                                        float(co.get("distance_m") or cam_stop_info.get("nearest_m") or 0.65),
+                                        str(co.get("side") or "center"),
+                                        now_cam,
+                                        center_x=co.get("center_x"),
+                                    )
                         else:
                             obs_xy_cam = dyn_obs.add_camera_obstacle(
                                 rx, ry, ryaw,
@@ -6447,6 +6528,11 @@ def go_to_waypoint_continuous(
             set_wheels_fn(s9, s10)
             _odom_integrate()
             odom_cmd[0], odom_cmd[1] = s9, s10
+            if cam_live is not None and hasattr(cam_live, "set_applied_motion"):
+                try:
+                    cam_live.set_applied_motion(s9, s10)
+                except Exception:
+                    pass
 
             # HETX-96b: wheel health guard (low rate)
             try:
@@ -6633,6 +6719,23 @@ def go_to_waypoint_continuous(
             for c in dyn_obs.clusters
         ]
     out["no_path"] = bool(replan_no_path)
+    if stopped_by == "turn_in_place_limit":
+        out["reason_de"] = "E.T. hat sich mehr als 540 Grad auf der Stelle gedreht, ohne voranzukommen. Ich habe angehalten."
+    try:
+        log_path = os.path.expanduser("~/et_nav_trace.jsonl")
+        rec = {
+            "t_unix": time.time(),
+            "waypoint": wp_name,
+            "stopped_by": stopped_by,
+            "arrived": arrived,
+            "elapsed_s": out.get("elapsed_s"),
+            "replans_count": len(replans),
+            "trace": trace,
+        }
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
     if dyn_obs is not None:
         out["dynamic_obstacles_count"] = len(dyn_obs.obstacles_log)
     if no_path_reason_de is not None and not out.get("reason_de"):
