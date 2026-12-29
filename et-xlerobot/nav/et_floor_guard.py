@@ -47,6 +47,7 @@ Integration hook for et_nav.py (later, not wired yet):
 import argparse
 import glob as globmod
 import json
+import math
 import os
 import struct
 import subprocess
@@ -119,6 +120,9 @@ DEFAULT_CONFIG = {
     "stop_frames": 2,
     "slow_frames": 2,
     "clear_frames": 3,
+    # D415 / camera mount geometry awareness (populated from ~/.et_camera.json when present)
+    "calibration_uncertain": False,
+    "nearest_visible_floor_m": None,
 }
 
 
@@ -841,6 +845,12 @@ def analyze_rgb(w, h, rgb, config=None, debug_path=None, source=None):
         if signal == "floor_clear":
             signal = "slow"
             result["reason"] = "few_floor_seeds"
+    # Conservative fallback when camera mount pitch leaves a near-field blind spot (e.g. D415 horizontal)
+    if cfg.get("calibration_uncertain"):
+        conf = min(conf, 0.40)
+        if signal == "floor_clear":
+            signal = "slow"
+            result["reason"] = "camera_blind_spot_tilt_needed"
     conf = max(0.05, min(0.98, conf))
     result.update({
         "signal": signal,
@@ -853,6 +863,8 @@ def analyze_rgb(w, h, rgb, config=None, debug_path=None, source=None):
         "floor_model": {"chroma_r": round(ref[0], 3), "chroma_g": round(ref[1], 3),
                         "luma": round(ref[2], 1)},
         "glare_regions_ignored": len(glare_regions),
+        "calibration_uncertain": bool(cfg.get("calibration_uncertain", False)),
+        "nearest_visible_floor_m": cfg.get("nearest_visible_floor_m"),
     })
     if debug_path:
         _write_debug(debug_path, w, h, rgb, G, merged, selfm, result, cfg)
@@ -1050,6 +1062,68 @@ LIVE_VERSION = "floor_guard_live_v1"
 STREAM_DIR = "/tmp/et_cam_stream"
 STREAM_BASE_URL = "http://127.0.0.1:8767"
 LIVE_CONFIG_PATH = os.path.expanduser("~/.et_floor_guard.json")
+CAMERA_CONFIG_PATH = os.path.expanduser("~/.et_camera.json")
+
+
+def compute_row_distance_table(height_m, pitch_deg, vfov_deg=42.5):
+    """Compute pinhole row (0..1) -> floor distance (m) table for a fixed head camera mount.
+    pitch_deg < 0 means tilted downward (e.g. -35.0). Returns (table, nearest_visible_m)."""
+    h = max(0.20, float(height_m))
+    vfov = max(15.0, float(vfov_deg))
+    pitch = float(pitch_deg)
+    bottom_dep = -pitch + 0.5 * vfov
+    nearest_m = round(h / math.tan(math.radians(bottom_dep)), 2) if bottom_dep > 1.0 else None
+    tbl = []
+    for row in (0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95):
+        dep = -pitch + (row - 0.5) * vfov
+        if dep > 2.0:
+            dist = round(h / math.tan(math.radians(dep)), 2)
+            tbl.append([row, min(8.0, dist)])
+    return tbl, nearest_m
+
+
+def load_camera_geometry(path=None):
+    """Read mount geometry from ~/.et_camera.json and return detector overrides if applicable."""
+    p = path or CAMERA_CONFIG_PATH
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict):
+            return {}
+        mount = raw.get("mount") or {}
+        if "height_m" not in mount or "pitch_deg" not in mount:
+            return {}
+        tbl, nearest_m = compute_row_distance_table(
+            mount["height_m"], mount["pitch_deg"], mount.get("vfov_deg", 42.5)
+        )
+        out = {"nearest_visible_floor_m": nearest_m}
+        if len(tbl) >= 3:
+            out["row_distance"] = tbl
+        # If nearest visible floor is beyond ~0.90 m, near-field floor (0.3-0.9 m) is in a blind spot
+        out["calibration_uncertain"] = bool(nearest_m is None or nearest_m > 0.90)
+        return out
+    except Exception:
+        return {}
+
+
+def fuse_depth_obstacles(result, depth_obstacles, stop_m=0.75, slow_m=1.12):
+    """Optional hook: fuse 3D depth obstacles from et_realsense.RealSenseD415.depth_obstacles()
+    into a FloorGuard frame result when depth.enabled is active."""
+    if not depth_obstacles:
+        return result
+    corridor = [p for p in depth_obstacles if abs(p.get("y_m", 0.0)) <= 0.28 and p.get("x_m", 9.9) >= 0.15]
+    if not corridor:
+        return result
+    nearest_d = min(p["x_m"] for p in corridor)
+    out = dict(result)
+    out["depth_nearest_m"] = round(nearest_d, 3)
+    if nearest_d <= stop_m:
+        out["signal"] = "stop"
+        out["reason"] = "depth_obstacle_stop"
+    elif nearest_d <= slow_m and out.get("signal") == "floor_clear":
+        out["signal"] = "slow"
+        out["reason"] = "depth_obstacle_slow"
+    return out
 LIVE_LOG_DIR = os.path.expanduser("~/et_floor_guard_work/last_drive")
 
 LIVE_DEFAULTS = {
@@ -1075,13 +1149,20 @@ LIVE_DEFAULTS = {
 
 def load_live_config(path=None):
     cfg = dict(LIVE_DEFAULTS)
+    cfg["detector"] = dict(LIVE_DEFAULTS.get("detector") or {})
+    # Merge D415 mount geometry from ~/.et_camera.json as base detector calibration
+    geom = load_camera_geometry()
+    if geom:
+        cfg["detector"].update(geom)
     p = path or LIVE_CONFIG_PATH
     try:
         with open(p, "r", encoding="utf-8") as f:
             raw = json.load(f)
         if isinstance(raw, dict):
             for k, v in raw.items():
-                if k in cfg:
+                if k == "detector" and isinstance(v, dict):
+                    cfg["detector"].update(v)
+                elif k in cfg:
                     cfg[k] = v
     except Exception:
         pass

@@ -1,0 +1,37 @@
+{
+  "head_preferred": "realsense_d415",
+  "head_uid": "0x20000080860ad3",
+  "fallback_head_uid": "0x11100005a39230",
+  "rotate_180": false,
+  "mount": {
+    "type": "fixed_below_head",
+    "moves_with_head_tilt": false,
+    "height_m": 0.85,
+    "pitch_deg": 0,
+    "hfov_deg": 69.4,
+    "vfov_deg": 42.5,
+    "recommended_pitch_deg": -35,
+    "note": "Temporaer waagerecht unter dem Kopf montiert (0 deg -> Boden erst ab ~2,18 m sichtbar). Fuer Floor Guard + Tisch-Greifen auf ~35 deg nach unten neigen und pitch_deg auf -35.0 setzen."
+  },
+  "exposure": {
+    "uvc_enabled": true,
+    "backlight": 1,
+    "brightness": 24,
+    "gamma": 420,
+    "power_line": 1,
+    "ae_priority": 1,
+    "software_enhance": true,
+    "shadow_amount": 0.72,
+    "highlight_amount": 0.78,
+    "target_mean_luma": 100
+  },
+  "depth": {
+    "enabled": false,
+    "fallback_to_uvc": true,
+    "ae_roi_lower_half": true,
+    "width": 640,
+    "height": 480,
+    "fps": 15,
+    "note": "Auf SH-0000-0223 benoetigt librealsense unter macOS Root-Rechte fuer USB-Zugriff (failed to set power state). Fuer RGB-only via UVC auf false lassen; auf SH-0000-0052 auf true setzen."
+  }
+}

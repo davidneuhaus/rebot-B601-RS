@@ -188,12 +188,35 @@ HEAD_DANCE_UP_DELTA = 180  # happy dance: head up
 HEAD_DANCE_DOWN_DELTA = 70 # happy dance: head bob slightly down
 # Head pan (ID 7), verified in et_breakfast_show.py: NEGATIVE = left, POSITIVE = right
 SEE_PAN_DELTA = 520
-CAM_HELPER_VERSION = "v4-hd-1024px-q88"
+CAM_HELPER_VERSION = "v5-d415-uvc-enhance"
+CAMERA_CONFIG_PATH = os.path.expanduser("~/.et_camera.json")
+D415_UVC_BIN = "/tmp/et_d415_uvc"
 
-# Built-in E.T. head USB camera (port 1.1.3 on USB hub; 0x1111... and 0x1112... are the two wrist cameras)
-DEFAULT_CAMERA_UID = "0x11100005a39230"  # HEAD camera (visually verified 24.12.2026: looks into the room; 0x1130... and 0x1112... are wrist cameras looking down)
+# Built-in E.T. head USB camera fallback (old USB2.0_CAM1 on hub); D415 preferred when connected
+DEFAULT_CAMERA_UID = "0x11100005a39230"
+D415_DEFAULT_UID = "0x20000080860ad3"
 BUILTIN_MACBOOK_CAM_UID = "6C707041-05AC-0011-0002-000000000001"
 CAMERA_ROLES = ("head", "wrist_left", "wrist_right", "room")
+
+
+def load_camera_config(path: str = None) -> dict:
+    """Load ~/.et_camera.json (head camera preference, rotate_180, exposure, mount, depth)."""
+    p = path or CAMERA_CONFIG_PATH
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return {}
+
+
+def _is_realsense_cam(cam: dict) -> bool:
+    name = (cam.get("name") or "").lower()
+    model = (cam.get("model_id") or "").lower()
+    uid = (cam.get("uid") or "").lower()
+    return ("realsense" in name) or ("vendorid_32902" in model and "productid_2771" in model) or ("80860ad3" in uid)
 
 
 def parse_system_profiler_cameras(text: str) -> list:
@@ -274,23 +297,45 @@ def discover_cameras(profiler_output: str = None, overrides: dict = None) -> dic
         except Exception:
             profiler_output = ""
 
+    cam_cfg = load_camera_config()
     cams = parse_system_profiler_cameras(profiler_output)
+    rs_cams = sorted([c for c in cams if _is_realsense_cam(c)], key=_uid_sort_key)
     et_cams = sorted([c for c in cams if _is_et_usb_cam(c)], key=_uid_sort_key)
-    other_cams = [c for c in cams if not _is_et_usb_cam(c)]
+    other_cams = [c for c in cams if not _is_et_usb_cam(c) and not _is_realsense_cam(c)]
 
     uids = {role: None for role in CAMERA_ROLES}
     details = {}
 
-    # 3x USB2.0_CAM1 sorted by Unique ID: lowest=head, middle=wrist_left, highest=wrist_right
-    if len(et_cams) >= 1:
-        uids["head"] = et_cams[0]["uid"]
-        details["head"] = et_cams[0]
-    if len(et_cams) >= 2:
-        uids["wrist_left"] = et_cams[1]["uid"]
-        details["wrist_left"] = et_cams[1]
-    if len(et_cams) >= 3:
-        uids["wrist_right"] = et_cams[2]["uid"]
-        details["wrist_right"] = et_cams[2]
+    # Prefer Intel RealSense D415 as head camera when present (unless config disables it)
+    prefer_rs = str(cam_cfg.get("head_preferred", "realsense_d415")).lower() in ("realsense_d415", "realsense", "d415", "auto")
+    cfg_head_uid = str(cam_cfg.get("head_uid") or "").strip()
+    matched_rs = None
+    if prefer_rs and rs_cams:
+        matched_rs = next((c for c in rs_cams if c.get("uid") == cfg_head_uid), None) or rs_cams[0]
+
+    if matched_rs is not None:
+        uids["head"] = matched_rs["uid"]
+        details["head"] = {**matched_rs, "source": "realsense_d415"}
+        # Remaining USB2.0_CAM1 cameras are the wrist cameras (2 when old head cam is unplugged,
+        # or take the two highest UIDs if all 3 USB2.0_CAM1 cams are still plugged in).
+        wrist_cams = et_cams[-2:] if len(et_cams) >= 2 else et_cams
+        if len(wrist_cams) >= 1:
+            uids["wrist_left"] = wrist_cams[0]["uid"]
+            details["wrist_left"] = wrist_cams[0]
+        if len(wrist_cams) >= 2:
+            uids["wrist_right"] = wrist_cams[1]["uid"]
+            details["wrist_right"] = wrist_cams[1]
+    else:
+        # Fallback: 3x USB2.0_CAM1 sorted by Unique ID: lowest=head, middle=wrist_left, highest=wrist_right
+        if len(et_cams) >= 1:
+            uids["head"] = et_cams[0]["uid"]
+            details["head"] = et_cams[0]
+        if len(et_cams) >= 2:
+            uids["wrist_left"] = et_cams[1]["uid"]
+            details["wrist_left"] = et_cams[1]
+        if len(et_cams) >= 3:
+            uids["wrist_right"] = et_cams[2]["uid"]
+            details["wrist_right"] = et_cams[2]
 
     # Room camera: prefer the Logitech C920 by name (UID changes with the USB port,
     # e.g. 0x1120000046d08e5 -> 0x3120000046d08e5), then any other external USB webcam,
@@ -390,11 +435,42 @@ final class Snapper: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         frames += 1
         if frames < 12 || saved { return }
         guard let imgBuf = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let ci = CIImage(cvPixelBuffer: imgBuf)
+        let env = ProcessInfo.processInfo.environment
+        let rot180 = env["ET_CAM_ROTATE_180"] == "1"
+        let enhance = env["ET_CAM_ENHANCE"] == "1"
+        let shadowAmt = Double(env["ET_CAM_SHADOW"] ?? "") ?? 0.72
+        let hiAmt = Double(env["ET_CAM_HIGHLIGHT"] ?? "") ?? 0.78
+        let targetLuma = Double(env["ET_CAM_TARGET_LUMA"] ?? "") ?? 100.0
+        var ci = CIImage(cvPixelBuffer: imgBuf)
+        if rot180 { ci = ci.oriented(.down) }
         let scale = min(1.0, 1024.0 / ci.extent.width)
-        let scaled = scale < 1.0 ? ci.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : ci
+        if scale < 1.0 { ci = ci.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) }
         let ctx = CIContext()
-        guard let cg = ctx.createCGImage(scaled, from: scaled.extent) else { return }
+        if enhance {
+            if let avgF = CIFilter(name: "CIAreaAverage", parameters: [kCIInputImageKey: ci, kCIInputExtentKey: CIVector(cgRect: ci.extent)]),
+               let avgOut = avgF.outputImage {
+                var px = [UInt8](repeating: 0, count: 4)
+                ctx.render(avgOut, toBitmap: &px, rowBytes: 4, bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+                let meanLuma = 0.299 * Double(px[0]) + 0.587 * Double(px[1]) + 0.114 * Double(px[2])
+                if meanLuma < targetLuma {
+                    if let hs = CIFilter(name: "CIHighlightShadowAdjust", parameters: [
+                        kCIInputImageKey: ci,
+                        "inputShadowAmount": shadowAmt,
+                        "inputHighlightAmount": hiAmt
+                    ]), let hsOut = hs.outputImage { ci = hsOut }
+                    let gammaPower = max(0.62, min(0.95, meanLuma / max(60.0, targetLuma)))
+                    if let gm = CIFilter(name: "CIGammaAdjust", parameters: [
+                        kCIInputImageKey: ci,
+                        "inputPower": gammaPower
+                    ]), let gmOut = gm.outputImage { ci = gmOut }
+                    if let cc = CIFilter(name: "CIColorControls", parameters: [
+                        kCIInputImageKey: ci,
+                        kCIInputContrastKey: 1.06
+                    ]), let ccOut = cc.outputImage { ci = ccOut }
+                }
+            }
+        }
+        guard let cg = ctx.createCGImage(ci, from: ci.extent) else { return }
         let url = URL(fileURLWithPath: outPath) as CFURL
         guard let dest = CGImageDestinationCreateWithURL(url, "public.jpeg" as CFString, 1, nil) else { return }
         let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.88]
@@ -1007,10 +1083,37 @@ final class Streamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         if now - lastWrite < minInterval * 0.85 { return }
         lastWrite = now
         guard let imgBuf = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let ci = CIImage(cvPixelBuffer: imgBuf)
+        let env = ProcessInfo.processInfo.environment
+        let rot180 = env["ET_CAM_ROTATE_180"] == "1"
+        let enhance = env["ET_CAM_ENHANCE"] == "1"
+        let shadowAmt = Double(env["ET_CAM_SHADOW"] ?? "") ?? 0.72
+        let hiAmt = Double(env["ET_CAM_HIGHLIGHT"] ?? "") ?? 0.78
+        let targetLuma = Double(env["ET_CAM_TARGET_LUMA"] ?? "") ?? 100.0
+        var ci = CIImage(cvPixelBuffer: imgBuf)
+        if rot180 { ci = ci.oriented(.down) }
         let scale = min(1.0, CGFloat(targetW) / ci.extent.width)
-        let scaled = scale < 1.0 ? ci.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : ci
-        guard let cg = ctx.createCGImage(scaled, from: scaled.extent) else { return }
+        if scale < 1.0 { ci = ci.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) }
+        if enhance {
+            if let avgF = CIFilter(name: "CIAreaAverage", parameters: [kCIInputImageKey: ci, kCIInputExtentKey: CIVector(cgRect: ci.extent)]),
+               let avgOut = avgF.outputImage {
+                var px = [UInt8](repeating: 0, count: 4)
+                ctx.render(avgOut, toBitmap: &px, rowBytes: 4, bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+                let meanLuma = 0.299 * Double(px[0]) + 0.587 * Double(px[1]) + 0.114 * Double(px[2])
+                if meanLuma < targetLuma {
+                    if let hs = CIFilter(name: "CIHighlightShadowAdjust", parameters: [
+                        kCIInputImageKey: ci,
+                        "inputShadowAmount": shadowAmt,
+                        "inputHighlightAmount": hiAmt
+                    ]), let hsOut = hs.outputImage { ci = hsOut }
+                    let gammaPower = max(0.62, min(0.95, meanLuma / max(60.0, targetLuma)))
+                    if let gm = CIFilter(name: "CIGammaAdjust", parameters: [
+                        kCIInputImageKey: ci,
+                        "inputPower": gammaPower
+                    ]), let gmOut = gm.outputImage { ci = gmOut }
+                }
+            }
+        }
+        guard let cg = ctx.createCGImage(ci, from: ci.extent) else { return }
         guard let bmp = bmpData(cg) else { return }
         atomicWrite(bmp, outDir + "/latest.bmp")
         if let jpg = jpegData(cg) { atomicWrite(jpg, outDir + "/latest.jpg") }
@@ -1129,10 +1232,12 @@ class HeadCamStream(object):
                         os.unlink(os.path.join(CAM_STREAM_DIR, n))
                     except OSError:
                         pass
+                self.ctrl.apply_d415_uvc_if_needed("head")
+                env = self.ctrl._cam_helper_env("head")
                 log = open(os.path.join(CAM_STREAM_DIR, "helper.log"), "ab")
                 self.proc = subprocess.Popen(
                     [helper, uid, CAM_STREAM_DIR, str(int(width)), str(float(fps)), str(os.getpid()), "900"],
-                    stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=False)
+                    stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=False, env=env)
                 self.started_at = time.time()
                 self.clients = 0
             self.clients += 1
@@ -1938,19 +2043,69 @@ class ETRobotController:
                 uid = self.camera_uids.get(role)
         return uid or ""
 
-    def _run_cam_snap(self, uid: str, out_path: str):
+    def _cam_helper_env(self, role: str = "head") -> dict:
+        env = dict(os.environ)
+        if role != "head":
+            env["ET_CAM_ROTATE_180"] = "0"
+            env["ET_CAM_ENHANCE"] = "0"
+            return env
+        cfg = load_camera_config()
+        env["ET_CAM_ROTATE_180"] = "1" if cfg.get("rotate_180", False) else "0"
+        exp = cfg.get("exposure") or {}
+        det = self.camera_details.get("head") or {}
+        is_rs = (det.get("source") == "realsense_d415") or _is_realsense_cam(det)
+        sw_enh = bool(exp.get("software_enhance", True)) and is_rs
+        env["ET_CAM_ENHANCE"] = "1" if sw_enh else "0"
+        env["ET_CAM_SHADOW"] = str(exp.get("shadow_amount", 0.72))
+        env["ET_CAM_HIGHLIGHT"] = str(exp.get("highlight_amount", 0.78))
+        env["ET_CAM_TARGET_LUMA"] = str(exp.get("target_mean_luma", 100.0))
+        return env
+
+    def apply_d415_uvc_if_needed(self, role: str = "head", force: bool = False) -> None:
+        if self.sim or role != "head":
+            return
+        now = time.time()
+        last = getattr(self, "_last_uvc_apply_t", 0.0)
+        if not force and (now - last) < 60.0:
+            return
+        cfg = load_camera_config()
+        exp = cfg.get("exposure") or {}
+        if not exp.get("uvc_enabled", True):
+            return
+        det = self.camera_details.get("head") or {}
+        if not ((det.get("source") == "realsense_d415") or _is_realsense_cam(det)):
+            return
+        if not (os.path.isfile(D415_UVC_BIN) and os.access(D415_UVC_BIN, os.X_OK)):
+            return
+        args = [
+            D415_UVC_BIN,
+            f"backlight={int(exp.get('backlight', 1))}",
+            f"brightness={int(exp.get('brightness', 24))}",
+            f"gamma={int(exp.get('gamma', 420))}",
+            f"power_line={int(exp.get('power_line', 1))}",
+            f"ae_priority={int(exp.get('ae_priority', 1))}",
+        ]
+        try:
+            subprocess.run(args, capture_output=True, text=True, timeout=3)
+            self._last_uvc_apply_t = now
+        except Exception:
+            pass
+
+    def _run_cam_snap(self, uid: str, out_path: str, role: str = "head"):
+        self.apply_d415_uvc_if_needed(role)
+        env = self._cam_helper_env(role)
         helper = self._ensure_cam_helper()
         if helper:
             return subprocess.run(
                 [helper, uid, out_path],
-                capture_output=True, text=True, timeout=10,
+                capture_output=True, text=True, timeout=10, env=env,
             )
         src_path = "/tmp/et_cam_snap.swift"
         with open(src_path, "w", encoding="utf-8") as f:
             f.write(SWIFT_CAM_SOURCE)
         return subprocess.run(
             ["/usr/bin/swift", src_path, uid, out_path],
-            capture_output=True, text=True, timeout=15,
+            capture_output=True, text=True, timeout=15, env=env,
         )
 
     def _capture_jpeg_base64(self, camera: str = "head") -> str:
@@ -1963,7 +2118,7 @@ class ETRobotController:
         fd, out_path = tempfile.mkstemp(prefix=f"et_see_{role}_", suffix=".jpg")
         os.close(fd)
         try:
-            res = self._run_cam_snap(uid, out_path)
+            res = self._run_cam_snap(uid, out_path, role=role)
             if res.returncode != 0:
                 err = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
                 # Auto-refresh camera discovery once if USB topology shifted!
@@ -1972,7 +2127,7 @@ class ETRobotController:
                     new_uid = self.get_camera_uid(role)
                     if new_uid and new_uid != uid:
                         uid = new_uid
-                        res = self._run_cam_snap(uid, out_path)
+                        res = self._run_cam_snap(uid, out_path, role=role)
                         err = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
             if res.returncode != 0:
                 err = (res.stderr or res.stdout or f"exit {res.returncode}").strip()

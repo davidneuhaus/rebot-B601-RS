@@ -147,6 +147,22 @@ CURRENT_MA_PER_UNIT = 6.5
 MIN_VOLTAGE = 10.5
 ALLOW_WHEELS = False
 
+# et_drive: LiDAR-guarded wheel driving via MCP (David, 2026-12-28).
+ET_DRIVE_ENABLED = True
+ET_DRIVE_DIRECTIONS = ("forward", "backward", "turn_left", "turn_right")
+ET_DRIVE_DURATION_MIN_S = 0.1
+ET_DRIVE_DURATION_MAX_S = 8.0
+ET_DRIVE_DURATION_DEFAULT_S = 1.0
+ET_DRIVE_SPEED_MIN = 200
+ET_DRIVE_SPEED_MAX = 1400  # HETX-96b headroom; 2000 test 29.12. reverted
+ET_DRIVE_SPEED_DEFAULT = 600
+ET_DRIVE_STOP_FLOOR_M = 0.25
+ET_DRIVE_STOP_DEFAULT_M = 0.30
+ET_DRIVE_POLL_S = 0.04
+ET_DRIVE_LIDAR_MAX_AGE_S = 1.0
+ET_DRIVE_SETTLE_S = 0.35
+ET_DRIVE_LIDAR_URL = "http://127.0.0.1:8767/api/lidar"
+
 # Pose hold: after a successful MCP pose move, keep gentle holding torque on and
 # auto-park + torque off if no new command arrives within the watchdog window.
 HOLD_TORQUE_LIMIT = 650
@@ -283,7 +299,7 @@ RIM_HEIGHT_ABOVE_TABLE_M = round(RIM_TAUGHT_GRASP_Z_M + 0.120 - DEFAULT_Z_TABLE_
 # cup_v26c: the jaw tip is 0.157 m from the wrist. At the old hover z=0 the tip was
 # as low as z=-0.157, below a 10-11 cm cup rim (z=-0.117..-0.107).
 # New hover z=+0.080 puts even a vertical tip ~3 cm above an 11 cm cup.
-CUP_GRASP_VERSION = "cup_v30h_bimanual"
+CUP_GRASP_VERSION = "cup_v30i_bimanual"
 OBJECT_PROFILES: Dict[str, Dict[str, Any]] = {
     "cup": {
         "diameter_m": 0.072,
@@ -893,6 +909,23 @@ class HardwareAdapter:
         """Guaranteed stop on wheels ID 9 & 10 (reg 46 = 0)."""
         raise NotImplementedError
 
+    # --- et_drive hooks (right board, wheel servos ID 9 left / ID 10 right) ---
+    def read_wheel_voltages(self) -> Dict[int, Optional[float]]:
+        """Read reg 62 on wheel servos 9 and 10. None = no reply."""
+        raise NotImplementedError
+
+    def prepare_wheels(self) -> None:
+        """Put wheels 9 & 10 into wheel mode (reg 33 = 1), gentle accel, torque on."""
+        raise NotImplementedError
+
+    def set_wheel_speeds(self, speed9: int, speed10: int) -> None:
+        """Write signed speeds (sign-magnitude) to reg 46 of wheels 9 & 10."""
+        raise NotImplementedError
+
+    def stop_wheels_torque_off(self) -> None:
+        """reg 46 = 0 on wheels 9 & 10, then reg 40 = 0 on wheels 9 & 10."""
+        self.zero_wheels()
+
     def snap(self, camera: str) -> Dict[str, Any]:
         """Capture image metadata/payload from 'head', 'wrist_left', 'wrist_right', or 'room'."""
         raise NotImplementedError
@@ -989,6 +1022,32 @@ class SimHardwareAdapter(HardwareAdapter):
             self.wheel_speeds[9] = 0
             self.wheel_speeds[10] = 0
             self.zero_wheels_calls += 1
+
+    def read_wheel_voltages(self) -> Dict[int, Optional[float]]:
+        with self._lock:
+            v = float(self.voltage["right"])
+            return {9: v, 10: v}
+
+    def prepare_wheels(self) -> None:
+        with self._lock:
+            self.wheel_mode = {9: 1, 10: 1}
+            for wid in (9, 10):
+                self.torque_enabled["right"][wid] = True
+
+    def set_wheel_speeds(self, speed9: int, speed10: int) -> None:
+        with self._lock:
+            self.wheel_speeds[9] = int(speed9)
+            self.wheel_speeds[10] = int(speed10)
+            self.wheel_speed_history = getattr(self, "wheel_speed_history", [])
+            self.wheel_speed_history.append((int(speed9), int(speed10)))
+
+    def stop_wheels_torque_off(self) -> None:
+        with self._lock:
+            self.wheel_speeds[9] = 0
+            self.wheel_speeds[10] = 0
+            self.zero_wheels_calls += 1
+            for wid in (9, 10):
+                self.torque_enabled["right"][wid] = False
 
     def snap(self, camera: str) -> Dict[str, Any]:
         if self.snap_callback is not None:
@@ -1867,7 +1926,10 @@ class EtMcpExecutor:
             "voltage_v": {"left": vl, "right": vr, "min_required_v": MIN_VOLTAGE},
             "voltage_ok": vl >= MIN_VOLTAGE and vr >= MIN_VOLTAGE,
             "servos_expected": 16,
-            "wheels_locked": not self.allow_wheels,
+            "wheels_locked": not (self.allow_wheels or ET_DRIVE_ENABLED),
+            "et_drive_enabled": ET_DRIVE_ENABLED,
+            "lidar_guard_required": True,
+            **self._nav_waypoints_summary(),
             "abort_active": self.abort_event.is_set(),
             "arms": {
                 "left": self.adapter.read_arm_positions("left"),
@@ -2132,7 +2194,7 @@ class EtMcpExecutor:
         }
 
     def _park_moves(
-        self, speed: float, active_arm: Optional[str] = None
+        self, speed: float, active_arm: Optional[str] = None, keep_head: bool = False
     ) -> Tuple[Dict[int, int], Dict[int, int], Dict[int, int]]:
         positions: Dict[str, Dict[int, int]] = {}
         for side in ("left", "right"):
@@ -2151,7 +2213,10 @@ class EtMcpExecutor:
                     positions[side] = current
                     continue
             positions[side] = self._move_arm_interpolated(side, ARM_START_POSE, speed, hold_after=False)
-        head_pos = self._move_head_interpolated(HEAD_NEUTRAL, speed, hold_after=False)
+        if keep_head:
+            head_pos = self.adapter.read_head_positions()
+        else:
+            head_pos = self._move_head_interpolated(HEAD_NEUTRAL, speed, hold_after=False)
         return positions["left"], positions["right"], head_pos
 
     def _tool_park(self, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -2161,7 +2226,10 @@ class EtMcpExecutor:
         try:
             active_arm = args.get("arm")
             if active_arm in ("left", "right"):
-                left_pos, right_pos, head_pos = self._park_moves(speed, active_arm=active_arm)
+                if args.get("_handover") and active_arm == "right":
+                    left_pos, right_pos, head_pos = self._park_moves(speed, active_arm=active_arm, keep_head=True)
+                else:
+                    left_pos, right_pos, head_pos = self._park_moves(speed, active_arm=active_arm)
             else:
                 left_pos, right_pos, head_pos = self._park_moves(speed)
         finally:
@@ -2174,6 +2242,304 @@ class EtMcpExecutor:
             "arms": {"left": left_pos, "right": right_pos},
             "head": head_pos,
         }
+
+    # --- et_drive: LiDAR-guarded wheel driving -------------------------------------
+
+    def _fetch_lidar_snapshot(self) -> Optional[Dict[str, Any]]:
+        """GET the bridge's local LiDAR API. Returns dict or None on failure."""
+        import urllib.request
+        try:
+            req = urllib.request.Request(ET_DRIVE_LIDAR_URL, headers={"Host": "127.0.0.1:8767"})
+            with urllib.request.urlopen(req, timeout=0.4) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _lidar_cone_min(points: Any, center_deg: float, half_width_deg: float) -> Optional[float]:
+        """Same semantics as et_lidar.cone_min_distance (points: [angle_deg, dist_m, intensity])."""
+        try:
+            import et_lidar  # sibling pure-stdlib module
+            return et_lidar.cone_min_distance(points, center_deg, half_width_deg)
+        except Exception:
+            pass
+        best = None
+        for p in points or []:
+            try:
+                ang, dist = float(p[0]), float(p[1])
+            except Exception:
+                continue
+            delta = (ang - center_deg + 180.0) % 360.0 - 180.0
+            if abs(delta) <= half_width_deg + 1e-9:
+                if best is None or dist < best:
+                    best = dist
+        return best
+
+    def _lidar_travel_check(self, direction: str, stop_m: Optional[float]) -> Dict[str, Any]:
+        """Evaluate LiDAR in the travel cone. state: clear | blocked | lost."""
+        snap = self._fetch_lidar_snapshot()
+        out: Dict[str, Any] = {"state": "lost", "min_m": None, "stop_m": stop_m, "config_stop_m": None}
+        if not isinstance(snap, dict):
+            out["reason"] = "LiDAR API nicht erreichbar"
+            return out
+        cfg = snap.get("config") if isinstance(snap.get("config"), dict) else {}
+        try:
+            cfg_stop = snap.get("stop_distance_m", cfg.get("stop_distance_m"))
+            out["config_stop_m"] = float(cfg_stop) if cfg_stop is not None else None
+        except Exception:
+            out["config_stop_m"] = None
+        if snap.get("connected") is not True:
+            out["reason"] = "LiDAR nicht verbunden"
+            return out
+        try:
+            age = float(snap.get("age_sec"))
+        except Exception:
+            out["reason"] = "LiDAR-Alter unbekannt"
+            return out
+        if age > ET_DRIVE_LIDAR_MAX_AGE_S:
+            out["reason"] = f"LiDAR-Daten zu alt ({age:.2f} s)"
+            return out
+        threshold = stop_m
+        if threshold is None:
+            threshold = out["config_stop_m"] if out["config_stop_m"] is not None else ET_DRIVE_STOP_DEFAULT_M
+        threshold = max(ET_DRIVE_STOP_FLOOR_M, float(threshold))
+        out["stop_m"] = threshold
+        try:
+            cone = float(cfg.get("travel_cone_deg", 40.0))
+        except Exception:
+            cone = 40.0
+        center = 0.0 if direction == "forward" else 180.0
+        md = self._lidar_cone_min(snap.get("points") or [], center, cone)
+        out["min_m"] = round(float(md), 3) if md is not None else None
+        out["state"] = "blocked" if (md is not None and float(md) < threshold) else "clear"
+        return out
+
+    @staticmethod
+    def _parse_drive_args(args: Dict[str, Any]) -> Dict[str, Any]:
+        direction = args.get("direction")
+        if not isinstance(direction, str) or direction.strip().lower() not in ET_DRIVE_DIRECTIONS:
+            raise SafetyViolation(
+                f"Refused et_drive: direction={direction!r} must be one of {list(ET_DRIVE_DIRECTIONS)}."
+            )
+        direction = direction.strip().lower()
+
+        def num(name: str, default: float) -> float:
+            v = args.get(name, None)
+            if v is None:
+                return float(default)
+            if isinstance(v, bool):
+                raise SafetyViolation(f"Refused et_drive: {name}={v!r} must be a number.")
+            try:
+                f = float(v)
+            except Exception:
+                raise SafetyViolation(f"Refused et_drive: {name}={v!r} must be a number.")
+            if not math.isfinite(f):
+                raise SafetyViolation(f"Refused et_drive: {name}={v!r} must be finite.")
+            return f
+
+        duration = num("duration_s", ET_DRIVE_DURATION_DEFAULT_S)
+        duration = max(ET_DRIVE_DURATION_MIN_S, min(ET_DRIVE_DURATION_MAX_S, duration))
+        speed = num("speed", ET_DRIVE_SPEED_DEFAULT)
+        speed = int(round(max(ET_DRIVE_SPEED_MIN, min(ET_DRIVE_SPEED_MAX, speed))))
+        stop_m = None
+        if args.get("stop_distance_m", None) is not None:
+            stop_m = max(ET_DRIVE_STOP_FLOOR_M, num("stop_distance_m", ET_DRIVE_STOP_DEFAULT_M))
+        return {"direction": direction, "duration_s": duration, "speed": speed, "stop_distance_m": stop_m}
+
+    @staticmethod
+    def _drive_wheel_speeds(direction: str, speed: int) -> Tuple[int, int]:
+        # E.T. forward: wheel 9 negative, wheel 10 positive.
+        return {
+            "forward": (-speed, speed),
+            "backward": (speed, -speed),
+            "turn_left": (speed, speed),     # counter-clockwise
+            "turn_right": (-speed, -speed),  # clockwise
+        }[direction]
+
+    def _tool_drive(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        p = self._parse_drive_args(args)  # validation first: no servo access on bad input
+        direction = p["direction"]
+        duration = p["duration_s"]
+        speed = p["speed"]
+        guarded = direction in ("forward", "backward")
+        adapter = self.adapter
+
+        # Voltage gate on both wheel servos (reg 62) before any wheel write.
+        try:
+            volts = adapter.read_wheel_voltages()
+        except Exception as exc:
+            raise SafetyViolation(
+                f"Refused et_drive: Rad-Spannung nicht lesbar ({exc}). "
+                "Bitte den Power-Knopf der Anker SOLIX 3 Sekunden halten."
+            )
+        for wid in (9, 10):
+            v = volts.get(wid) if isinstance(volts, dict) else None
+            if v is None:
+                raise SafetyViolation(
+                    f"Refused et_drive: Rad {wid} antwortet nicht (Spannung). "
+                    "Bitte den Power-Knopf der Anker SOLIX 3 Sekunden halten."
+                )
+            if float(v) < MIN_VOLTAGE:
+                raise SafetyViolation(
+                    f"Refused et_drive: Rad {wid} Spannung {float(v):.2f} V (< {MIN_VOLTAGE} V). "
+                    "Bitte den Power-Knopf der Anker SOLIX 3 Sekunden halten."
+                )
+
+        stop_m = p["stop_distance_m"]
+        start_m = None
+        if guarded:
+            chk = self._lidar_travel_check(direction, stop_m)
+            stop_m = chk.get("stop_m") if chk.get("stop_m") is not None else stop_m
+            start_m = chk.get("min_m")
+            if chk["state"] != "clear":
+                return {
+                    "ok": True,
+                    "direction": direction,
+                    "stopped_by": "lidar_collision_stop" if chk["state"] == "blocked" else "lidar_lost",
+                    "moved": False,
+                    "start_m": start_m,
+                    "trigger_m": chk.get("min_m"),
+                    "settled_m": chk.get("min_m"),
+                    "stop_distance_m": stop_m,
+                    "elapsed_s": 0.0,
+                    "reason": chk.get("reason"),
+                }
+        elif stop_m is None:
+            stop_m = None
+
+        s9, s10 = self._drive_wheel_speeds(direction, speed)
+        wheel_health = None
+        wheel_fault = None
+        try:
+            _nav_h = self._load_et_nav()
+            wheel_health = _nav_h.WheelHealthMonitor(
+                _nav_h.read_wheel_health_via_bridge_bus, _nav_h._read_wheel_position_via_bridge_bus
+            )
+        except Exception:
+            wheel_health = None
+        stopped_by = "duration"
+        trigger_m = None
+        reason = None
+        t0 = time.monotonic()
+        moved = False
+        cam_live = None
+        cam_stop_info = None
+        cam_trace: List[Dict[str, Any]] = []
+        cam_slow_active = False
+        cam_ticks = 0
+        if direction == "forward":
+            try:
+                cam_live = self._load_et_nav().start_live_floor_guard()
+            except Exception:
+                cam_live = None
+        try:
+            self._motion_started = True
+            adapter.prepare_wheels()
+            moved = True
+            adapter.set_wheel_speeds(s9, s10)
+            while True:
+                if self.abort_event.is_set():
+                    stopped_by = "et_stop"
+                    break
+                elapsed = time.monotonic() - t0
+                if elapsed >= duration:
+                    break
+                if guarded:
+                    chk = self._lidar_travel_check(direction, stop_m)
+                    if chk["state"] != "clear":
+                        stopped_by = "lidar_collision_stop" if chk["state"] == "blocked" else "lidar_lost"
+                        trigger_m = chk.get("min_m")
+                        reason = chk.get("reason")
+                        break
+                if wheel_health is not None:
+                    try:
+                        wheel_fault = wheel_health.poll(time.monotonic(), s9, s10)
+                    except Exception:
+                        wheel_fault = None
+                    if wheel_fault:
+                        stopped_by = "wheel_health_stop"
+                        reason = wheel_fault.get("reason_de")
+                        break
+                if cam_live is not None:
+                    cam_ticks += 1
+                    try:
+                        nav_c = self._load_et_nav()
+                        n9, n10, cam_stop_info = nav_c.camera_guard_apply(
+                            cam_live, s9, s10, "forward", False, None, cam_ticks, cam_trace)
+                    except Exception:
+                        n9, n10, cam_stop_info = s9, s10, None
+                    if cam_stop_info is not None:
+                        stopped_by = "camera_floor_obstacle"
+                        reason = cam_stop_info.get("reason_de")
+                        break
+                    if (n9, n10) != (s9, s10):
+                        adapter.set_wheel_speeds(n9, n10)
+                        cam_slow_active = True
+                    elif cam_slow_active:
+                        adapter.set_wheel_speeds(s9, s10)
+                        cam_slow_active = False
+                remaining = duration - (time.monotonic() - t0)
+                time.sleep(max(0.0, min(ET_DRIVE_POLL_S, remaining)))
+        finally:
+            try:
+                adapter.set_wheel_speeds(0, 0)
+            except Exception:
+                pass
+            try:
+                adapter.zero_wheels()
+            except Exception:
+                pass
+            try:
+                adapter.stop_wheels_torque_off()
+            except Exception:
+                pass
+            if cam_live is not None:
+                try:
+                    cam_live.stop()
+                except Exception:
+                    pass
+        elapsed = time.monotonic() - t0
+        settled_m = None
+        if guarded:
+            time.sleep(ET_DRIVE_SETTLE_S)
+            settled_m = self._lidar_travel_check(direction, stop_m).get("min_m")
+        res = {
+            "ok": True,
+            "direction": direction,
+            "duration_s": duration,
+            "speed": speed,
+            "wheel_speeds": {"9": s9, "10": s10},
+            "moved": moved,
+            "stopped_by": stopped_by,
+            "start_m": start_m,
+            "trigger_m": trigger_m,
+            "settled_m": settled_m,
+            "stop_distance_m": stop_m,
+            "elapsed_s": round(elapsed, 3),
+            "lidar_guard": guarded,
+            "wheel_voltage_v": {str(k): v for k, v in volts.items()},
+        }
+        if wheel_health is not None:
+            try:
+                res["wheel_health"] = wheel_health.summary()
+            except Exception:
+                pass
+        if wheel_fault:
+            res["ok"] = False
+            res["wheel_fault"] = wheel_fault
+            res["error_de"] = wheel_fault.get("reason_de")
+        if reason:
+            res["reason"] = reason
+        if direction == "forward":
+            try:
+                res["camera_floor_guard"] = cam_live.summary() if cam_live is not None else {"enabled": False}
+            except Exception:
+                pass
+            if cam_stop_info is not None:
+                res["camera_stop"] = cam_stop_info
+                res["reason_de"] = cam_stop_info.get("reason_de")
+        return res
 
     def _tool_stop(self, args: Dict[str, Any]) -> Dict[str, Any]:
         """Immediate software E-stop: bypasses motion lock to interrupt mid-motion."""
@@ -2220,7 +2586,240 @@ class EtMcpExecutor:
             tx, ty, cal_flag = self.calibration.image_to_table(out["cx"], out["cy"])
             out["table_xy_m"] = [tx, ty]
             out["calibrated"] = cal_flag
+            # Optional 3D depth localisation when D415 depth.enabled is true in ~/.et_camera.json
+            try:
+                import et_realsense
+                d3 = et_realsense.try_locate_3d(float(out["cx"]), float(out["cy"]))
+                if d3:
+                    out["depth_3d"] = d3
+            except Exception:
+                pass
         return out
+
+
+    # --- Phase-1 LiDAR Navigation (et_nav.py: map_graph, localize, go_home) -------
+
+    @staticmethod
+    def _load_et_nav():
+        here = os.path.dirname(os.path.abspath(__file__))
+        for cand in (here, os.path.expanduser("~")):
+            if os.path.isfile(os.path.join(cand, "et_nav.py")) and cand not in sys.path:
+                sys.path.insert(0, cand)
+        import et_nav  # pure-stdlib sibling module
+        return et_nav
+
+    def _nav_waypoints_summary(self) -> Dict[str, Any]:
+        try:
+            nav = self._load_et_nav()
+            return {"waypoints": nav.list_waypoints(), "rooms": nav.list_rooms()}
+        except Exception:
+            return {"waypoints": [], "rooms": []}
+
+    def _tool_save_waypoint(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        nav = self._load_et_nav()
+        name = args.get("name", "home")
+        room = args.get("room_id") or args.get("room") or "start_room"
+        scan_count = args.get("scan_count", 5)
+        try:
+            return nav.save_waypoint(
+                name=str(name),
+                room=str(room),
+                scan_count=int(scan_count),
+                lidar_url=ET_DRIVE_LIDAR_URL,
+            )
+        except ValueError as exc:
+            raise SafetyViolation(f"Refused et_save_waypoint: {exc}")
+
+    def _tool_map_start(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        nav = self._load_et_nav()
+        reset = bool(args.get("reset", False))
+        seed_home = bool(args.get("seed_home", True))
+        try:
+            return nav.map_start(
+                reset=reset,
+                seed_home=seed_home,
+                lidar_url=ET_DRIVE_LIDAR_URL,
+            )
+        except ValueError as exc:
+            raise SafetyViolation(f"Refused et_map_start: {exc}")
+
+    def _tool_map_stop(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        nav = self._load_et_nav()
+        save = bool(args.get("save", True))
+        render_png = bool(args.get("render_png", True))
+        try:
+            return nav.map_stop(save=save, render_png=render_png)
+        except ValueError as exc:
+            raise SafetyViolation(f"Refused et_map_stop: {exc}")
+
+    def _tool_map_status(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        nav = self._load_et_nav()
+        render_png = bool(args.get("render_png", False))
+        try:
+            return nav.map_status(render_png=render_png)
+        except ValueError as exc:
+            raise SafetyViolation(f"Refused et_map_status: {exc}")
+
+    def _prepare_wheels_for_continuous_nav(self) -> None:
+        """Voltage gate (reg 62 >= MIN_VOLTAGE) + enable wheel mode (reg 33 = 1) once up front."""
+        adapter = self.adapter
+        try:
+            volts = adapter.read_wheel_voltages()
+        except Exception as exc:
+            raise SafetyViolation(
+                f"Refused navigation: Rad-Spannung nicht lesbar ({exc}). "
+                "Bitte den Power-Knopf der Anker SOLIX 3 Sekunden halten."
+            )
+        for wid in (9, 10):
+            v = volts.get(wid) if isinstance(volts, dict) else None
+            if v is None:
+                raise SafetyViolation(
+                    f"Refused navigation: Rad {wid} antwortet nicht (Spannung). "
+                    "Bitte den Power-Knopf der Anker SOLIX 3 Sekunden halten."
+                )
+            if float(v) < MIN_VOLTAGE:
+                raise SafetyViolation(
+                    f"Refused navigation: Rad {wid} Spannung {float(v):.2f} V (< {MIN_VOLTAGE} V). "
+                    "Bitte den Power-Knopf der Anker SOLIX 3 Sekunden halten."
+                )
+        self._motion_started = True
+        adapter.prepare_wheels()
+
+    def _stop_wheels_safe(self) -> None:
+        """Guaranteed stop: reg 46 = 0 on wheels 9 & 10, then reg 40 = 0 (torque off)."""
+        adapter = self.adapter
+        try:
+            adapter.set_wheel_speeds(0, 0)
+        except Exception:
+            pass
+        try:
+            adapter.zero_wheels()
+        except Exception:
+            pass
+        try:
+            adapter.stop_wheels_torque_off()
+        except Exception:
+            pass
+
+    def _run_nav_to_waypoint(
+        self,
+        tool_name: str,
+        target: str,
+        mode: str,
+        max_steps: int,
+        pos_tol_m: float,
+        yaw_tol_deg: float,
+        wall_timeout_s: float,
+    ) -> Dict[str, Any]:
+        nav = self._load_et_nav()
+        mode_norm = str(mode or "continuous").strip().lower()
+        if mode_norm not in ("continuous", "step"):
+            raise SafetyViolation(f"Refused {tool_name}: mode={mode!r} must be 'continuous' or 'step'.")
+        try:
+            if mode_norm == "continuous":
+                res_nav = nav.go_to_waypoint_continuous(
+                    set_wheels_fn=self.adapter.set_wheel_speeds,
+                    stop_wheels_fn=self._stop_wheels_safe,
+                    prepare_wheels_fn=self._prepare_wheels_for_continuous_nav,
+                    lidar_guard_fn=lambda direction: self._lidar_travel_check(direction, None),
+                    waypoint=str(target),
+                    pos_tol_m=float(pos_tol_m),
+                    yaw_tol_deg=float(yaw_tol_deg),
+                    wall_timeout_s=float(wall_timeout_s),
+                    lidar_url=ET_DRIVE_LIDAR_URL,
+                    abort_check=self.abort_event.is_set,
+                )
+                self._audit_nav_result(tool_name, res_nav)
+                return res_nav
+            res_nav = nav.go_to_waypoint(
+                drive_fn=self._tool_drive,
+                waypoint=str(target),
+                max_steps=int(max_steps),
+                pos_tol_m=float(pos_tol_m),
+                yaw_tol_deg=float(yaw_tol_deg),
+                wall_timeout_s=float(wall_timeout_s),
+                lidar_url=ET_DRIVE_LIDAR_URL,
+                abort_check=self.abort_event.is_set,
+            )
+            self._audit_nav_result(tool_name, res_nav)
+            return res_nav
+        except ValueError as exc:
+            raise SafetyViolation(f"Refused {tool_name}: {exc}")
+
+    def _audit_nav_result(self, tool_name: str, res: Any) -> None:
+        """Append arrived / stopped_by / dist_to_goal_m for nav runs to the audit log."""
+        try:
+            if not isinstance(res, dict):
+                return
+            dist = res.get("dist_to_goal_m")
+            fp = res.get("final_pose")
+            if dist is None and isinstance(fp, dict):
+                dist = fp.get("dist_to_goal_m")
+            record = {
+                "ts_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "tool": tool_name,
+                "event": "nav_result",
+                "waypoint": res.get("waypoint"),
+                "mode": res.get("mode"),
+                "arrived": res.get("arrived"),
+                "stopped_by": res.get("stopped_by"),
+                "dist_to_goal_m": dist,
+                "elapsed_s": res.get("elapsed_s"),
+                "high_confidence": fp.get("high_confidence") if isinstance(fp, dict) else None,
+                "local_tracked": fp.get("local_tracked") if isinstance(fp, dict) else None,
+                "wall_too_close": fp.get("wall_too_close") if isinstance(fp, dict) else None,
+                "min_clearance_m": fp.get("min_clearance_m") if isinstance(fp, dict) else None,
+                "pose_rejected_reason": fp.get("pose_rejected_reason") if isinstance(fp, dict) else None,
+                "odom_fallback_steps": res.get("odom_fallback_steps"),
+            }
+            with self._audit_lock:
+                with open(self.audit_log_path, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(record, ensure_ascii=False) + chr(10))
+        except Exception:
+            pass
+
+    def _tool_go_to(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        target = args.get("target") or args.get("waypoint") or "home"
+        mode = args.get("mode", "continuous")
+        max_steps = args.get("max_steps", 12)
+        pos_tol_m = args.get("pos_tol_m", 0.06)
+        yaw_tol_deg = args.get("yaw_tol_deg", 6.0)
+        return self._run_nav_to_waypoint(
+            tool_name="et_go_to",
+            target=str(target),
+            mode=str(mode),
+            max_steps=int(max_steps),
+            pos_tol_m=float(pos_tol_m),
+            yaw_tol_deg=float(yaw_tol_deg),
+            wall_timeout_s=120.0,
+        )
+
+    def _tool_localize(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        nav = self._load_et_nav()
+        reference = args.get("reference", "home")
+        try:
+            return nav.localize_against_waypoint(
+                reference=str(reference),
+                lidar_url=ET_DRIVE_LIDAR_URL,
+            )
+        except ValueError as exc:
+            raise SafetyViolation(f"Refused et_localize: {exc}")
+
+    def _tool_go_home(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        waypoint = args.get("waypoint", "home")
+        mode = args.get("mode", "continuous")
+        max_steps = args.get("max_steps", 8)
+        pos_tol_m = args.get("pos_tol_m", 0.06)
+        yaw_tol_deg = args.get("yaw_tol_deg", 6.0)
+        return self._run_nav_to_waypoint(
+            tool_name="et_go_home",
+            target=str(waypoint),
+            mode=str(mode),
+            max_steps=int(max_steps),
+            pos_tol_m=float(pos_tol_m),
+            yaw_tol_deg=float(yaw_tol_deg),
+            wall_timeout_s=120.0,
+        )
 
     def _tool_calibration_status(self, args: Dict[str, Any]) -> Dict[str, Any]:
         return {
@@ -3855,6 +4454,7 @@ class EtMcpExecutor:
     def _fast_unload_path(
         self, arm: str, waypoints: List[Dict[int, int]], speed: float = 0.25,
         soft_grip: bool = False,
+        fast_timing: bool = False,
     ) -> Dict[int, int]:
         """Continuous interpolated path through the given waypoints."""
         for wp in waypoints:
@@ -3871,6 +4471,7 @@ class EtMcpExecutor:
         try:
             if soft_grip:
                 self.adapter.set_torque_limit(arm, 6, UNLOAD_GRIP_TORQUE)
+            last_cmd = None
             for wp in waypoints:
                 delta = max(abs(int(wp[sid]) - start[sid]) for sid in ids)
                 n = max(1, int(math.ceil(delta / float(max_step))))
@@ -3881,8 +4482,17 @@ class EtMcpExecutor:
                     cmd = {sid: int(round(start[sid] + (int(wp[sid]) - start[sid]) * frac)) for sid in ids}
                     if soft_grip and 6 in cmd:
                         cmd[6] = int(wp[6])
-                    self.adapter.write_arm_positions(arm, cmd)
+                    tick_started = time.monotonic()
+                    if fast_timing and last_cmd is not None:
+                        changed = {sid: v for sid, v in cmd.items() if last_cmd.get(sid) != v}
+                        if changed:
+                            self.adapter.write_arm_positions(arm, changed)
+                    else:
+                        self.adapter.write_arm_positions(arm, cmd)
+                    last_cmd = cmd
                     sleep_s = self._tick_sleep_sec()
+                    if fast_timing and sleep_s > 0:
+                        sleep_s = max(0.0, sleep_s - (time.monotonic() - tick_started))
                     if sleep_s > 0 and self.abort_event.wait(sleep_s):
                         raise InterruptedError("Motion aborted by et_stop")
                 start = {sid: int(wp[sid]) for sid in ids}
@@ -3901,6 +4511,7 @@ class EtMcpExecutor:
         arm: str = "left",
         target: str = "pink cup",
         max_retries: int = 1,
+        fast_handover: bool = False,
     ) -> Dict[str, Any]:
         """Lift the cup out of the white bowl and set it back on the cardboard tray.
 
@@ -4123,7 +4734,10 @@ class EtMcpExecutor:
                 attempt_log: Dict[str, Any] = {"attempt": attempt}
                 moved = True
                 self.adapter.set_torque_limit(arm, 6, FULL_TORQUE)
-                fin = self._fast_unload_path(arm, [high], speed=0.25)
+                if fast_handover:
+                    fin = self._fast_unload_path(arm, [high], speed=0.40, fast_timing=True)
+                else:
+                    fin = self._fast_unload_path(arm, [high], speed=0.25)
                 out["steps"].append({"step": "high_above_bowl", "attempt": attempt, "final_ticks": fin})
                 filename = "unload_wrist_above_bowl.jpg" if attempt == 1 else f"unload_wrist_above_bowl_{attempt}.jpg"
                 bowl = local_view(filename)
@@ -4336,14 +4950,14 @@ class EtMcpExecutor:
 
             carry = dict(tray_high)
             carry[6] = close_tick
-            fin = self._fast_unload_path(arm, [carry], speed=0.25, soft_grip=True)
+            fin = self._fast_unload_path(arm, [carry], speed=0.40, soft_grip=True, fast_timing=True)
             out["steps"].append({"step": "transit_over_tray", "final_ticks": fin})
             seat = dict(tray_down)
             seat[6] = close_tick
             near_tray = self._vertical_ticks(arm, UNLOAD_TRAY_X_M, UNLOAD_TRAY_Y_M,
                                              UNLOAD_TRAY_WRIST_Z_M + 0.010, close_tick)
-            self._fast_unload_path(arm, line(carry, near_tray, 8), speed=0.20, soft_grip=True)
-            fin = self._fast_unload_path(arm, line(near_tray, seat, 2), speed=0.10, soft_grip=True)
+            self._fast_unload_path(arm, line(carry, near_tray, 8), speed=0.50, soft_grip=True, fast_timing=True)
+            fin = self._fast_unload_path(arm, line(near_tray, seat, 2), speed=0.25, soft_grip=True, fast_timing=True)
             self._interruptible_pause(0.20)
             out["steps"].append({"step": "vertical_set_down_tray", "final_ticks": fin})
             self.adapter.set_torque_limit(arm, 6, FULL_TORQUE)
@@ -4631,7 +5245,8 @@ class EtMcpExecutor:
 
             held = False
             chosen = None
-            for attempt in range(1, max(0, min(3, int(max_retries))) + 2):
+            max_attempts = max(1, min(3, int(max_retries)))
+            for attempt in range(1, max_attempts + 1):
                 prefix = "" if attempt == 1 else f"attempt_{attempt}_"
                 log: Dict[str, Any] = {"attempt": attempt}
                 out["attempts"].append(log)
@@ -4948,11 +5563,34 @@ class EtMcpExecutor:
                     chosen = p
                     break
 
-                # Not held: do not transit to the bowl; park immediately in finally.
-                out["error"] = (
+                failure = (
                     f"right arm did not confirm a held cup: J6={j6}, "
                     f"pink ratio between jaws={jaw_ratio:.4f}, still_on_tray={still_on_tray}"
                 )
+                log["error"] = failure
+                if attempt < max_attempts:
+                    if self.abort_event.is_set():
+                        raise InterruptedError("Retry aborted by et_stop")
+                    self._unload_grip_override = None
+                    self.adapter.set_torque_limit(arm, 6, FULL_TORQUE)
+                    self._move_arm_interpolated(
+                        arm, {6: opened}, speed=0.45, hold_after=True, apply_hold_limit=False,
+                    )
+                    self.adapter.write_arm_positions(arm, {6: opened})
+                    retry_high = dict(self._rim_approach_via(arm, cx, cy))
+                    retry_high[6] = opened
+                    viol = self._rim_body_violation(arm, retry_high)
+                    if viol:
+                        raise SafetyViolation(f"Refused retry retraction: {viol}")
+                    self._fast_unload_path(arm, [retry_high], speed=0.25)
+                    self._interruptible_pause(0.25)
+                    self._unload_grip_override = int(profile["clamp_torque"])
+                    log["retry"] = True
+                    out["steps"].append({"step": "retry_high_clearance", "attempt": attempt})
+                    out.pop("error", None)
+                    continue
+                # Not held after the final attempt: park in finally.
+                out["error"] = failure
                 break
 
             if not held or chosen is None:
@@ -5012,7 +5650,10 @@ class EtMcpExecutor:
                 pass
             try:
                 if moved:
-                    park = self._tool_park({"speed": 0.4, "arm": arm})
+                    if place_target == "cupholder_and_unload" and out.get("ok") and not self.abort_event.is_set():
+                        park = self._tool_park({"speed": 0.65, "arm": arm, "_handover": True})
+                    else:
+                        park = self._tool_park({"speed": 0.4, "arm": arm})
                     out["park"] = {"parked": bool(park.get("parked")), "torque_disabled": bool(park.get("torque_disabled"))}
             except Exception as exc:
                 out["park"] = {"parked": False, "error": str(exc)[:200]}
@@ -5085,7 +5726,9 @@ class EtMcpExecutor:
             result = self._right_cup_rim_pinch(target, place_target, max_retries=max_retries, z_table_m=z_table_m)
             if place_target == "cupholder_and_unload" and result.get("ok"):
                 t_unload = time.monotonic()
-                unload = self.unload_cup_from_cupholder(arm="left", target=target, max_retries=1)
+                if self.abort_event.is_set():
+                    raise InterruptedError("Handover aborted by et_stop")
+                unload = self.unload_cup_from_cupholder(arm="left", target=target, max_retries=1, fast_handover=True)
                 unload["unload_sec"] = round(time.monotonic() - t_unload, 3)
                 result["unload"] = unload
                 result["ok"] = bool(unload.get("ok"))
@@ -6045,6 +6688,27 @@ class EtMcpExecutor:
             json.dump({"head_locate": head_loc, **summary}, fh, indent=2, ensure_ascii=False)
         return summary
 
+    def _tool_find_and_point(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        """Find a described object with the head camera + LiDAR, optionally approach safely, and point at it."""
+        here = os.path.dirname(os.path.abspath(__file__))
+        for cand in (here, os.path.expanduser("~")):
+            if os.path.isfile(os.path.join(cand, "et_find_point.py")) and cand not in sys.path:
+                sys.path.insert(0, cand)
+        import et_find_point  # pure-stdlib sibling module
+        try:
+            res = et_find_point.find_and_point(self, args)
+        except et_find_point.FindPointError as exc:
+            raise SafetyViolation(str(exc))
+        if isinstance(res, dict) and res.get("ok") is False and not res.get("aborted"):
+            err = res.get("error") or "et_find_and_point fehlgeschlagen"
+            raise SafetyViolation(str(err))
+        if isinstance(res, dict) and res.get("aborted"):
+            raise InterruptedError(str(res.get("error") or "Abgebrochen durch et_stop."))
+        if self._motion_started is False and isinstance(res, dict):
+            pass
+        self._holding_pose = False
+        return res
+
     def execute_tool(self, name: str, args: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Public entry point used by both WebSocket client and unit tests."""
         args = args if isinstance(args, dict) else {}
@@ -6067,6 +6731,11 @@ class EtMcpExecutor:
             "et_locate_object": self._tool_locate_object,
             "et_calibration_status": self._tool_calibration_status,
             "et_calibrate_point": self._tool_calibrate_point,
+            "et_save_waypoint": self._tool_save_waypoint,
+            "et_localize": self._tool_localize,
+            "et_map_start": self._tool_map_start,
+            "et_map_stop": self._tool_map_stop,
+            "et_map_status": self._tool_map_status,
         }
         if name in fast_tools:
             try:
@@ -6085,6 +6754,10 @@ class EtMcpExecutor:
             "et_run_sequence": self._tool_run_sequence,
             "et_park": self._tool_park,
             "et_grasp_object": self._tool_grasp_object,
+            "et_drive": self._tool_drive,
+            "et_go_home": self._tool_go_home,
+            "et_go_to": self._tool_go_to,
+            "et_find_and_point": self._tool_find_and_point,
         }
         handler = handlers.get(name)
         if handler is None:

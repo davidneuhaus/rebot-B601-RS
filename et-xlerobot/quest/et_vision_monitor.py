@@ -107,20 +107,37 @@ def discover_cameras(profiler_output=None):
             profiler_output = res.stdout or ""
         except Exception:
             profiler_output = ""
+    def _is_rs(c):
+        n = (c.get("name") or "").lower()
+        m = (c.get("model_id") or "").lower()
+        u = (c.get("uid") or "").lower()
+        return ("realsense" in n) or ("vendorid_32902" in m and "productid_2771" in m) or ("80860ad3" in u)
     cams = parse_system_profiler_cameras(profiler_output)
+    rs_cams = sorted([c for c in cams if _is_rs(c)], key=_uid_sort_key)
     et_cams = sorted([c for c in cams if _is_et_usb_cam(c)], key=_uid_sort_key)
-    other_cams = [c for c in cams if not _is_et_usb_cam(c)]
+    other_cams = [c for c in cams if not _is_et_usb_cam(c) and not _is_rs(c)]
     uids = {role: None for role in CAMERA_ROLES}
     details = {}
-    if len(et_cams) >= 1:
-        uids["head"] = et_cams[0]["uid"]
-        details["head"] = et_cams[0]
-    if len(et_cams) >= 2:
-        uids["wrist_left"] = et_cams[1]["uid"]
-        details["wrist_left"] = et_cams[1]
-    if len(et_cams) >= 3:
-        uids["wrist_right"] = et_cams[2]["uid"]
-        details["wrist_right"] = et_cams[2]
+    if rs_cams:
+        uids["head"] = rs_cams[0]["uid"]
+        details["head"] = dict(rs_cams[0], source="realsense_d415")
+        wrist_cams = et_cams[-2:] if len(et_cams) >= 2 else et_cams
+        if len(wrist_cams) >= 1:
+            uids["wrist_left"] = wrist_cams[0]["uid"]
+            details["wrist_left"] = wrist_cams[0]
+        if len(wrist_cams) >= 2:
+            uids["wrist_right"] = wrist_cams[1]["uid"]
+            details["wrist_right"] = wrist_cams[1]
+    else:
+        if len(et_cams) >= 1:
+            uids["head"] = et_cams[0]["uid"]
+            details["head"] = et_cams[0]
+        if len(et_cams) >= 2:
+            uids["wrist_left"] = et_cams[1]["uid"]
+            details["wrist_left"] = et_cams[1]
+        if len(et_cams) >= 3:
+            uids["wrist_right"] = et_cams[2]["uid"]
+            details["wrist_right"] = et_cams[2]
     external_cams = [c for c in other_cams if not _is_builtin_or_virtual_cam(c)]
     builtin_cams = [
         c for c in other_cams

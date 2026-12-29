@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+et_realsense.py - Optional Intel RealSense D415 depth + aligned RGB module for E.T. (XLeRobot).
+
+Designed to run behind the `depth.enabled` flag in `~/.et_camera.json` with graceful
+automatic fallback to UVC RGB-only (AVFoundation) whenever `pyrealsense2` is missing or
+cannot open the USB interface (e.g. macOS non-root `failed to set power state`).
+
+Features:
+  1. Aligned depth + color pipeline (rs.align(rs.stream.color))
+  2. Auto-exposure ROI on the lower half of the RGB image (ignores bright windows)
+  3. Depth -> robot-frame obstacle points for et_nav dynamic obstacle layer & et_floor_guard
+  4. 3D grasp target deprojection (cx, cy -> median depth -> camera & robot 3D coordinates)
+"""
+import json
+import math
+import os
+import statistics
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+CAMERA_CONFIG_PATH = os.path.expanduser("~/.et_camera.json")
+
+
+def load_camera_config(path: Optional[str] = None) -> Dict[str, Any]:
+    p = path or CAMERA_CONFIG_PATH
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return {}
+
+
+def is_depth_enabled(cfg: Optional[Dict[str, Any]] = None) -> bool:
+    c = cfg if isinstance(cfg, dict) else load_camera_config()
+    return bool((c.get("depth") or {}).get("enabled", False))
+
+
+def _import_rs():
+    try:
+        import pyrealsense2 as rs  # type: ignore
+        return rs, None
+    except Exception as e:
+        return None, f"pyrealsense2 import failed: {e}"
+
+
+def camera_point_to_robot(xc: float, yc: float, zc: float, mount: Dict[str, Any]) -> Tuple[float, float, float]:
+    """Convert RealSense camera-frame 3D point (x=right, y=down, z=forward) to
+    robot frame (x=forward, y=left, z=up from floor), given mount height_m and pitch_deg
+    (negative pitch_deg means tilted downward, e.g. -35.0)."""
+    h = float(mount.get("height_m", 0.85))
+    pitch_rad = math.radians(float(mount.get("pitch_deg", 0.0)))
+    # In camera frame: forward = zc, down = yc, right = xc.
+    # Pitch down by alpha = -pitch_rad (>0 when looking down):
+    alpha = -pitch_rad
+    cos_a = math.cos(alpha)
+    sin_a = math.sin(alpha)
+    x_fwd = zc * cos_a - yc * sin_a
+    z_up_rel = -(zc * sin_a + yc * cos_a)
+    y_left = -xc
+    z_floor = h + z_up_rel
+    return (x_fwd, y_left, z_floor)
+
+
+def deproject_pixel_pinhole(u: float, v: float, depth_m: float,
+                            fx: float, fy: float, ppx: float, ppy: float) -> Tuple[float, float, float]:
+    """Standard pinhole deprojection (pure Python, works even without rs2_deproject_pixel_to_point)."""
+    xc = (u - ppx) * depth_m / fx
+    yc = (v - ppy) * depth_m / fy
+    zc = depth_m
+    return (xc, yc, zc)
+
+
+class RealSenseD415:
+    """Managed D415 aligned RGB+Depth session with lower-half AE ROI and safe fallback."""
+
+    def __init__(self, cfg: Optional[Dict[str, Any]] = None):
+        self.cfg = cfg if isinstance(cfg, dict) else load_camera_config()
+        self.pipe = None
+        self.align = None
+        self.intrinsics = None
+        self.last_error: Optional[str] = None
+        self._rs = None
+
+    def start(self) -> Tuple[bool, str]:
+        if not is_depth_enabled(self.cfg):
+            self.last_error = "depth.enabled is false in ~/.et_camera.json"
+            return False, self.last_error
+        rs, err = _import_rs()
+        if rs is None:
+            self.last_error = err
+            return False, str(err)
+        self._rs = rs
+        dcfg = self.cfg.get("depth") or {}
+        w = int(dcfg.get("width", 640))
+        h = int(dcfg.get("height", 480))
+        fps = int(dcfg.get("fps", 15))
+        try:
+            pipe = rs.pipeline()
+            rcfg = rs.config()
+            rcfg.enable_stream(rs.stream.color, w, h, rs.format.rgb8, fps)
+            rcfg.enable_stream(rs.stream.depth, w, h, rs.format.z16, fps)
+            prof = pipe.start(rcfg)
+            self.pipe = pipe
+            self.align = rs.align(rs.stream.color)
+            # Configure lower-half AE ROI + backlight compensation on RGB sensor
+            if dcfg.get("ae_roi_lower_half", True):
+                self._apply_ae_roi(prof, w, h)
+            # Warmup frames for AE settle
+            for _ in range(10):
+                fs = pipe.wait_for_frames(3000)
+            afs = self.align.process(fs)
+            cf = afs.get_color_frame()
+            if cf:
+                self.intrinsics = cf.profile.as_video_stream_profile().get_intrinsics()
+            self.last_error = None
+            return True, "ok"
+        except Exception as e:
+            self.last_error = f"RealSense start failed (fallback to UVC RGB): {e}"
+            self.stop()
+            return False, self.last_error
+
+    def _apply_ae_roi(self, prof, w: int, h: int) -> None:
+        rs = self._rs
+        if rs is None:
+            return
+        try:
+            dev = prof.get_device()
+            for sensor in dev.query_sensors():
+                sname = sensor.get_info(rs.camera_info.name)
+                if "rgb" in sname.lower():
+                    if sensor.supports(rs.option.backlight_compensation):
+                        sensor.set_option(rs.option.backlight_compensation, 1.0)
+                    if sensor.supports(rs.option.power_line_frequency):
+                        sensor.set_option(rs.option.power_line_frequency, 1.0)  # 50 Hz Europe
+                    if sensor.is_roi_sensor():
+                        roi_s = sensor.as_roi_sensor()
+                        roi = rs.region_of_interest()
+                        roi.min_x = int(w * 0.10)
+                        roi.max_x = int(w * 0.90)
+                        roi.min_y = int(h * 0.45)  # lower half: floor & table, ignore windows
+                        roi.max_y = int(h * 0.95)
+                        roi_s.set_region_of_interest(roi)
+        except Exception:
+            pass
+
+    def stop(self) -> None:
+        if self.pipe is not None:
+            try:
+                self.pipe.stop()
+            except Exception:
+                pass
+        self.pipe = None
+        self.align = None
+
+    def get_aligned_frames(self, timeout_ms: int = 3000):
+        if self.pipe is None or self.align is None:
+            ok, err = self.start()
+            if not ok:
+                return None, None, err
+        try:
+            fs = self.pipe.wait_for_frames(timeout_ms)
+            afs = self.align.process(fs)
+            cf = afs.get_color_frame()
+            df = afs.get_depth_frame()
+            if not cf or not df:
+                return None, None, "missing color or depth frame"
+            return cf, df, None
+        except Exception as e:
+            self.last_error = str(e)
+            return None, None, self.last_error
+
+    def depth_obstacles(self, depth_frame, step_px: int = 16,
+                        min_z_m: float = 0.05, max_z_m: float = 1.10,
+                        max_range_m: float = 2.0) -> List[Dict[str, float]]:
+        """Sample aligned depth frame and return obstacle points in robot frame
+        (x_m forward, y_m left, z_m above floor) for et_nav dynamic layer & floor guard."""
+        if depth_frame is None or self.intrinsics is None:
+            return []
+        mount = self.cfg.get("mount") or {}
+        rotate_180 = bool(self.cfg.get("rotate_180", False))
+        w = depth_frame.get_width()
+        h = depth_frame.get_height()
+        fx, fy = self.intrinsics.fx, self.intrinsics.fy
+        ppx, ppy = self.intrinsics.ppx, self.intrinsics.ppy
+        pts: List[Dict[str, float]] = []
+        for v in range(step_px // 2, h, step_px):
+            for u in range(step_px // 2, w, step_px):
+                su = (w - 1 - u) if rotate_180 else u
+                sv = (h - 1 - v) if rotate_180 else v
+                d = float(depth_frame.get_distance(su, sv))
+                if d < 0.20 or d > max_range_m:
+                    continue
+                xc, yc, zc = deproject_pixel_pinhole(u, v, d, fx, fy, ppx, ppy)
+                xf, yl, zf = camera_point_to_robot(xc, yc, zc, mount)
+                if min_z_m <= zf <= max_z_m and 0.15 <= xf <= max_range_m and abs(yl) <= 0.65:
+                    pts.append({
+                        "x_m": round(xf, 3),
+                        "y_m": round(yl, 3),
+                        "z_m": round(zf, 3),
+                        "dist_m": round(math.hypot(xf, yl), 3),
+                    })
+        pts.sort(key=lambda p: p["dist_m"])
+        return pts
+
+    def locate_target_3d(self, cx: float, cy: float, depth_frame,
+                         window_px: int = 5) -> Optional[Dict[str, Any]]:
+        """Deproject normalized image target (cx, cy in 0..1) using median depth in a
+        small window around the pixel. Returns camera-frame and robot-frame 3D coordinates."""
+        if depth_frame is None or self.intrinsics is None:
+            return None
+        rotate_180 = bool(self.cfg.get("rotate_180", False))
+        w = depth_frame.get_width()
+        h = depth_frame.get_height()
+        u = max(0, min(w - 1, int(round(cx * (w - 1)))))
+        v = max(0, min(h - 1, int(round(cy * (h - 1)))))
+        samples: List[float] = []
+        r = max(1, int(window_px))
+        for dv in range(-r, r + 1):
+            for du in range(-r, r + 1):
+                uu = max(0, min(w - 1, u + du))
+                vv = max(0, min(h - 1, v + dv))
+                su = (w - 1 - uu) if rotate_180 else uu
+                sv = (h - 1 - vv) if rotate_180 else vv
+                d = float(depth_frame.get_distance(su, sv))
+                if 0.15 <= d <= 4.0:
+                    samples.append(d)
+        if not samples:
+            return None
+        med_d = float(statistics.median(samples))
+        xc, yc, zc = deproject_pixel_pinhole(
+            float(u), float(v), med_d,
+            self.intrinsics.fx, self.intrinsics.fy,
+            self.intrinsics.ppx, self.intrinsics.ppy,
+        )
+        xf, yl, zf = camera_point_to_robot(xc, yc, zc, self.cfg.get("mount") or {})
+        return {
+            "depth_m": round(med_d, 4),
+            "samples": len(samples),
+            "point_3d_cam_m": [round(xc, 4), round(yc, 4), round(zc, 4)],
+            "point_3d_robot_m": [round(xf, 4), round(yl, 4), round(zf, 4)],
+        }
+
+
+def try_locate_3d(cx: float, cy: float, cfg: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    """One-shot helper for et_mcp_client._tool_locate_object. Never raises; returns None
+    if depth is disabled or unavailable (caller keeps RGB-only behaviour)."""
+    c = cfg if isinstance(cfg, dict) else load_camera_config()
+    if not is_depth_enabled(c):
+        return None
+    rs_cam = RealSenseD415(c)
+    try:
+        cf, df, err = rs_cam.get_aligned_frames(timeout_ms=2500)
+        if df is None:
+            return None
+        return rs_cam.locate_target_3d(cx, cy, df)
+    except Exception:
+        return None
+    finally:
+        rs_cam.stop()
+
+
+def probe_status(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Read-only status check for et_status / CLI diagnostics."""
+    c = cfg if isinstance(cfg, dict) else load_camera_config()
+    rs, err = _import_rs()
+    return {
+        "depth_enabled": is_depth_enabled(c),
+        "pyrealsense2_installed": rs is not None,
+        "import_error": err,
+        "fallback_to_uvc": bool((c.get("depth") or {}).get("fallback_to_uvc", True)),
+    }
+
+
+if __name__ == "__main__":
+    print(json.dumps(probe_status(), indent=2))
