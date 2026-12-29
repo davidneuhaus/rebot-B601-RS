@@ -224,9 +224,23 @@ class WheelHealthTests(unittest.TestCase):
 
     def test_temperature(self):
         m = et_nav.WheelHealthMonitor(lambda sid: _health(temp=61))
-        f = m.poll(0.0, -1200, 1200)
+        f = None
+        for i in range(et_nav.WHEEL_TEMP_CONFIRM_SAMPLES):
+            f = m.poll(i * 0.3, -1200, 1200, force=True)
         self.assertEqual(f["fault"], "wheel_overtemperature")
         self.assertIn("warm", f["reason_de"])
+
+    def test_single_temperature_glitch_ignored(self):
+        seq = [28, 60, 28, 29, 61, 28]
+        idx = [0]
+        def rd(sid):
+            return _health(temp=seq[min(idx[0], len(seq) - 1)])
+        m = et_nav.WheelHealthMonitor(rd)
+        f = None
+        for i in range(len(seq)):
+            idx[0] = i
+            f = m.poll(i * 0.3, -1200, 1200, force=True) or f
+        self.assertIsNone(f)
 
     def test_overload_bit(self):
         m = et_nav.WheelHealthMonitor(lambda sid: _health(status=0x20))

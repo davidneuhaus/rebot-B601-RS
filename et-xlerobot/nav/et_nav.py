@@ -3888,6 +3888,7 @@ WHEEL_STALL_TIME_S = 0.7             # ... for longer than this -> stall
 WHEEL_OVERCURRENT_A = 1.5            # sustained current above this ...
 WHEEL_OVERCURRENT_TIME_S = 1.0       # ... for longer than this -> stop
 WHEEL_MAX_TEMP_C = 60.0
+WHEEL_TEMP_CONFIRM_SAMPLES = 3  # consecutive hot reads (~0.75 s) before stopping
 WHEEL_STATUS_OVERLOAD_BIT = 0x20
 WHEEL_STATUS_CURRENT_BIT = 0x08
 WHEEL_STATUS_TEMP_BIT = 0x04
@@ -3960,6 +3961,7 @@ class WheelHealthMonitor:
         self.temp_peak = {9: 0.0, 10: 0.0}
         self.load_peak = {9: 0, 10: 0}
         self.status_seen = {9: 0, 10: 0}
+        self.temp_hot_count: Dict[int, int] = {9: 0, 10: 0}
         self.read_failures = 0
         self.overcurrent_since: Dict[int, Optional[float]] = {9: None, 10: None}
         self.stall_since: Optional[float] = None
@@ -4049,7 +4051,14 @@ class WheelHealthMonitor:
                     ),
                 }
                 return self.fault
-            if tmp >= WHEEL_MAX_TEMP_C or (st & WHEEL_STATUS_TEMP_BIT):
+            # 2026-12-29: single-sample bus glitches (e.g. 28 -> 60 -> 28 °C) must not stop
+            # the drive; require WHEEL_TEMP_CONFIRM_SAMPLES consecutive hot reads unless the
+            # servo itself raises its temperature status bit.
+            if tmp >= WHEEL_MAX_TEMP_C:
+                self.temp_hot_count[sid] = self.temp_hot_count.get(sid, 0) + 1
+            else:
+                self.temp_hot_count[sid] = 0
+            if self.temp_hot_count[sid] >= WHEEL_TEMP_CONFIRM_SAMPLES or (st & WHEEL_STATUS_TEMP_BIT):
                 self.fault = {
                     "fault": "wheel_overtemperature",
                     "wheels": [sid], "temperature_c": tmp,
@@ -4624,6 +4633,80 @@ _BRIDGE_BUS_CACHE: Dict[str, Any] = {"bus": None}
 _LAST_LIVE_SCAN: Dict[str, Any] = {"points": None}
 
 
+
+# ---------------------------------------------------------------------------
+# HETX-97: live local head-camera floor guard
+# ---------------------------------------------------------------------------
+def _load_floor_guard_module():
+    try:
+        import et_floor_guard  # sibling module, pure stdlib
+        return et_floor_guard
+    except Exception:
+        pass
+    try:
+        import importlib.util
+        for cand in (os.path.join(os.path.dirname(os.path.abspath(__file__)), "et_floor_guard.py"),
+                     os.path.expanduser("~/et_floor_guard.py")):
+            if os.path.isfile(cand):
+                spec = importlib.util.spec_from_file_location("et_floor_guard", cand)
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return mod
+    except Exception:
+        pass
+    return None
+
+
+def start_live_floor_guard(enabled: Optional[bool] = None, source: Optional[Any] = None,
+                           config: Optional[Dict[str, Any]] = None) -> Optional[Any]:
+    """Start the camera worker for one drive. Returns None when disabled/unavailable."""
+    fg = _load_floor_guard_module()
+    if fg is None:
+        return None
+    try:
+        cfg = fg.load_live_config()
+        if config:
+            cfg.update(config)
+        if enabled is False or (enabled is None and not cfg.get("enabled", True)):
+            return None
+        live = fg.LiveFloorGuard(config=cfg, source=source)
+        live.start()
+        live._fg_mod = fg
+        return live
+    except Exception:
+        return None
+
+
+def camera_guard_apply(live: Any, s9: int, s10: int, guard_dir: str, near_home: bool,
+                       goal_dist_m: Optional[float], tick: int, trace: List[Dict[str, Any]]):
+    """Returns (s9, s10, stop_info or None). Never raises."""
+    if live is None:
+        return s9, s10, None
+    try:
+        dec = live.decide(guard_dir, near_home=near_home, goal_dist_m=goal_dist_m)
+    except Exception:
+        return s9, s10, None
+    if dec.get("action") == "stop":
+        info = {k: dec.get(k) for k in ("signal", "nearest_m", "obstacles", "age_s", "frame_seq", "reason")}
+        try:
+            info["reason_de"] = live._fg_mod.camera_stop_reason_de(dec)
+        except Exception:
+            info["reason_de"] = "Die Kopfkamera sieht ein Hindernis auf dem Boden. Ich habe angehalten."
+        trace.append({"tick": tick, "action": "camera_floor_obstacle", **info})
+        return 0, 0, info
+    if dec.get("action") == "slow" and guard_dir == "forward":
+        try:
+            n9, n10 = live._fg_mod.apply_camera_decision_to_wheels(s9, s10, dec, clamp=_clamp_wheel_speed)
+        except Exception:
+            n9, n10 = s9, s10
+        if tick % 5 == 0:
+            trace.append({"tick": tick, "action": "camera_slow", "reason": dec.get("reason"),
+                          "speed_scale": dec.get("speed_scale"), "steer_deg": dec.get("steer_deg"),
+                          "side_obstacle": dec.get("side_obstacle"), "wheel_speeds": [n9, n10]})
+        return n9, n10, None
+    return s9, s10, None
+
+
 def go_to_waypoint_continuous(
     set_wheels_fn: Callable[[int, int], None],
     stop_wheels_fn: Callable[[], None],
@@ -4647,6 +4730,8 @@ def go_to_waypoint_continuous(
     use_particle_filter: Optional[bool] = None,
     corridor_scan_fn: Optional[Callable[[], Optional[Sequence[Sequence[float]]]]] = None,
     wheel_health_read_fn: Optional[Callable[[int], Optional[Dict[str, Any]]]] = None,
+    floor_guard: Optional[Any] = None,
+    floor_guard_source: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     Continuous closed-loop 2D LiDAR navigation controller (~5 Hz steering, ~25 Hz safety).
@@ -4997,6 +5082,15 @@ def go_to_waypoint_continuous(
         if prepare_wheels_fn is not None:
             prepare_wheels_fn()
 
+        cam_live = floor_guard
+        cam_owned = False
+        if cam_live is not None and not hasattr(cam_live, "_fg_mod"):
+            cam_live._fg_mod = _load_floor_guard_module()
+        if cam_live is None and (floor_guard_source is not None or _real_robot):
+            cam_live = start_live_floor_guard(source=floor_guard_source)
+            cam_owned = cam_live is not None
+        cam_stop_info: Optional[Dict[str, Any]] = None
+
         while True:
             tick_t0 = _clock()
             if abort_check is not None and abort_check():
@@ -5267,6 +5361,19 @@ def go_to_waypoint_continuous(
                     })
                     break
 
+            # HETX-97: head-camera floor guard (forward motion only).
+            if cam_live is not None and guard_dir == "forward":
+                goal_d = math.hypot(rx - final_goal_x, ry - final_goal_y)
+                s9, s10, cam_stop_info = camera_guard_apply(
+                    cam_live, s9, s10, guard_dir, wp_name == "home", goal_d, ticks_executed, trace)
+                if cam_stop_info is not None:
+                    stopped_by = "camera_floor_obstacle"
+                    try:
+                        set_wheels_fn(0, 0)
+                    except Exception:
+                        pass
+                    break
+
             # HETX-96b: moderate acceleration ramp (deceleration / reversal is immediate).
             now_r = _clock()
             dt_r = max(0.0, min(0.5, now_r - ramp_last_t[0])) if ramp_last_t[0] is not None else control_period_s
@@ -5400,6 +5507,11 @@ def go_to_waypoint_continuous(
             stop_wheels_fn()
         except Exception:
             pass
+        try:
+            if cam_live is not None and cam_owned:
+                cam_live.stop()
+        except Exception:
+            pass
 
     out: Dict[str, Any] = {
         "ok": True,
@@ -5430,6 +5542,16 @@ def go_to_waypoint_continuous(
         out["likelihood_field_build_ms"] = round(pf_field.build_ms, 1)
     if stall_info is not None:
         out["stall"] = stall_info
+    try:
+        if cam_live is not None:
+            out["camera_floor_guard"] = cam_live.summary()
+        else:
+            out["camera_floor_guard"] = {"enabled": False}
+    except Exception:
+        pass
+    if cam_stop_info is not None:
+        out["camera_stop"] = cam_stop_info
+        out["reason_de"] = cam_stop_info.get("reason_de")
     try:
         out["wheel_health"] = wheel_health.summary()
     except Exception:

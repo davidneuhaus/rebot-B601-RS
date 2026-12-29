@@ -754,7 +754,10 @@ LIDAR_CONFIG_KEYS = (
 )
 
 
-def start_lidar_http(port: int = LIDAR_HTTP_PORT):
+_CAM_STREAM_CONTROLLER = []
+
+
+def start_lidar_http(port: int = LIDAR_HTTP_PORT, controller=None):
     """Serve the bridge's single LiDAR reader to local clients only."""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from urllib.parse import urlparse
@@ -789,7 +792,32 @@ def start_lidar_http(port: int = LIDAR_HTTP_PORT):
         def do_GET(self):
             if not self._local():
                 return
-            if urlparse(self.path).path not in ("/api/lidar", "/lidar"):
+            _p = urlparse(self.path).path
+            if _p.startswith("/api/camstream/"):
+                stream = get_head_cam_stream(_CAM_STREAM_CONTROLLER[0]) if _CAM_STREAM_CONTROLLER else None
+                if stream is None:
+                    self._reply(503, {"ok": False, "error": "camera stream unavailable"})
+                    return
+                try:
+                    from urllib.parse import parse_qs
+                    q = parse_qs(urlparse(self.path).query)
+                    if _p == "/api/camstream/start":
+                        res = stream.start(width=int(q.get("width", ["384"])[0]),
+                                           fps=float(q.get("fps", ["10"])[0]))
+                    elif _p == "/api/camstream/stop":
+                        res = stream.stop(force=q.get("force", ["0"])[0] == "1")
+                    elif _p == "/api/camstream/status":
+                        res = stream.status()
+                    else:
+                        self._reply(404, {"ok": False, "error": "not found"})
+                        return
+                    self._reply(200, res)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                except Exception as exc:
+                    self._reply(503, {"ok": False, "error": str(exc)[:200]})
+                return
+            if _p not in ("/api/lidar", "/lidar"):
                 self._reply(404, {"ok": False, "error": "not found"})
                 return
             mod = _load_et_lidar()
@@ -853,6 +881,323 @@ def start_lidar_http(port: int = LIDAR_HTTP_PORT):
     thread = threading.Thread(target=httpd.serve_forever, name="et-lidar-http", daemon=True)
     thread.start()
     return httpd
+
+
+
+# ---- HETX-97: persistent head-camera stream for the local floor guard ----------
+CAM_STREAM_BIN = "/tmp/et_cam_stream_helper"
+CAM_STREAM_DIR = "/tmp/et_cam_stream"
+CAM_STREAM_VERSION = "v1-persistent-bmp"
+SWIFT_CAM_STREAM_SOURCE = r'''
+// Persistent head-camera stream helper for the E.T. floor guard (HETX-97).
+// Keeps the head camera open and writes the latest small frame atomically:
+//   <dir>/latest.bmp  (24-bit BMP, readable by pure-stdlib Python, no sips needed)
+//   <dir>/latest.jpg  (small JPEG)
+//   <dir>/latest.json {"seq", "t_unix", "t_mono", "width", "height", "pid", "fps"}
+// Exits when <dir>/stop exists, when the parent process died, or after max_s seconds.
+// Never calls AVCaptureDevice.requestAccess: if the camera is not already authorized
+// for the responsible app it exits with CAMERA_AUTH_DENIED (no permission prompt).
+import AVFoundation
+import CoreImage
+import ImageIO
+import Foundation
+
+let args = CommandLine.arguments
+guard args.count >= 3 else {
+    fputs("Usage: et_cam_stream <uid> <out_dir> [width=384] [fps=10] [parent_pid=0] [max_s=900]\n", stderr)
+    exit(2)
+}
+let wantedUid = args[1]
+let outDir = args[2]
+let targetW = args.count > 3 ? (Double(args[3]) ?? 384.0) : 384.0
+let targetFps = args.count > 4 ? (Double(args[4]) ?? 10.0) : 10.0
+let parentPid = args.count > 5 ? (Int32(args[5]) ?? 0) : 0
+let maxSeconds = args.count > 6 ? (Double(args[6]) ?? 900.0) : 900.0
+
+let status = AVCaptureDevice.authorizationStatus(for: .video)
+guard status == .authorized else {
+    fputs("CAMERA_AUTH_DENIED:\(status.rawValue)\n", stderr)
+    exit(3)
+}
+
+let discovery = AVCaptureDevice.DiscoverySession(
+    deviceTypes: [.external, .builtInWideAngleCamera],
+    mediaType: .video,
+    position: .unspecified
+)
+var chosen: AVCaptureDevice? = nil
+if wantedUid != "auto" && !wantedUid.isEmpty {
+    chosen = discovery.devices.first(where: { $0.uniqueID == wantedUid })
+}
+guard let dev = chosen else {
+    fputs("CAMERA_NOT_FOUND\n", stderr)
+    exit(4)
+}
+
+try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+let stopPath = outDir + "/stop"
+
+func atomicWrite(_ data: Data, _ path: String) {
+    let tmp = path + ".tmp\(getpid())"
+    if FileManager.default.createFile(atPath: tmp, contents: data) {
+        if rename(tmp, path) != 0 { try? FileManager.default.removeItem(atPath: tmp) }
+    }
+}
+
+func bmpData(_ cg: CGImage) -> Data? {
+    let w = cg.width
+    let h = cg.height
+    let bpr = w * 4
+    var buf = [UInt8](repeating: 0, count: bpr * h)
+    let cs = CGColorSpaceCreateDeviceRGB()
+    let ok: Bool = buf.withUnsafeMutableBytes { ptr -> Bool in
+        guard let ctx = CGContext(data: ptr.baseAddress, width: w, height: h, bitsPerComponent: 8,
+                                  bytesPerRow: bpr, space: cs,
+                                  bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) else { return false }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return true
+    }
+    if !ok { return nil }
+    let rowBytes = w * 3
+    let stride = ((rowBytes + 3) / 4) * 4
+    let pixSize = stride * h
+    var out = Data(capacity: 54 + pixSize)
+    func u16(_ v: Int) { out.append(UInt8(v & 0xff)); out.append(UInt8((v >> 8) & 0xff)) }
+    func u32(_ v: Int) { for i in 0..<4 { out.append(UInt8((v >> (8 * i)) & 0xff)) } }
+    out.append(0x42); out.append(0x4d)
+    u32(54 + pixSize); u16(0); u16(0); u32(54)
+    u32(40); u32(w); u32(h); u16(1); u16(24); u32(0); u32(pixSize); u32(2835); u32(2835); u32(0); u32(0)
+    // CGContext rows are top-down here; BMP stores bottom-up.
+    var pix = [UInt8](repeating: 0, count: pixSize)
+    for y in 0..<h {
+        let srcRow = y * bpr
+        let dstRow = (h - 1 - y) * stride
+        for x in 0..<w {
+            pix[dstRow + x * 3] = buf[srcRow + x * 4]
+            pix[dstRow + x * 3 + 1] = buf[srcRow + x * 4 + 1]
+            pix[dstRow + x * 3 + 2] = buf[srcRow + x * 4 + 2]
+        }
+    }
+    out.append(contentsOf: pix)
+    return out
+}
+
+func jpegData(_ cg: CGImage) -> Data? {
+    let d = NSMutableData()
+    guard let dest = CGImageDestinationCreateWithData(d, "public.jpeg" as CFString, 1, nil) else { return nil }
+    let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.8]
+    CGImageDestinationAddImage(dest, cg, opts as CFDictionary)
+    if CGImageDestinationFinalize(dest) { return d as Data }
+    return nil
+}
+
+final class Streamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+    var frames = 0
+    var seq = 0
+    var lastWrite = 0.0
+    var stamps: [Double] = []
+    let ctx = CIContext()
+    let minInterval: Double
+    init(fps: Double) { self.minInterval = 1.0 / max(1.0, fps) }
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        frames += 1
+        if frames < 5 { return }  // let exposure settle
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - lastWrite < minInterval * 0.85 { return }
+        lastWrite = now
+        guard let imgBuf = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let ci = CIImage(cvPixelBuffer: imgBuf)
+        let scale = min(1.0, CGFloat(targetW) / ci.extent.width)
+        let scaled = scale < 1.0 ? ci.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : ci
+        guard let cg = ctx.createCGImage(scaled, from: scaled.extent) else { return }
+        guard let bmp = bmpData(cg) else { return }
+        atomicWrite(bmp, outDir + "/latest.bmp")
+        if let jpg = jpegData(cg) { atomicWrite(jpg, outDir + "/latest.jpg") }
+        seq += 1
+        stamps.append(now)
+        if stamps.count > 30 { stamps.removeFirst(stamps.count - 30) }
+        var fps = 0.0
+        if stamps.count > 1 { fps = Double(stamps.count - 1) / max(0.001, stamps.last! - stamps.first!) }
+        let meta = "{\"seq\":\(seq),\"t_unix\":\(Date().timeIntervalSince1970),\"width\":\(cg.width),\"height\":\(cg.height),\"pid\":\(getpid()),\"fps\":\(String(format: "%.2f", fps)),\"uid\":\"\(dev.uniqueID)\"}\n"
+        atomicWrite(meta.data(using: .utf8)!, outDir + "/latest.json")
+    }
+}
+
+let session = AVCaptureSession()
+if session.canSetSessionPreset(.vga640x480) {
+    session.sessionPreset = .vga640x480
+} else if session.canSetSessionPreset(.hd1280x720) {
+    session.sessionPreset = .hd1280x720
+}
+do {
+    let input = try AVCaptureDeviceInput(device: dev)
+    if session.canAddInput(input) { session.addInput(input) }
+    let output = AVCaptureVideoDataOutput()
+    output.alwaysDiscardsLateVideoFrames = true
+    let streamer = Streamer(fps: targetFps)
+    let q = DispatchQueue(label: "et.cam.stream")
+    output.setSampleBufferDelegate(streamer, queue: q)
+    if session.canAddOutput(output) { session.addOutput(output) }
+    session.startRunning()
+    print("STREAM_STARTED:\(dev.uniqueID)")
+    fflush(stdout)
+    let t0 = Date()
+    var reason = "max_time"
+    while true {
+        Thread.sleep(forTimeInterval: 0.1)
+        if FileManager.default.fileExists(atPath: stopPath) { reason = "stop_file"; break }
+        if parentPid > 1 && getppid() != parentPid { reason = "parent_gone"; break }
+        if Date().timeIntervalSince(t0) > maxSeconds { reason = "max_time"; break }
+        if Date().timeIntervalSince(t0) > 8.0 && streamer.seq == 0 { reason = "no_frames"; break }
+    }
+    session.stopRunning()
+    let st = "{\"running\":false,\"reason\":\"\(reason)\",\"seq\":\(streamer.seq),\"pid\":\(getpid())}\n"
+    atomicWrite(st.data(using: .utf8)!, outDir + "/stream_exit.json")
+    print("STREAM_EXIT:\(reason):\(streamer.seq)")
+    exit(reason == "no_frames" ? 5 : 0)
+} catch {
+    fputs("CAMERA_ERROR:\(error)\n", stderr)
+    exit(6)
+}
+'''
+
+
+class HeadCamStream(object):
+    """Owns the long-running Swift stream helper (child of the bridge, like et_cam_snap)."""
+
+    def __init__(self, controller):
+        self.ctrl = controller
+        self.lock = threading.Lock()
+        self.proc = None
+        self.started_at = None
+        self.last_error = None
+        self.clients = 0
+
+    def _ensure_helper(self):
+        src_path = CAM_STREAM_BIN + ".swift"
+        if os.path.isfile(CAM_STREAM_BIN) and os.access(CAM_STREAM_BIN, os.X_OK) and os.path.isfile(src_path):
+            try:
+                with open(src_path, "r", encoding="utf-8") as f:
+                    if f.read() == SWIFT_CAM_STREAM_SOURCE:
+                        return CAM_STREAM_BIN
+            except Exception:
+                pass
+        with open(src_path, "w", encoding="utf-8") as f:
+            f.write(SWIFT_CAM_STREAM_SOURCE)
+        t0 = time.time()
+        res = subprocess.run(["/usr/bin/swiftc", "-O", src_path, "-o", CAM_STREAM_BIN],
+                             capture_output=True, text=True, timeout=180)
+        if res.returncode == 0 and os.path.isfile(CAM_STREAM_BIN):
+            print(f"[ET-Bridge] Compiled Swift camera stream helper ({time.time() - t0:.1f}s)", flush=True)
+            return CAM_STREAM_BIN
+        self.last_error = "swiftc failed: " + (res.stderr or "")[:300]
+        return None
+
+    def _alive(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def _latest_meta(self):
+        try:
+            with open(os.path.join(CAM_STREAM_DIR, "latest.json")) as f:
+                m = json.load(f)
+            m["age_s"] = round(max(0.0, time.time() - float(m.get("t_unix", 0))), 3)
+            return m
+        except Exception:
+            return None
+
+    def head_uid(self):
+        try:
+            return self.ctrl.get_camera_uid("head") or ""
+        except Exception:
+            return ""
+
+    def start(self, width=384, fps=10, wait_s=6.0):
+        with self.lock:
+            if self.ctrl.sim:
+                return {"ok": False, "running": False, "error": "sim mode"}
+            if not self._alive():
+                helper = self._ensure_helper()
+                if not helper:
+                    return {"ok": False, "running": False, "error": self.last_error or "helper unavailable"}
+                uid = self.head_uid()
+                if not uid:
+                    return {"ok": False, "running": False, "error": "head camera uid unknown"}
+                os.makedirs(CAM_STREAM_DIR, exist_ok=True)
+                for n in ("stop", "latest.json", "stream_exit.json"):
+                    try:
+                        os.unlink(os.path.join(CAM_STREAM_DIR, n))
+                    except OSError:
+                        pass
+                log = open(os.path.join(CAM_STREAM_DIR, "helper.log"), "ab")
+                self.proc = subprocess.Popen(
+                    [helper, uid, CAM_STREAM_DIR, str(int(width)), str(float(fps)), str(os.getpid()), "900"],
+                    stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=False)
+                self.started_at = time.time()
+                self.clients = 0
+            self.clients += 1
+            proc = self.proc
+        t0 = time.time()
+        while time.time() - t0 < wait_s:
+            m = self._latest_meta()
+            if m and m.get("pid") == proc.pid and m.get("age_s", 99) < 1.0:
+                return {"ok": True, "running": True, "pid": proc.pid, "head_uid": self.head_uid(),
+                        "first_frame_s": round(time.time() - t0, 2), "latest": m, "dir": CAM_STREAM_DIR}
+            if proc.poll() is not None:
+                err = ""
+                try:
+                    with open(os.path.join(CAM_STREAM_DIR, "helper.log")) as f:
+                        err = f.read()[-300:]
+                except Exception:
+                    pass
+                self.last_error = "helper exited rc=%s %s" % (proc.returncode, err.strip())
+                return {"ok": False, "running": False, "error": self.last_error}
+            time.sleep(0.05)
+        return {"ok": False, "running": self._alive(), "error": "no frame within %.1fs" % wait_s}
+
+    def stop(self, force=False):
+        with self.lock:
+            self.clients = max(0, self.clients - 1)
+            if self.clients > 0 and not force:
+                return {"ok": True, "running": self._alive(), "clients": self.clients}
+            proc = self.proc
+            if proc is None or proc.poll() is not None:
+                self.proc = None
+                return {"ok": True, "running": False}
+            try:
+                with open(os.path.join(CAM_STREAM_DIR, "stop"), "w") as f:
+                    f.write("stop\n")
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=2.0)
+        except Exception:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        with self.lock:
+            self.proc = None
+        return {"ok": True, "running": False, "exit_code": proc.returncode}
+
+    def status(self):
+        alive = self._alive()
+        return {"ok": True, "running": alive, "pid": self.proc.pid if alive else None,
+                "clients": self.clients, "head_uid": self.head_uid(), "latest": self._latest_meta(),
+                "last_error": self.last_error, "version": CAM_STREAM_VERSION, "dir": CAM_STREAM_DIR}
+
+
+_HEAD_CAM_STREAM = None
+
+
+def get_head_cam_stream(controller):
+    global _HEAD_CAM_STREAM
+    if _HEAD_CAM_STREAM is None:
+        _HEAD_CAM_STREAM = HeadCamStream(controller)
+    return _HEAD_CAM_STREAM
 
 
 def lidar_wheel_guard(speed9: int, speed10: int) -> dict:
@@ -2084,6 +2429,28 @@ def _build_mcp_client(controller: ETRobotController, mcp_url: str, token: str):
                 self.ctrl.right.stop_wheel(9)
                 self.ctrl.right.stop_wheel(10)
 
+        def read_wheel_voltages(self):
+            bus = self._ensure_open("right")
+            return {wid: bus.read_voltage(wid) for wid in (9, 10)}
+
+        def prepare_wheels(self):
+            bus = self._ensure_open("right")
+            for wid in (9, 10):
+                bus.write_bytes(wid, REG_GOAL_SPEED, struct.pack("<H", 0))
+                bus.write_bytes(wid, 33, bytes([1]))   # wheel mode
+                bus.write_bytes(wid, 41, bytes([20]))  # gentle acceleration
+                bus.set_torque(wid, True)
+
+        def set_wheel_speeds(self, speed9, speed10):
+            bus = self._ensure_open("right")
+            bus.write_bytes(9, REG_GOAL_SPEED, struct.pack("<H", encode_wheel_signed(int(speed9))))
+            bus.write_bytes(10, REG_GOAL_SPEED, struct.pack("<H", encode_wheel_signed(int(speed10))))
+
+        def stop_wheels_torque_off(self):
+            bus = self._ensure_open("right")
+            for wid in (9, 10):
+                bus.stop_wheel(wid)  # reg 46 = 0, then reg 40 = 0
+
         def _vision_locate_url(self) -> str:
             base = mcp_url.strip()
             if base.startswith("wss://"):
@@ -2332,7 +2699,8 @@ async def main():
             lidar_mod = _load_et_lidar()
             if lidar_mod is not None:
                 lidar_mod.get_shared_reader()
-            lidar_http = start_lidar_http()
+            _CAM_STREAM_CONTROLLER[:] = [controller]
+            lidar_http = start_lidar_http(controller=controller)
             print(f"[ET-Bridge] LiDAR API on http://{LIDAR_HTTP_HOST}:{LIDAR_HTTP_PORT}/api/lidar", flush=True)
         except Exception as e:
             print(f"[ET-Bridge] LiDAR API unavailable: {e!r}", flush=True)
@@ -2350,6 +2718,11 @@ async def main():
             lidar_reader = getattr(_ET_LIDAR, "_SHARED", None)
             if lidar_reader is not None:
                 lidar_reader.stop()
+        try:
+            if _HEAD_CAM_STREAM is not None:
+                _HEAD_CAM_STREAM.stop(force=True)
+        except Exception:
+            pass
         controller._cancel_rps_watchdog()
         if mcp_client is not None:
             mcp_client.stop()

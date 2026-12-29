@@ -2423,6 +2423,16 @@ class EtMcpExecutor:
         reason = None
         t0 = time.monotonic()
         moved = False
+        cam_live = None
+        cam_stop_info = None
+        cam_trace: List[Dict[str, Any]] = []
+        cam_slow_active = False
+        cam_ticks = 0
+        if direction == "forward":
+            try:
+                cam_live = self._load_et_nav().start_live_floor_guard()
+            except Exception:
+                cam_live = None
         try:
             self._motion_started = True
             adapter.prepare_wheels()
@@ -2451,6 +2461,24 @@ class EtMcpExecutor:
                         stopped_by = "wheel_health_stop"
                         reason = wheel_fault.get("reason_de")
                         break
+                if cam_live is not None:
+                    cam_ticks += 1
+                    try:
+                        nav_c = self._load_et_nav()
+                        n9, n10, cam_stop_info = nav_c.camera_guard_apply(
+                            cam_live, s9, s10, "forward", False, None, cam_ticks, cam_trace)
+                    except Exception:
+                        n9, n10, cam_stop_info = s9, s10, None
+                    if cam_stop_info is not None:
+                        stopped_by = "camera_floor_obstacle"
+                        reason = cam_stop_info.get("reason_de")
+                        break
+                    if (n9, n10) != (s9, s10):
+                        adapter.set_wheel_speeds(n9, n10)
+                        cam_slow_active = True
+                    elif cam_slow_active:
+                        adapter.set_wheel_speeds(s9, s10)
+                        cam_slow_active = False
                 remaining = duration - (time.monotonic() - t0)
                 time.sleep(max(0.0, min(ET_DRIVE_POLL_S, remaining)))
         finally:
@@ -2466,6 +2494,11 @@ class EtMcpExecutor:
                 adapter.stop_wheels_torque_off()
             except Exception:
                 pass
+            if cam_live is not None:
+                try:
+                    cam_live.stop()
+                except Exception:
+                    pass
         elapsed = time.monotonic() - t0
         settled_m = None
         if guarded:
@@ -2498,6 +2531,14 @@ class EtMcpExecutor:
             res["error_de"] = wheel_fault.get("reason_de")
         if reason:
             res["reason"] = reason
+        if direction == "forward":
+            try:
+                res["camera_floor_guard"] = cam_live.summary() if cam_live is not None else {"enabled": False}
+            except Exception:
+                pass
+            if cam_stop_info is not None:
+                res["camera_stop"] = cam_stop_info
+                res["reason_de"] = cam_stop_info.get("reason_de")
         return res
 
     def _tool_stop(self, args: Dict[str, Any]) -> Dict[str, Any]:

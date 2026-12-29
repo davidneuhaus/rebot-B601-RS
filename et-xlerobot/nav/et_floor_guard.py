@@ -964,6 +964,421 @@ def floor_guard_hook(image=None, image_path=None, guard=None, debug_path=None):
                 "error": "%s: %s" % (type(e).__name__, e), "version": VERSION}
 
 
+
+# --------------------------------------------------------------------------
+# HETX-97: LIVE integration (persistent head-camera stream + nav supervisor)
+# --------------------------------------------------------------------------
+import shutil
+import threading
+import urllib.request
+
+LIVE_VERSION = "floor_guard_live_v1"
+STREAM_DIR = "/tmp/et_cam_stream"
+STREAM_BASE_URL = "http://127.0.0.1:8767"
+LIVE_CONFIG_PATH = os.path.expanduser("~/.et_floor_guard.json")
+LIVE_LOG_DIR = os.path.expanduser("~/et_floor_guard_work/last_drive")
+
+LIVE_DEFAULTS = {
+    "enabled": True,
+    "poll_hz": 5.0,
+    "slow_scale": 0.5,
+    "stale_unknown_s": 0.6,
+    "stale_slow_s": 2.0,
+    "side_brush_m": 0.40,
+    "side_speed_scale": 0.7,
+    "side_steer_deg": 10.0,
+    "home_dock_radius_m": 0.5,
+    "stop_distance_m": 0.75,
+    "slow_distance_m": 1.25,
+    "log_frames": False,
+    "log_max_frames": 400,
+    "stream_width": 384,
+    "stream_fps": 10,
+    # detector overrides (passed to FloorGuard)
+    "detector": {},
+}
+
+
+def load_live_config(path=None):
+    cfg = dict(LIVE_DEFAULTS)
+    p = path or LIVE_CONFIG_PATH
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                if k in cfg:
+                    cfg[k] = v
+    except Exception:
+        pass
+    return cfg
+
+
+def _http_json(url, timeout=3.0):
+    req = urllib.request.Request(url, headers={"Host": "127.0.0.1:8767"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+class StreamFrameSource(object):
+    """Reads the latest frame written by the bridge-owned persistent stream helper.
+
+    start()/stop() talk to the bridge's local HTTP API (127.0.0.1:8767), so the Swift
+    helper is always a child of the bridge process (same camera permission context).
+    Falls back to the bridge snapshot helper (/tmp/et_cam_snap) if the stream fails.
+    """
+
+    def __init__(self, stream_dir=STREAM_DIR, base_url=STREAM_BASE_URL, allow_snapshot_fallback=True,
+                 snapshot_period_s=2.5):
+        self.dir = stream_dir
+        self.base = base_url.rstrip("/")
+        self.allow_snapshot_fallback = allow_snapshot_fallback
+        self.snapshot_period_s = snapshot_period_s
+        self.mode = None
+        self.started = False
+        self.last_seq = None
+        self.last_snapshot_t = 0.0
+        self.info = {}
+        self.errors = []
+
+    def start(self, wait_s=6.0):
+        try:
+            r = _http_json(self.base + "/api/camstream/start", timeout=max(3.0, wait_s + 4.0))
+            self.info = r
+            if r.get("ok") and r.get("running"):
+                self.mode = "stream"
+                self.started = True
+                return True
+            self.errors.append("stream: %s" % str(r.get("error") or r)[:160])
+        except Exception as e:
+            self.errors.append("stream: %s: %s" % (type(e).__name__, e))
+        if self.allow_snapshot_fallback and os.access("/tmp/et_cam_snap", os.X_OK):
+            self.mode = "snapshot"
+            self.started = True
+            return True
+        self.mode = None
+        return False
+
+    def status(self):
+        try:
+            return _http_json(self.base + "/api/camstream/status", timeout=2.0)
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def stop(self):
+        if self.mode == "stream" or self.started:
+            try:
+                _http_json(self.base + "/api/camstream/stop", timeout=3.0)
+            except Exception:
+                pass
+        self.started = False
+
+    def _read_stream(self):
+        meta_p = os.path.join(self.dir, "latest.json")
+        try:
+            with open(meta_p, "r") as f:
+                meta = json.load(f)
+        except Exception:
+            return None
+        seq = meta.get("seq")
+        if seq == self.last_seq:
+            return None
+        for name in ("latest.bmp", "latest.jpg"):
+            p = os.path.join(self.dir, name)
+            try:
+                with open(p, "rb") as f:
+                    data = f.read()
+            except Exception:
+                continue
+            if len(data) < 100:
+                continue
+            if name.endswith(".bmp") and data[:2] != b"BM":
+                continue
+            self.last_seq = seq
+            age = max(0.0, time.time() - float(meta.get("t_unix", 0.0)))
+            return {"data": data, "seq": seq, "age_s": age, "source": "stream",
+                    "stream_fps": meta.get("fps")}
+        return None
+
+    def _read_snapshot(self):
+        now = time.monotonic()
+        if now - self.last_snapshot_t < self.snapshot_period_s:
+            return None
+        self.last_snapshot_t = now
+        uid = "auto"
+        try:
+            st = self.status()
+            uid = st.get("head_uid") or "auto"
+        except Exception:
+            pass
+        fd, out = tempfile.mkstemp(prefix="et_fg_snap_", suffix=".jpg")
+        os.close(fd)
+        try:
+            r = subprocess.run(["/tmp/et_cam_snap", uid, out], stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, timeout=8)
+            if r.returncode != 0:
+                self.errors.append("snapshot rc=%s" % r.returncode)
+                return None
+            with open(out, "rb") as f:
+                data = f.read()
+        except Exception as e:
+            self.errors.append("snapshot: %s" % e)
+            return None
+        finally:
+            try:
+                os.unlink(out)
+            except OSError:
+                pass
+        self.last_seq = (self.last_seq or 0) + 1
+        return {"data": data, "seq": self.last_seq, "age_s": 0.0, "source": "snapshot"}
+
+    def read_new(self):
+        if self.mode == "stream":
+            fr = self._read_stream()
+            if fr is None:
+                # stream died? check status occasionally
+                return None
+            return fr
+        if self.mode == "snapshot":
+            return self._read_snapshot()
+        return None
+
+
+class LiveFloorGuard(object):
+    """Background worker: polls the latest head-camera frame at ~poll_hz, analyses it
+    locally and keeps the newest decision. The control loop only calls decide()."""
+
+    def __init__(self, config=None, source=None, log_dir=None, clock=None):
+        self.cfg = dict(LIVE_DEFAULTS)
+        self.cfg.update(config or load_live_config())
+        det = dict(self.cfg.get("detector") or {})
+        det.setdefault("stop_distance_m", self.cfg["stop_distance_m"])
+        det.setdefault("slow_distance_m", self.cfg["slow_distance_m"])
+        self.guard = FloorGuard(det)
+        self.source = source if source is not None else StreamFrameSource()
+        self.log_dir = log_dir or LIVE_LOG_DIR
+        self.clock = clock or time.monotonic
+        self.lock = threading.Lock()
+        self.latest = None          # dict(result, t_frame, seq)
+        self.thread = None
+        self.stop_evt = threading.Event()
+        self.started_ok = False
+        self.start_error = None
+        self.stats = {"frames_processed": 0, "latency_ms_sum": 0.0, "latency_ms_max": 0.0,
+                      "raw_counts": {"floor_clear": 0, "slow": 0, "stop": 0},
+                      "errors": 0, "decisions": {}, "logged_frames": 0}
+        self.last_signal = None
+        self.t_started = None
+        self.first_frame_t = None
+
+    # ---- lifecycle ----
+    def start(self):
+        self.t_started = self.clock()
+        if self.cfg.get("log_frames"):
+            try:
+                if os.path.isdir(self.log_dir):
+                    shutil.rmtree(self.log_dir)
+                os.makedirs(self.log_dir)
+            except Exception:
+                pass
+        try:
+            self.started_ok = bool(self.source.start())
+        except Exception as e:
+            self.started_ok = False
+            self.start_error = str(e)
+        if not self.started_ok and self.start_error is None:
+            self.start_error = "; ".join(getattr(self.source, "errors", []) or ["no frame source"])[:200]
+        self.thread = threading.Thread(target=self._run, name="et-floor-guard", daemon=True)
+        self.thread.start()
+        return self.started_ok
+
+    def stop(self):
+        self.stop_evt.set()
+        if self.thread is not None:
+            self.thread.join(timeout=3.0)
+        try:
+            self.source.stop()
+        except Exception:
+            pass
+
+    def _run(self):
+        period = 1.0 / max(1.0, float(self.cfg.get("poll_hz", 5.0)))
+        while not self.stop_evt.is_set():
+            t0 = self.clock()
+            try:
+                fr = self.source.read_new()
+            except Exception:
+                fr = None
+            if fr is not None:
+                self._process(fr)
+            dt = self.clock() - t0
+            self.stop_evt.wait(max(0.005, period - dt))
+
+    def _process(self, fr):
+        dbg = None
+        if self.cfg.get("log_frames") and self.stats["logged_frames"] < int(self.cfg.get("log_max_frames", 400)):
+            dbg = os.path.join(self.log_dir, "f%04d.png" % (self.stats["frames_processed"] + 1))
+        t0 = time.perf_counter()
+        res = floor_guard_hook(image=fr["data"], guard=self.guard, debug_path=dbg)
+        lat = (time.perf_counter() - t0) * 1000.0
+        now = self.clock()
+        t_frame = now - float(fr.get("age_s", 0.0))
+        with self.lock:
+            self.latest = {"res": res, "t_frame": t_frame, "seq": fr.get("seq"),
+                           "source": fr.get("source"), "latency_ms": lat}
+            s = self.stats
+            s["frames_processed"] += 1
+            s["latency_ms_sum"] += lat
+            s["latency_ms_max"] = max(s["latency_ms_max"], lat)
+            raw = res.get("raw_signal", res.get("signal", "slow"))
+            if res.get("error"):
+                s["errors"] += 1
+            s["raw_counts"][raw] = s["raw_counts"].get(raw, 0) + 1
+            if dbg and res.get("debug_png"):
+                s["logged_frames"] += 1
+            if self.first_frame_t is None:
+                self.first_frame_t = now
+        if dbg and res.get("debug_png"):
+            try:
+                with open(os.path.join(self.log_dir, "f%04d.json" % self.stats["frames_processed"]), "w") as f:
+                    json.dump({k: res.get(k) for k in ("signal", "raw_signal", "nearest_m", "obstacles", "reason")}, f)
+            except Exception:
+                pass
+
+    # ---- decision for the control loop (never blocks on camera/analysis) ----
+    def decide(self, guard_dir, near_home=False, goal_dist_m=None):
+        out = {"action": "none", "speed_scale": 1.0, "steer_deg": 0.0}
+        if guard_dir != "forward":
+            out["reason"] = "ignored_" + str(guard_dir)
+            return out
+        now = self.clock()
+        with self.lock:
+            latest = dict(self.latest) if self.latest else None
+        if latest is None:
+            ref = self.first_frame_t or self.t_started or now
+            if now - ref > float(self.cfg["stale_slow_s"]):
+                out.update(action="slow", speed_scale=float(self.cfg["slow_scale"]), reason="camera_no_frames")
+            else:
+                out["reason"] = "camera_warming_up"
+            self._count(out)
+            return out
+        age = now - latest["t_frame"]
+        res = latest["res"]
+        out["age_s"] = round(age, 3)
+        out["frame_seq"] = latest.get("seq")
+        if age > float(self.cfg["stale_unknown_s"]):
+            if age > float(self.cfg["stale_slow_s"]):
+                out.update(action="slow", speed_scale=float(self.cfg["slow_scale"]), reason="camera_stale")
+            else:
+                out["reason"] = "camera_frame_old"
+            self._count(out)
+            return out
+        sig = res.get("signal", "slow")
+        obs = list(res.get("obstacles") or [])
+        center = [o for o in obs if o.get("lane") == "center"]
+        side = [o for o in obs if o.get("lane") == "side"]
+        dock = bool(near_home and goal_dist_m is not None
+                    and goal_dist_m <= float(self.cfg["home_dock_radius_m"]))
+        stop_d = float(self.cfg["stop_distance_m"])
+        slow_d = float(self.cfg["slow_distance_m"])
+        if dock:
+            # near home (glass wall / shelf): only centre-lane floor obstacles count
+            nc = min([o["distance_m"] for o in center], default=None)
+            if nc is not None and nc <= stop_d and res.get("raw_signal") == "stop":
+                sig = "stop"
+            elif nc is not None and nc <= slow_d:
+                sig = "slow"
+            else:
+                sig = "floor_clear"
+            out["home_dock_center_only"] = True
+        out["signal"] = sig
+        out["nearest_m"] = res.get("nearest_m")
+        if sig == "stop":
+            out.update(action="stop", reason="camera_floor_obstacle",
+                       obstacles=[{k: o.get(k) for k in ("lane", "side", "distance_m", "bbox", "kind")}
+                                  for o in obs[:4]])
+            self._count(out)
+            return out
+        if sig == "slow":
+            out.update(action="slow", speed_scale=float(self.cfg["slow_scale"]),
+                       reason=res.get("reason") or "camera_slow")
+        # side lanes: something E.T. could brush -> slow + steer away
+        if not dock:
+            brush = float(self.cfg["side_brush_m"])
+            close = [o for o in side if o.get("distance_m", 9) <= brush]
+            if close:
+                o = min(close, key=lambda o: o["distance_m"])
+                steer = float(self.cfg["side_steer_deg"])
+                if o.get("side") == "left":
+                    steer = -steer
+                elif o.get("side") != "right":
+                    steer = 0.0
+                out["speed_scale"] = min(out["speed_scale"], float(self.cfg["side_speed_scale"]))
+                out["steer_deg"] = steer
+                if out["action"] == "none":
+                    out["action"] = "slow"
+                out["side_obstacle"] = {"side": o.get("side"), "distance_m": o.get("distance_m")}
+                out["reason"] = "camera_side_obstacle"
+        self._count(out)
+        return out
+
+    def _count(self, out):
+        key = out.get("action", "none")
+        if key == "none":
+            key = "clear" if out.get("signal") == "floor_clear" else out.get("reason", "none")
+        d = self.stats["decisions"]
+        d[key] = d.get(key, 0) + 1
+        self.last_signal = out.get("signal") or out.get("reason")
+
+    def summary(self):
+        s = self.stats
+        n = s["frames_processed"]
+        return {
+            "version": LIVE_VERSION,
+            "enabled": True,
+            "source": getattr(self.source, "mode", None),
+            "started_ok": self.started_ok,
+            "start_error": self.start_error,
+            "frames_processed": n,
+            "avg_latency_ms": round(s["latency_ms_sum"] / n, 1) if n else None,
+            "max_latency_ms": round(s["latency_ms_max"], 1) if n else None,
+            "raw_counts": dict(s["raw_counts"]),
+            "decision_counts": dict(s["decisions"]),
+            "errors": s["errors"],
+            "last_signal": self.last_signal,
+            "logged_frames": s["logged_frames"],
+            "log_dir": self.log_dir if self.cfg.get("log_frames") else None,
+        }
+
+
+def apply_camera_decision_to_wheels(s9, s10, dec, clamp=None):
+    """Scale forward speed and add a steering bias (forward: wheel 9 negative, 10 positive)."""
+    if not dec or dec.get("action") != "slow":
+        return s9, s10
+    scale = float(dec.get("speed_scale", 1.0))
+    steer = float(dec.get("steer_deg", 0.0))
+    fwd9 = -float(s9)
+    fwd10 = float(s10)
+    base = 0.5 * (fwd9 + fwd10)
+    diff = 0.5 * (fwd10 - fwd9)
+    base *= scale
+    diff += 14.0 * steer * 0.5
+    n9 = int(round(-(base - diff)))
+    n10 = int(round(base + diff))
+    if clamp:
+        n9, n10 = clamp(n9), clamp(n10)
+    return n9, n10
+
+
+def camera_stop_reason_de(dec):
+    obs = (dec or {}).get("obstacles") or []
+    if obs:
+        o = obs[0]
+        where = {"left": "links", "right": "rechts", "center": "mittig"}.get(o.get("side"), "vorne")
+        return ("Die Kopfkamera sieht ein Hindernis auf dem Boden vor E.T. (%s, ca. %.2f m). "
+                "Ich habe angehalten." % (where, float(o.get("distance_m") or 0.0)))
+    return "Die Kopfkamera sieht ein Hindernis auf dem Boden vor E.T. Ich habe angehalten."
+
 # --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
