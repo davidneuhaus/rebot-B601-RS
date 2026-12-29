@@ -91,8 +91,9 @@ DEFAULT_CONFIG = {
     # obstacle only in the side bands of the corridor -> slow if closer than side_slow_distance_m
     "center_lane_top": 0.09,
     "center_lane_bottom": 0.19,
-    "side_slow_distance_m": 0.70,
-    "side_min_area_frac": 0.008,
+    "side_slow_distance_m": 0.50,
+    "side_min_area_frac": 0.015,
+    "center_min_frac": 0.25,
     # obstacles
     "min_blob_frac": 0.0035,  # min blob area as fraction of corridor area
     "close_gap_px": 1,
@@ -102,7 +103,7 @@ DEFAULT_CONFIG = {
     "strip_min_frac": 0.60,
     # decision distances (metres, approximate)
     "stop_distance_m": 0.75,
-    "slow_distance_m": 1.25,
+    "slow_distance_m": 1.12,
     # row (fraction of image height) -> distance ahead of robot (m), linear interp.
     # Coarse default for head tilt ~2048; calibrate on the robot.
     "row_distance": [[0.45, 2.30], [0.50, 1.70], [0.55, 1.30], [0.60, 1.02],
@@ -228,7 +229,16 @@ def _read_png(data):
 def _jpeg_to_bmp_bytes(jpeg_bytes=None, path=None):
     sips = "/usr/bin/sips"
     if not os.path.exists(sips):
-        raise RuntimeError("JPEG decoding needs macOS sips (or pass BMP/PNG)")
+        try:
+            import io
+            from PIL import Image as _PILImage
+            im = _PILImage.open(path) if path is not None else _PILImage.open(io.BytesIO(jpeg_bytes))
+            im = im.convert("RGB")
+            buf = io.BytesIO()
+            im.save(buf, format="BMP")
+            return buf.getvalue()
+        except Exception:
+            raise RuntimeError("JPEG decoding needs macOS sips (or pass BMP/PNG)")
     tmpdir = tempfile.mkdtemp(prefix="et_floor_")
     try:
         src = path
@@ -721,15 +731,44 @@ def analyze_rgb(w, h, rgb, config=None, debug_path=None, source=None):
         dist = row_to_distance(contact_yf, cfg)
         cx = (sum(xs) / float(len(xs))) / float(w)
         center_pts = []
+        left_edge_pts = 0
+        right_edge_pts = 0
         for x, y in orig:
-            lo, hi = G.center_bounds(y)
-            if lo <= x <= hi:
+            lo_c, hi_c = G.center_bounds(y)
+            if lo_c <= x <= hi_c:
                 center_pts.append((x, y))
-        in_center = len(center_pts) >= max(4, 0.12 * len(orig))
+            lo_o, hi_o = G.bounds[y]
+            if x <= lo_o + 2:
+                left_edge_pts += 1
+            if x >= hi_o - 2:
+                right_edge_pts += 1
+        touches_side_edge = (left_edge_pts >= 4) or (right_edge_pts >= 4)
+        center_frac = len(center_pts) / float(max(1, len(orig)))
+        center_span_frac = 0.0
+        if center_pts:
+            c_ybot = max(p[1] for p in center_pts)
+            lo_b, hi_b = G.center_bounds(c_ybot)
+            band_xs = [p[0] for p in center_pts if p[1] >= c_ybot - 3]
+            if band_xs:
+                center_span_frac = (max(band_xs) - min(band_xs) + 1) / float(max(1, hi_b - lo_b + 1))
+        # A different floor colour entering from the left/right corridor edge (e.g. dark
+        # hallway tiles through an open door, mat/kitchen border at the side) must not
+        # trigger a center-lane STOP.
+        is_side_floor_region = (
+            touches_side_edge
+            and center_frac < 0.42
+            and center_span_frac < 0.55
+            and abs(cx - cfg["center_x"]) > 0.11
+        )
+        c_min_frac = float(cfg.get("center_min_frac", 0.25))
+        in_center = (not is_side_floor_region) and (
+            len(center_pts) >= max(6, int(c_min_frac * len(orig)))
+            or (len(center_pts) >= 6 and center_span_frac >= 0.30)
+        )
         if in_center:
             contact_yf = (max(p[1] for p in center_pts) + 1) / float(h)
             dist = row_to_distance(contact_yf, cfg)
-        obstacles.append({
+        obs_entry = {
             "lane": "center" if in_center else "side",
             "bbox": [round(x0 / float(w), 3), round(ytop / float(h), 3),
                      round((x1 - x0 + 1) / float(w), 3), round((ybot - ytop + 1) / float(h), 3)],
@@ -739,7 +778,10 @@ def analyze_rgb(w, h, rgb, config=None, debug_path=None, source=None):
             "contact_row": round(contact_yf, 3),
             "distance_m": round(dist, 2),
             "side": "left" if cx < cfg["center_x"] - 0.08 else ("right" if cx > cfg["center_x"] + 0.08 else "center"),
-        })
+        }
+        if is_side_floor_region:
+            obs_entry["kind"] = "floor_edge_region"
+        obstacles.append(obs_entry)
     strip = _detect_strip(F, G, selfm)
     if strip is not None:
         obstacles.append(strip)
@@ -747,6 +789,7 @@ def analyze_rgb(w, h, rgb, config=None, debug_path=None, source=None):
     floor_frac = floor_count / float(max(1, corridor))
     center_obs = [o for o in obstacles if o["lane"] == "center"]
     side_obs = [o for o in obstacles if o["lane"] == "side"
+                and o.get("kind") != "floor_edge_region"
                 and o["area_frac"] >= cfg["side_min_area_frac"]]
     nearest = center_obs[0]["distance_m"] if center_obs else None
     nearest_any = obstacles[0]["distance_m"] if obstacles else None
@@ -1276,7 +1319,7 @@ class LiveFloorGuard(object):
         sig = res.get("signal", "slow")
         obs = list(res.get("obstacles") or [])
         center = [o for o in obs if o.get("lane") == "center"]
-        side = [o for o in obs if o.get("lane") == "side"]
+        side = [o for o in obs if o.get("lane") == "side" and o.get("kind") != "floor_edge_region"]
         dock = bool(near_home and goal_dist_m is not None
                     and goal_dist_m <= float(self.cfg["home_dock_radius_m"]))
         stop_d = float(self.cfg["stop_distance_m"])
@@ -1295,7 +1338,7 @@ class LiveFloorGuard(object):
         out["nearest_m"] = res.get("nearest_m")
         if sig == "stop":
             out.update(action="stop", reason="camera_floor_obstacle",
-                       obstacles=[{k: o.get(k) for k in ("lane", "side", "distance_m", "bbox", "kind")}
+                       obstacles=[{k: o.get(k) for k in ("lane", "side", "distance_m", "center_x", "bbox", "kind")}
                                   for o in obs[:4]])
             self._count(out)
             return out

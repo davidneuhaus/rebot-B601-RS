@@ -158,5 +158,24 @@ class FloorGuardTests(unittest.TestCase):
         self.assertTrue(all(a >= b for a, b in zip(ds, ds[1:])))
 
 
+
+    def test_dark_hallway_floor_left_side_no_stop(self):
+        # Open hallway door on the left: dark tiles entering from the left corridor edge,
+        # slightly intruding toward the center lane (~0.62 m), must NOT trigger STOP.
+        r = fg.analyze_rgb(*synth([(0, 145, 228, 228, (45, 42, 40))]))
+        self.assertNotEqual(r["signal"], "stop", r)
+        self.assertEqual(r["signal"], "floor_clear", r)
+
+    def test_dark_floor_right_edge_no_stop(self):
+        # Different floor colour / mat entering from the right corridor edge
+        r = fg.analyze_rgb(*synth([(290, 150, 512, 232, (55, 52, 50))]))
+        self.assertNotEqual(r["signal"], "stop", r)
+
+    def test_wide_person_spanning_center_still_stops(self):
+        # Large obstacle touching left edge AND spanning across the center lane still stops
+        r = fg.analyze_rgb(*synth([(60, 170, 320, 235, (25, 25, 30))]))
+        self.assertEqual(r["signal"], "stop", r)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

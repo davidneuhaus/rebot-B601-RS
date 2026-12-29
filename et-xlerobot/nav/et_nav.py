@@ -131,6 +131,17 @@ HOME_DOCK_MIN_CONFIDENCE = 0.42
 HOME_DOCK_MIN_INLIER_RATIO = 0.42
 HOME_DOCK_MIN_SECTORS = 5
 WALL_MIN_SECTORS = 5
+HOME_DOCK_APPROACH_RADIUS_M = 0.60
+HOME_DOCK_FRONT_STOP_M = 0.15
+HOME_DOCK_MAX_SPEED = 800
+HOME_DEPARTURE_RADIUS_M = 0.40
+HOME_DEPARTURE_EXIT_M = 0.55
+KITCHEN_DOORWAY_X_OFFSET_M = 0.10
+DYNAMIC_OBS_TTL_S = 90.0
+DYNAMIC_OBS_MAX_REPLANS = 5
+DYNAMIC_OBS_REPLAN_COOLDOWN_S = 1.2
+STALE_POSE_DISAGREE_M = 0.50
+STALE_POSE_DISAGREE_YAW_DEG = 30.0
 ODOM_BRIDGE_MAX_S = 2.5
 ODOM_BRIDGE_MAX_M = 0.35
 DRIVE_LOCAL_TIGHT_XY_M = 0.20
@@ -150,13 +161,21 @@ def last_pose_path() -> str:
 
 
 def load_last_pose(max_age_s: float = LAST_POSE_MAX_AGE_S) -> Optional[Dict[str, Any]]:
-    """Return last verified pose dict if present and younger than max_age_s; ignore corrupt/missing."""
+    """Return last verified pose dict if present and younger than max_age_s; ignore corrupt/missing.
+
+    If the persisted file is missing, clear and ignore the in-memory copy so deleting
+    ~/.et_last_pose.json reliably resets pose memory.
+    """
+    p = last_pose_path()
+    if not os.path.exists(p):
+        _LAST_POSE_MEM["pose"] = None
+        return None
     cand: Optional[Dict[str, Any]] = None
     mem = _LAST_POSE_MEM.get("pose")
     if isinstance(mem, dict):
         cand = dict(mem)
     try:
-        with open(last_pose_path(), "r", encoding="utf-8") as fh:
+        with open(p, "r", encoding="utf-8") as fh:
             raw = json.load(fh)
         if isinstance(raw, dict):
             if cand is None or float(raw.get("timestamp", 0.0)) >= float(cand.get("timestamp", 0.0)):
@@ -2428,14 +2447,26 @@ def insert_doorway_center_waypoints(
         if not (_side_obstacle(clr, px, py, nx_, ny_) and _side_obstacle(clr, px, py, -nx_, -ny_)):
             continue
         cx, cy = px + best[1] * nx_, py + best[1] * ny_
+        doorway_offset_x = 0.0
+        if (
+            KITCHEN_DOORWAY_X_OFFSET_M != 0.0
+            and 2.90 <= cx <= 3.60
+            and 2.80 <= cy <= 4.00
+        ):
+            cand_x = cx + KITCHEN_DOORWAY_X_OFFSET_M
+            if clr(cand_x, cy) >= 0.40:
+                cx = cand_x
+                doorway_offset_x = KITCHEN_DOORWAY_X_OFFSET_M
         s_c = arc[k]
         rec = {
             "passage_center": [round(cx, 3), round(cy, 3)],
             "raw_point": [round(px, 3), round(py, 3)],
-            "center_clearance_m": round(best[0], 3),
-            "lateral_shift_m": round(best[1], 3),
+            "center_clearance_m": round(clr(cx, cy), 3),
+            "lateral_shift_m": round(best[1] + doorway_offset_x, 3),
             "axis_deg": round(math.degrees(math.atan2(ty, tx)), 1),
         }
+        if doorway_offset_x != 0.0:
+            rec["kitchen_x_offset_m"] = round(doorway_offset_x, 3)
         pts_new: List[Dict[str, Any]] = []
         s_app = s_c - DOORWAY_APPROACH_M
         s_exit = s_c + DOORWAY_APPROACH_M
@@ -2478,7 +2509,8 @@ def insert_doorway_center_waypoints(
             base_clear = _segment_min_clearance(clr, (prev["x_m"], prev["y_m"]), (nxt["x_m"], nxt["y_m"]))
             c1 = _segment_min_clearance(clr, (prev["x_m"], prev["y_m"]), (pnt["x_m"], pnt["y_m"]))
             c2 = _segment_min_clearance(clr, (pnt["x_m"], pnt["y_m"]), (nxt["x_m"], nxt["y_m"]))
-            if min(c1, c2) < max(hard_clearance_m * 0.8, min(base_clear, 9.0) - 0.03):
+            tol_drop = 0.08 if rec.get("kitchen_x_offset_m") else 0.03
+            if min(c1, c2) < max(hard_clearance_m * 0.8, min(base_clear, 9.0) - tol_drop):
                 rec.setdefault("skipped", []).append(pnt["doorway_role"])
                 continue
             out.append({
@@ -2507,7 +2539,8 @@ def insert_doorway_center_waypoints(
                              _segment_min_clearance(clr, (w["x_m"], w["y_m"]), (nxt["x_m"], nxt["y_m"])))
                 after = min(_segment_min_clearance(clr, (prv["x_m"], prv["y_m"]), (pnt["x_m"], pnt["y_m"])),
                             _segment_min_clearance(clr, (pnt["x_m"], pnt["y_m"]), (nxt["x_m"], nxt["y_m"])))
-                if after >= before - 0.01 and after >= hard_clearance_m * 0.8:
+                align_drop = 0.08 if rec.get("kitchen_x_offset_m") else 0.01
+                if after >= before - align_drop and after >= hard_clearance_m * 0.8:
                     w["x_m"], w["y_m"] = round(pnt["x_m"], 4), round(pnt["y_m"], 4)
                     w["doorway_role"] = pnt["doorway_role"]
                     w["narrow_passage"] = True
@@ -2534,6 +2567,281 @@ def _polyline_length(waypoints: Sequence[Dict[str, Any]]) -> float:
     return tot
 
 
+class DynamicObstacleLayer:
+    """Temporary decaying obstacle layer on top of a static FloorMap for agile replanning.
+
+    Stores occupied grid cells with expiry timestamps (default ~90 s). Fed by novel LiDAR
+    points (not in the static map) and projected head-camera floor obstacles. Rays passing
+    through free space clear expired/moved dynamic obstacles.
+    """
+
+    def __init__(self, floor_map: FloorMap, ttl_s: float = DYNAMIC_OBS_TTL_S) -> None:
+        self.floor_map = floor_map
+        self.res_m = float(floor_map.res_m)
+        self.ttl_s = float(ttl_s)
+        self.cells: Dict[Tuple[int, int], float] = {}  # (gx, gy) -> expiry_ts
+        self.obstacles_log: List[Dict[str, Any]] = []
+        # Precompute static occupied cells (inflated by 3 cells = 15 cm) to ignore static walls
+        self._static_occ: set = set()
+        for (gx, gy), val in floor_map.grid.items():
+            if val >= LOG_ODDS_OCC_THRESH:
+                for dx in range(-3, 4):
+                    for dy in range(-3, 4):
+                        self._static_occ.add((gx + dx, gy + dy))
+
+    def _w2g(self, wx: float, wy: float) -> Tuple[int, int]:
+        return (int(math.floor(wx / self.res_m)), int(math.floor(wy / self.res_m)))
+
+    def _g2w(self, gx: int, gy: int) -> Tuple[float, float]:
+        return ((gx + 0.5) * self.res_m, (gy + 0.5) * self.res_m)
+
+    def clear(self) -> None:
+        self.cells.clear()
+        self.obstacles_log.clear()
+
+    def prune(self, now: float) -> None:
+        expired = [k for k, exp in self.cells.items() if exp <= now]
+        for k in expired:
+            del self.cells[k]
+
+    def add_obstacle_world(
+        self,
+        wx: float,
+        wy: float,
+        radius_m: float,
+        now: float,
+        ttl_s: Optional[float] = None,
+        source: str = "dynamic",
+        record: bool = True,
+    ) -> int:
+        self.prune(now)
+        exp = now + float(self.ttl_s if ttl_s is None else ttl_s)
+        r_cells = max(1, int(math.ceil(radius_m / self.res_m)))
+        cgx, cgy = self._w2g(wx, wy)
+        r2 = (radius_m / self.res_m) ** 2 + 0.25
+        added = 0
+        for dx in range(-r_cells, r_cells + 1):
+            for dy in range(-r_cells, r_cells + 1):
+                if dx * dx + dy * dy <= r2:
+                    key = (cgx + dx, cgy + dy)
+                    prev = self.cells.get(key, 0.0)
+                    if exp > prev:
+                        self.cells[key] = exp
+                        added += 1
+        if record:
+            self.obstacles_log.append({
+                "x_m": round(float(wx), 3),
+                "y_m": round(float(wy), 3),
+                "radius_m": round(float(radius_m), 3),
+                "source": source,
+                "t": round(float(now), 2),
+            })
+            if len(self.obstacles_log) > 64:
+                self.obstacles_log = self.obstacles_log[-64:]
+        return added
+
+    def update_from_lidar(
+        self,
+        polar_pts: Sequence[Sequence[float]],
+        rx: float,
+        ry: float,
+        ryaw_deg: float,
+        now: float,
+        max_range_m: float = 2.4,
+        ignore_near_xy: Optional[Tuple[float, float]] = None,
+        ignore_radius_m: float = 0.22,
+    ) -> int:
+        """Ingest novel LiDAR obstacle points and clear cells traversed by free rays."""
+        self.prune(now)
+        if not polar_pts:
+            return 0
+        ryaw = math.radians(ryaw_deg)
+        c_yaw, s_yaw = math.cos(ryaw), math.sin(ryaw)
+        rgx, rgy = self._w2g(rx, ry)
+        novel_pts: List[Tuple[float, float]] = []
+        free_clear_cells: set = set()
+        for p in polar_pts:
+            try:
+                ang = math.radians(float(p[0]))
+                d = float(p[1])
+            except Exception:
+                continue
+            if not (math.isfinite(ang) and math.isfinite(d)) or d < MIN_RANGE_M:
+                continue
+            # Ray clearing up to just short of the hit
+            clear_d = min(d - 0.18, max_range_m)
+            if clear_d > 0.25 and self.cells:
+                ex = rx + clear_d * (c_yaw * math.cos(ang) - s_yaw * math.sin(ang))
+                ey = ry + clear_d * (s_yaw * math.cos(ang) + c_yaw * math.sin(ang))
+                egx, egy = self._w2g(ex, ey)
+                for cell in _bresenham_line(rgx, rgy, egx, egy)[:-1]:
+                    if cell in self.cells:
+                        free_clear_cells.add(cell)
+            if d > max_range_m:
+                continue
+            lx = d * math.cos(ang)
+            ly = d * math.sin(ang)
+            wx = rx + c_yaw * lx - s_yaw * ly
+            wy = ry + s_yaw * lx + c_yaw * ly
+            if ignore_near_xy is not None:
+                if math.hypot(wx - ignore_near_xy[0], wy - ignore_near_xy[1]) <= ignore_radius_m:
+                    continue
+            gx, gy = self._w2g(wx, wy)
+            if (gx, gy) in self._static_occ:
+                continue
+            novel_pts.append((wx, wy))
+        for cell in free_clear_cells:
+            self.cells.pop(cell, None)
+        added = 0
+        for wx, wy in novel_pts:
+            added += self.add_obstacle_world(wx, wy, radius_m=0.08, now=now, source="lidar", record=False)
+        if novel_pts:
+            # Record centroid of the nearest novel cluster
+            nearest = min(novel_pts, key=lambda pt: (pt[0] - rx) ** 2 + (pt[1] - ry) ** 2)
+            self.obstacles_log.append({
+                "x_m": round(nearest[0], 3),
+                "y_m": round(nearest[1], 3),
+                "radius_m": 0.15,
+                "points": len(novel_pts),
+                "source": "lidar",
+                "t": round(float(now), 2),
+            })
+            if len(self.obstacles_log) > 64:
+                self.obstacles_log = self.obstacles_log[-64:]
+        return added
+
+    def add_camera_obstacle(
+        self,
+        rx: float,
+        ry: float,
+        ryaw_deg: float,
+        distance_m: float,
+        side: str,
+        now: float,
+        center_x: Optional[float] = None,
+        radius_m: float = 0.30,
+    ) -> Tuple[float, float]:
+        """Project a head-camera floor obstacle to map coordinates with generous inflation."""
+        if center_x is not None and math.isfinite(float(center_x)):
+            bearing_deg = (0.5 - float(center_x)) * 52.0
+        else:
+            bearing_deg = 15.0 if side == "left" else (-15.0 if side == "right" else 0.0)
+        d = max(0.25, min(2.0, float(distance_m)))
+        ang = math.radians(ryaw_deg + bearing_deg)
+        wx = rx + d * math.cos(ang)
+        wy = ry + d * math.sin(ang)
+        self.add_obstacle_world(wx, wy, radius_m=radius_m, now=now, source="camera", record=True)
+        return (round(wx, 3), round(wy, 3))
+
+    def make_planning_map(self, now: float) -> FloorMap:
+        """Return a lightweight FloorMap overlay containing static + active dynamic cells."""
+        self.prune(now)
+        if not self.cells:
+            return self.floor_map
+        fm = FloorMap(res_m=self.res_m)
+        fm.grid = dict(self.floor_map.grid)
+        occ_val = max(LOG_ODDS_OCC_THRESH + 1.5, 2.5)
+        for key in self.cells:
+            fm.grid[key] = occ_val
+        fm._occ_cache = None
+        fm._free_cache = None
+        fm._lf_cache = None
+        return fm
+
+    def path_blocked(
+        self,
+        sub_waypoints: Sequence[Dict[str, Any]],
+        sub_idx: int,
+        rx: float,
+        ry: float,
+        now: float,
+        lookahead_m: float = 1.10,
+        clearance_m: float = 0.28,
+    ) -> Optional[Tuple[float, float]]:
+        """Return (ox, oy) if any active dynamic obstacle blocks the upcoming path."""
+        self.prune(now)
+        if not self.cells or not sub_waypoints or sub_idx >= len(sub_waypoints):
+            return None
+        r_cells = max(1, int(math.ceil(clearance_m / self.res_m)))
+        pts: List[Tuple[float, float]] = [(rx, ry)]
+        for i in range(sub_idx, len(sub_waypoints)):
+            pts.append((float(sub_waypoints[i]["x_m"]), float(sub_waypoints[i]["y_m"])))
+        traveled = 0.0
+        for i in range(len(pts) - 1):
+            ax, ay = pts[i]
+            bx, by = pts[i + 1]
+            seg_len = math.hypot(bx - ax, by - ay)
+            if seg_len < 1e-4:
+                continue
+            steps = max(1, int(math.ceil(seg_len / 0.10)))
+            for s in range(1, steps + 1):
+                frac = s / float(steps)
+                d_step = seg_len * frac
+                if traveled + d_step > lookahead_m:
+                    break
+                px = ax + (bx - ax) * frac
+                py = ay + (by - ay) * frac
+                gx, gy = self._w2g(px, py)
+                for dx in range(-r_cells, r_cells + 1):
+                    for dy in range(-r_cells, r_cells + 1):
+                        if (gx + dx, gy + dy) in self.cells:
+                            ox, oy = self._g2w(gx + dx, gy + dy)
+                            if math.hypot(ox - px, oy - py) <= clearance_m:
+                                return (round(ox, 3), round(oy, 3))
+            traveled += seg_len
+            if traveled >= lookahead_m:
+                break
+        return None
+
+
+def compute_home_departure_waypoint(
+    floor_map: FloorMap,
+    start_xy: Tuple[float, float],
+    goal_xy: Tuple[float, float],
+    clr: Optional[Callable[[float, float], float]] = None,
+    exit_dist_m: float = HOME_DEPARTURE_EXIT_M,
+) -> Optional[Tuple[float, float]]:
+    """When starting at/near home (0, 0), pick a straight-out max-clearance departure
+    point (~0.55 m into open space) so E.T. clears the Kallax shelf corner before turning."""
+    if math.hypot(start_xy[0], start_xy[1]) > HOME_DEPARTURE_RADIUS_M:
+        return None
+    if math.hypot(goal_xy[0] - start_xy[0], goal_xy[1] - start_xy[1]) <= exit_dist_m + 0.15:
+        return None
+    if clr is None:
+        clr = _clearance_lookup(floor_map)
+    goal_ang = math.atan2(goal_xy[1] - start_xy[1], goal_xy[0] - start_xy[0])
+    sample_rs = (0.15, 0.25, 0.35, 0.45, exit_dist_m)
+    straight_min = min(
+        clr(start_xy[0] + r * math.cos(goal_ang), start_xy[1] + r * math.sin(goal_ang))
+        for r in sample_rs
+    )
+    best_score = -1.0
+    best_xy: Optional[Tuple[float, float]] = None
+    best_min_c = 0.0
+    for deg in range(-60, 75, 5):
+        rad = math.radians(deg)
+        min_c = min(
+            clr(start_xy[0] + r * math.cos(rad), start_xy[1] + r * math.sin(rad))
+            for r in sample_rs
+        )
+        ex = start_xy[0] + exit_dist_m * math.cos(rad)
+        ey = start_xy[1] + exit_dist_m * math.sin(rad)
+        end_c = clr(ex, ey)
+        if min_c < 0.45 or end_c < 0.60:
+            continue
+        score = 1.5 * min_c + 1.0 * end_c - 0.002 * abs(deg)
+        if score > best_score:
+            best_score = score
+            best_xy = (round(ex, 4), round(ey, 4))
+            best_min_c = min_c
+    if best_xy is None:
+        return None
+    # Only insert if the straight path toward the goal is noticeably tighter than the safe exit
+    if straight_min >= 0.62 and straight_min >= best_min_c - 0.06:
+        return None
+    return best_xy
+
+
 def plan_path_astar(
     floor_map: FloorMap,
     start_xy: Tuple[float, float],
@@ -2542,9 +2850,18 @@ def plan_path_astar(
     soft_clearance_m: float = WALL_CLEARANCE_SOFT_M,
     narrow_clearance_m: float = NARROW_PASSAGE_CLEARANCE_M,
     doorway_waypoints: bool = True,
+    home_departure: bool = True,
 ) -> Dict[str, Any]:
     """A* with ~0.42 m wall inflation (fallback 0.36/0.30/0.25 m if no path), distance-
-    transform centering cost, corner-safe smoothing and doorway center/approach waypoints."""
+    transform centering cost, corner-safe smoothing, safe home departure, and doorway
+    center/approach waypoints."""
+    clr = _clearance_lookup(floor_map)
+    dep_xy: Optional[Tuple[float, float]] = None
+    plan_start = start_xy
+    if home_departure:
+        dep_xy = compute_home_departure_waypoint(floor_map, start_xy, goal_xy, clr=clr)
+        if dep_xy is not None:
+            plan_start = dep_xy
     if hard_clearance_m is not None:
         attempts = [float(hard_clearance_m)]
     else:
@@ -2554,7 +2871,7 @@ def plan_path_astar(
     tried: List[float] = []
     for hc in attempts:
         tried.append(hc)
-        plan = _plan_path_astar_once(floor_map, start_xy, goal_xy, hard_clearance_m=hc,
+        plan = _plan_path_astar_once(floor_map, plan_start, goal_xy, hard_clearance_m=hc,
                                      soft_clearance_m=max(soft_clearance_m, hc + 0.05),
                                      narrow_clearance_m=narrow_clearance_m)
         used = hc
@@ -2562,19 +2879,42 @@ def plan_path_astar(
             break
         if "empty" in str(plan.get("error", "")):
             break
+    # Fallback without home_departure if departure point somehow blocked A*
+    if not plan.get("ok") and dep_xy is not None:
+        dep_xy = None
+        plan_start = start_xy
+        tried = []
+        for hc in attempts:
+            tried.append(hc)
+            plan = _plan_path_astar_once(floor_map, start_xy, goal_xy, hard_clearance_m=hc,
+                                         soft_clearance_m=max(soft_clearance_m, hc + 0.05),
+                                         narrow_clearance_m=narrow_clearance_m)
+            used = hc
+            if plan.get("ok"):
+                break
+            if "empty" in str(plan.get("error", "")):
+                break
     plan["hard_clearance_used_m"] = used
     plan["hard_clearance_attempts_m"] = tried
     if not plan.get("ok"):
         return plan
     raw_pts = list(RAW_PATH_CELLS_WORLD[0] or [])
-    clr = _clearance_lookup(floor_map)
     if doorway_waypoints:
         wps, dinfo = insert_doorway_center_waypoints(floor_map, list(plan["waypoints"]), raw_pts, used, clr)
         plan["waypoints"] = wps
         plan["doorway_centers"] = dinfo
-        plan["total_length_m"] = round(_polyline_length(wps), 3)
         if any(w.get("narrow_passage") for w in wps):
             plan["has_doorway"] = True
+    if dep_xy is not None and plan.get("waypoints"):
+        plan["waypoints"][0]["home_departure"] = True
+        plan["waypoints"].insert(0, {
+            "x_m": round(float(start_xy[0]), 4),
+            "y_m": round(float(start_xy[1]), 4),
+            "narrow_passage": False,
+            "min_clearance_m": round(clr(start_xy[0], start_xy[1]), 3),
+        })
+        plan["home_departure_xy"] = [dep_xy[0], dep_xy[1]]
+    plan["total_length_m"] = round(_polyline_length(plan["waypoints"]), 3)
     mc = path_min_clearance(floor_map, plan["waypoints"], clearance_fn=clr)
     plan["min_clearance_m"] = round(mc, 3) if mc is not None else None
     return plan
@@ -3300,9 +3640,100 @@ def localize_against_waypoint(
             persist_pose=False,
             allow_global_fallback=allow_global_fallback,
         )
+        # --- Stale-pose defense & direct home-scan match ---
+        # Whenever a saved pose was used, also run a fresh global search + direct home-scan
+        # match so carrying E.T. never gets stuck on a stale saved pose.
+        home_wp_entry = wps.get("home") or {}
+        home_ref_pts = home_wp_entry.get("points")
+        direct_home: Optional[Dict[str, Any]] = None
+        if allow_global_fallback and isinstance(home_ref_pts, list) and len(home_ref_pts) >= 20:
+            try:
+                dh = localize_scan(live_pts, home_ref_pts)
+                dh_dist = math.hypot(float(dh.get("robot_x_m", 9.0)), float(dh.get("robot_y_m", 9.0)))
+                dh_yaw = abs(float(dh.get("robot_yaw_deg", 180.0)))
+                if (
+                    float(dh.get("confidence", 0.0)) >= 0.55
+                    and float(dh.get("inlier_ratio", 0.0)) >= 0.55
+                    and dh_dist <= 0.35
+                    and dh_yaw <= 25.0
+                ):
+                    direct_home = dh
+            except Exception:
+                direct_home = None
+
+        if allow_global_fallback and loc.get("saved_pose_used"):
+            try:
+                glob_loc = localize_on_floor_map(
+                    live_pts,
+                    fm,
+                    goal_pose=goal_pose,
+                    prior_pose=None,
+                    fast_track=False,
+                    use_saved_pose=False,
+                    persist_pose=False,
+                    allow_global_fallback=True,
+                )
+            except Exception:
+                glob_loc = None
+            if glob_loc is not None:
+                d_xy = math.hypot(
+                    float(glob_loc["robot_x_m"]) - float(loc["robot_x_m"]),
+                    float(glob_loc["robot_y_m"]) - float(loc["robot_y_m"]),
+                )
+                d_yaw = abs(normalize_deg(float(glob_loc["robot_yaw_deg"]) - float(loc["robot_yaw_deg"])))
+                glob_confident = (
+                    glob_loc.get("global_gate_ok", True) is not False
+                    and float(glob_loc.get("confidence", 0.0)) >= GLOBAL_TIGHT_MIN_CONFIDENCE
+                    and float(glob_loc.get("inlier_ratio", 0.0)) >= GLOBAL_MIN_INLIER_RATIO
+                )
+                saved_rejected = (
+                    loc.get("pose_rejected_reason") == "saved_pose_low_likelihood"
+                    or not loc.get("high_confidence")
+                )
+                glob_better = (
+                    float(glob_loc.get("likelihood_score", 0.0)) > float(loc.get("likelihood_score", 0.0)) + 0.02
+                    or float(glob_loc.get("inlier_ratio", 0.0)) > float(loc.get("inlier_ratio", 0.0)) + 0.05
+                )
+                disagrees = d_xy > STALE_POSE_DISAGREE_M or d_yaw > STALE_POSE_DISAGREE_YAW_DEG
+                if glob_confident and (saved_rejected or (disagrees and glob_better)):
+                    glob_loc["saved_pose_overridden"] = True
+                    glob_loc["stale_pose_disagree_m"] = round(d_xy, 3)
+                    glob_loc["stale_pose_disagree_yaw_deg"] = round(d_yaw, 1)
+                    loc = glob_loc
+
+        if direct_home is not None:
+            d_home_vs_loc = math.hypot(
+                float(direct_home["robot_x_m"]) - float(loc["robot_x_m"]),
+                float(direct_home["robot_y_m"]) - float(loc["robot_y_m"]),
+            )
+            yaw_home_vs_loc = abs(normalize_deg(
+                float(direct_home["robot_yaw_deg"]) - float(loc["robot_yaw_deg"])
+            ))
+            loc_bad = not loc.get("high_confidence") or bool(loc.get("pose_rejected_reason"))
+            if loc_bad or d_home_vs_loc > 0.35 or yaw_home_vs_loc > 20.0:
+                hrx = float(direct_home["robot_x_m"])
+                hry = float(direct_home["robot_y_m"])
+                hyaw = float(direct_home["robot_yaw_deg"])
+                hd, hb, ht = compute_goal_deltas(hrx, hry, hyaw, goal_pose[0], goal_pose[1], goal_pose[2])
+                snapped = dict(direct_home)
+                snapped.update({
+                    "source": "home_scan_direct",
+                    "dist_to_goal_m": round(hd, 4),
+                    "bearing_to_goal_deg": round(hb, 2),
+                    "final_turn_deg": round(ht, 2),
+                    "high_confidence": True,
+                    "local_tracked": True,
+                    "home_direct_snap": True,
+                    "saved_pose_overridden": bool(loc.get("saved_pose_used")),
+                })
+                snapped.pop("pose_rejected_reason", None)
+                snapped.pop("start_gate_error_de", None)
+                loc = snapped
+
         # If localizing near a waypoint with a local reference scan and floor-map conf is marginal, compare direct scan
         if (
             allow_global_fallback
+            and not loc.get("home_direct_snap")
             and loc["confidence"] < 0.45
             and loc.get("global_gate_ok") is not False
             and loc.get("pose_rejected_reason") != "saved_pose_low_likelihood"
@@ -3781,6 +4212,7 @@ def footprint_corridor_check(
     direction: str = "forward",
     half_width_m: float = CORRIDOR_HALF_WIDTH_M,
     ahead_m: float = CORRIDOR_AHEAD_M,
+    front_stop_x_m: float = CORRIDOR_FRONT_STOP_X_M,
 ) -> Dict[str, Any]:
     """Rectangular corridor check in the robot frame (points: [angle_deg, dist_m, ...]).
 
@@ -3831,7 +4263,7 @@ def footprint_corridor_check(
         "steer_deg": 0.0,
         "speed_scale": 1.0,
     }
-    if inside > 0 and front_min_x is not None and front_min_x < CORRIDOR_FRONT_STOP_X_M:
+    if inside > 0 and front_min_x is not None and front_min_x < float(front_stop_x_m):
         # obstacle inside the footprint corridor ahead: steer toward the freer side if it is
         # only a corner beside the wheels, otherwise stop.
         if side_hits["left"] > 0 and side_hits["right"] == 0:
@@ -3854,6 +4286,48 @@ def footprint_corridor_check(
     if steer != 0.0:
         res.update(state="slow", steer_deg=round(max(-15.0, min(15.0, steer)), 2), speed_scale=scale)
     return res
+
+
+def doorway_lidar_centering(
+    polar_pts: Sequence[Sequence[float]],
+    max_side_m: float = 0.85,
+    min_side_m: float = 0.22,
+) -> Optional[Dict[str, Any]]:
+    """Live LiDAR left/right equalization in a doorway (forward motion).
+
+    Returns a gentle steering trim (steer_deg > 0 = steer left, < 0 = steer right)
+    when both door jambs / walls are visible on left and right.
+    """
+    left_d: Optional[float] = None
+    right_d: Optional[float] = None
+    for p in polar_pts or []:
+        try:
+            ang = math.radians(float(p[0]))
+            d = float(p[1])
+        except Exception:
+            continue
+        if not (math.isfinite(ang) and math.isfinite(d)) or d < CORRIDOR_SELF_MIN_RANGE_M or d > 2.0:
+            continue
+        x = d * math.cos(ang)
+        y = d * math.sin(ang)
+        if x < -0.15 or x > 0.65:
+            continue
+        ay = abs(y)
+        if ay < min_side_m or ay > max_side_m:
+            continue
+        if y > 0:
+            if left_d is None or ay < left_d:
+                left_d = ay
+        else:
+            if right_d is None or ay < right_d:
+                right_d = ay
+    if left_d is None or right_d is None:
+        return None
+    asym = left_d - right_d  # > 0 -> more space on left -> steer left (+deg)
+    if abs(asym) <= 0.03:
+        return {"left_m": round(left_d, 3), "right_m": round(right_d, 3), "steer_deg": 0.0}
+    steer = max(-10.0, min(10.0, asym * 22.0))
+    return {"left_m": round(left_d, 3), "right_m": round(right_d, 3), "steer_deg": round(steer, 2)}
 
 
 def apply_corridor_to_wheels(s9: int, s10: int, corridor: Dict[str, Any]) -> Tuple[int, int]:
@@ -4732,6 +5206,8 @@ def go_to_waypoint_continuous(
     wheel_health_read_fn: Optional[Callable[[int], Optional[Dict[str, Any]]]] = None,
     floor_guard: Optional[Any] = None,
     floor_guard_source: Optional[Any] = None,
+    max_replans: int = DYNAMIC_OBS_MAX_REPLANS,
+    enable_replanning: bool = True,
 ) -> Dict[str, Any]:
     """
     Continuous closed-loop 2D LiDAR navigation controller (~5 Hz steering, ~25 Hz safety).
@@ -4957,6 +5433,13 @@ def go_to_waypoint_continuous(
     sub_idx = 0
     astar_plan_info: Optional[Dict[str, Any]] = None
     lidar_stop_info: Optional[Dict[str, Any]] = None
+    dyn_obs: Optional[DynamicObstacleLayer] = DynamicObstacleLayer(fm) if (has_floor_map and fm is not None) else None
+    replans: List[Dict[str, Any]] = []
+    last_replan_t: float = -999.0
+    no_path_reason_de: Optional[str] = None
+    replan_no_path: bool = False
+    pending_lidar_replan: Optional[Dict[str, Any]] = None
+    is_home_goal = (wp_name == "home") or (math.hypot(final_goal_x, final_goal_y) <= 0.15)
 
     if abort_check is not None and abort_check():
         return {
@@ -5077,6 +5560,60 @@ def go_to_waypoint_continuous(
             spd = int(round(min_speed + (DRIVE_SPEED_TURN - min_speed) * (mag / 25.0)))
         spd = max(min_speed, min(DRIVE_SPEED_TURN, spd))
         return (sign * spd, sign * spd)
+
+    def _try_replan(trigger: str, obs_xy: Optional[Tuple[float, float]], now_t: float) -> bool:
+        nonlocal sub_waypoints, sub_idx, path_start_xy, astar_plan_info, stall_ref, last_replan_t, no_path_reason_de, replan_no_path
+        if not (enable_replanning and has_floor_map and fm is not None and dyn_obs is not None):
+            return False
+        try:
+            set_wheels_fn(0, 0)
+        except Exception:
+            pass
+        ramp_prev[0], ramp_prev[1] = 0, 0
+        odom_cmd[0], odom_cmd[1] = 0, 0
+        _odom_integrate()
+        if len(replans) >= int(max_replans):
+            no_path_reason_de = (
+                f"Kein Weg frei: Maximale Anzahl Umplanungen ({int(max_replans)}) erreicht."
+            )
+            return False
+        planning_fm = dyn_obs.make_planning_map(now_t)
+        new_plan = plan_path_astar(
+            planning_fm,
+            (rx, ry),
+            (final_goal_x, final_goal_y),
+            home_departure=False,
+        )
+        if not new_plan.get("ok") or len(new_plan.get("waypoints") or []) < 2:
+            replan_no_path = True
+            no_path_reason_de = "Kein Weg frei: Hindernis blockiert alle Routen zum Ziel."
+            trace.append({
+                "tick": ticks_executed,
+                "action": "replan_failed",
+                "trigger": trigger,
+                "obstacle_xy": list(obs_xy) if obs_xy else None,
+                "error": new_plan.get("error"),
+            })
+            return False
+        sub_waypoints = list(new_plan["waypoints"][1:])
+        sub_idx = 0
+        path_start_xy = (rx, ry)
+        astar_plan_info = new_plan
+        stall_ref = None
+        last_replan_t = now_t
+        rec = {
+            "index": len(replans) + 1,
+            "tick": ticks_executed,
+            "trigger": trigger,
+            "from_xy": [round(rx, 3), round(ry, 3)],
+            "obstacle_xy": [round(obs_xy[0], 3), round(obs_xy[1], 3)] if obs_xy else None,
+            "new_length_m": new_plan.get("total_length_m"),
+            "hard_clearance_used_m": new_plan.get("hard_clearance_used_m"),
+            "waypoints_count": len(sub_waypoints),
+        }
+        replans.append(rec)
+        trace.append({"tick": ticks_executed, "action": "replan", **rec})
+        return True
 
     try:
         if prepare_wheels_fn is not None:
@@ -5325,15 +5862,77 @@ def go_to_waypoint_continuous(
                     s10 = _clamp_wheel_speed(base_spd + delta)
                     guard_dir = "forward"
 
+            goal_d_now = math.hypot(rx - final_goal_x, ry - final_goal_y)
+            home_dock_zone = is_home_goal and goal_d_now <= HOME_DOCK_APPROACH_RADIUS_M and guard_dir == "forward"
+            if home_dock_zone:
+                # Proportionally cap speed for final approach into home (preserving steering)
+                mx_spd = max(abs(s9), abs(s10))
+                if mx_spd > HOME_DOCK_MAX_SPEED:
+                    sc = float(HOME_DOCK_MAX_SPEED) / float(mx_spd)
+                    s9 = int(round(s9 * sc))
+                    s10 = int(round(s10 * sc))
+
+            # Handle any pending LiDAR block caught during the 25 Hz inner poll loop
+            if pending_lidar_replan is not None:
+                pchk = pending_lidar_replan
+                pending_lidar_replan = None
+                now_p = _clock()
+                obs_xy_p: Optional[Tuple[float, float]] = None
+                if dyn_obs is not None:
+                    scan_p = _LAST_LIVE_SCAN.get("points")
+                    n_add = dyn_obs.update_from_lidar(
+                        scan_p or [], rx, ry, ryaw, now_p,
+                        ignore_near_xy=(final_goal_x, final_goal_y) if is_home_goal else None,
+                    )
+                    if n_add == 0:
+                        d_obs = max(0.25, min(1.0, float(pchk.get("min_m") or 0.35)))
+                        ang_p = math.radians(ryaw)
+                        obs_xy_p = (rx + d_obs * math.cos(ang_p), ry + d_obs * math.sin(ang_p))
+                        dyn_obs.add_obstacle_world(obs_xy_p[0], obs_xy_p[1], 0.26, now_p, source="lidar_guard")
+                    elif dyn_obs.obstacles_log:
+                        last_o = dyn_obs.obstacles_log[-1]
+                        obs_xy_p = (last_o["x_m"], last_o["y_m"])
+                if _try_replan("lidar_guard_inner", obs_xy_p, now_p):
+                    continue
+                stopped_by = "lidar_collision_stop"
+                lidar_stop_info = pchk
+                trace.append({"tick": ticks_executed, "action": stopped_by, "guard_dir": guard_dir,
+                              "min_m": pchk.get("min_m"), "reason": pchk.get("reason")})
+                break
+
             corridor_info: Optional[Dict[str, Any]] = None
+            cpts: Optional[Sequence[Sequence[float]]] = None
             if guard_dir in ("forward", "backward") and corridor_scan_fn is not None:
                 try:
                     cpts = corridor_scan_fn()
                 except Exception:
                     cpts = None
                 if cpts:
-                    corridor_info = footprint_corridor_check(cpts, guard_dir)
+                    if dyn_obs is not None and (ticks_executed % 2 == 0):
+                        dyn_obs.update_from_lidar(
+                            cpts, rx, ry, ryaw, _clock(),
+                            ignore_near_xy=(final_goal_x, final_goal_y) if is_home_goal else None,
+                        )
+                    f_stop_x = HOME_DOCK_FRONT_STOP_M if home_dock_zone else CORRIDOR_FRONT_STOP_X_M
+                    corridor_info = footprint_corridor_check(cpts, guard_dir, front_stop_x_m=f_stop_x)
                     if corridor_info.get("state") == "blocked":
+                        now_c = _clock()
+                        obs_xy_c: Optional[Tuple[float, float]] = None
+                        if dyn_obs is not None and guard_dir == "forward":
+                            n_add = dyn_obs.update_from_lidar(
+                                cpts, rx, ry, ryaw, now_c,
+                                ignore_near_xy=(final_goal_x, final_goal_y) if is_home_goal else None,
+                            )
+                            if n_add == 0:
+                                d_obs = max(0.25, float(corridor_info.get("front_x_m") or 0.35))
+                                ang_c = math.radians(ryaw)
+                                obs_xy_c = (rx + d_obs * math.cos(ang_c), ry + d_obs * math.sin(ang_c))
+                                dyn_obs.add_obstacle_world(obs_xy_c[0], obs_xy_c[1], 0.26, now_c, source="lidar_corridor")
+                            elif dyn_obs.obstacles_log:
+                                last_o = dyn_obs.obstacles_log[-1]
+                                obs_xy_c = (last_o["x_m"], last_o["y_m"])
+                            if _try_replan("lidar_corridor", obs_xy_c, now_c):
+                                continue
                         stopped_by = "lidar_collision_stop"
                         lidar_stop_info = {"state": "blocked", "reason": "corridor_blocked",
                                            "corridor": corridor_info}
@@ -5346,33 +5945,132 @@ def go_to_waypoint_continuous(
                         if ticks_executed % 5 == 0:
                             trace.append({"tick": ticks_executed, "action": "corridor_steer",
                                           "corridor": corridor_info, "wheel_speeds": [s9, s10]})
+                    elif narrow_seg and guard_dir == "forward" and not home_dock_zone:
+                        # Live LiDAR left/right centering inside doorways
+                        dw_ctr = doorway_lidar_centering(cpts)
+                        if dw_ctr and abs(float(dw_ctr.get("steer_deg", 0.0))) >= 0.5:
+                            s9, s10 = apply_corridor_to_wheels(
+                                s9, s10, {"state": "slow", "speed_scale": 1.0, "steer_deg": dw_ctr["steer_deg"]}
+                            )
+                            if ticks_executed % 5 == 0:
+                                trace.append({"tick": ticks_executed, "action": "doorway_lidar_center",
+                                              "centering": dw_ctr, "wheel_speeds": [s9, s10]})
 
             if guard_dir in ("forward", "backward") and lidar_guard_fn is not None:
                 chk = lidar_guard_fn(guard_dir)
                 if chk.get("state") != "clear":
-                    stopped_by = "lidar_collision_stop" if chk.get("state") == "blocked" else "lidar_lost"
-                    lidar_stop_info = chk
-                    trace.append({
-                        "tick": ticks_executed,
-                        "action": stopped_by,
-                        "guard_dir": guard_dir,
-                        "min_m": chk.get("min_m"),
-                        "reason": chk.get("reason"),
-                    })
-                    break
+                    # Home docking: allow approaching the front glass wall down to 0.15 m at low speed
+                    if (
+                        home_dock_zone
+                        and chk.get("state") == "blocked"
+                        and chk.get("min_m") is not None
+                        and float(chk["min_m"]) >= HOME_DOCK_FRONT_STOP_M
+                    ):
+                        pass
+                    elif (
+                        chk.get("state") == "blocked"
+                        and guard_dir == "forward"
+                        and enable_replanning
+                        and dyn_obs is not None
+                        and (corridor_scan_fn is not None or _LAST_LIVE_SCAN.get("points") or float(chk.get("min_m") or 0.0) >= 0.26)
+                    ):
+                        now_g = _clock()
+                        scan_g = cpts if cpts is not None else _LAST_LIVE_SCAN.get("points")
+                        n_add = dyn_obs.update_from_lidar(
+                            scan_g or [], rx, ry, ryaw, now_g,
+                            ignore_near_xy=(final_goal_x, final_goal_y) if is_home_goal else None,
+                        )
+                        obs_xy_g: Optional[Tuple[float, float]] = None
+                        if n_add == 0:
+                            d_obs = max(0.25, min(1.0, float(chk.get("min_m") or 0.35)))
+                            ang_g = math.radians(ryaw)
+                            obs_xy_g = (rx + d_obs * math.cos(ang_g), ry + d_obs * math.sin(ang_g))
+                            dyn_obs.add_obstacle_world(obs_xy_g[0], obs_xy_g[1], 0.26, now_g, source="lidar_guard")
+                        elif dyn_obs.obstacles_log:
+                            last_o = dyn_obs.obstacles_log[-1]
+                            obs_xy_g = (last_o["x_m"], last_o["y_m"])
+                        if _try_replan("lidar_guard", obs_xy_g, now_g):
+                            continue
+                        stopped_by = "lidar_collision_stop"
+                        lidar_stop_info = chk
+                        trace.append({
+                            "tick": ticks_executed,
+                            "action": stopped_by,
+                            "guard_dir": guard_dir,
+                            "min_m": chk.get("min_m"),
+                            "reason": chk.get("reason"),
+                        })
+                        break
+                    else:
+                        stopped_by = "lidar_collision_stop" if chk.get("state") == "blocked" else "lidar_lost"
+                        lidar_stop_info = chk
+                        trace.append({
+                            "tick": ticks_executed,
+                            "action": stopped_by,
+                            "guard_dir": guard_dir,
+                            "min_m": chk.get("min_m"),
+                            "reason": chk.get("reason"),
+                        })
+                        break
 
             # HETX-97: head-camera floor guard (forward motion only).
             if cam_live is not None and guard_dir == "forward":
-                goal_d = math.hypot(rx - final_goal_x, ry - final_goal_y)
                 s9, s10, cam_stop_info = camera_guard_apply(
-                    cam_live, s9, s10, guard_dir, wp_name == "home", goal_d, ticks_executed, trace)
+                    cam_live, s9, s10, guard_dir, wp_name == "home", goal_d_now, ticks_executed, trace)
                 if cam_stop_info is not None:
-                    stopped_by = "camera_floor_obstacle"
+                    now_cam = _clock()
                     try:
                         set_wheels_fn(0, 0)
                     except Exception:
                         pass
+                    if enable_replanning and dyn_obs is not None and not home_dock_zone:
+                        cam_obs_list = cam_stop_info.get("obstacles") or []
+                        center_cam = [o for o in cam_obs_list if o.get("lane") == "center"] or cam_obs_list
+                        obs_xy_cam: Optional[Tuple[float, float]] = None
+                        if center_cam:
+                            for co in center_cam[:2]:
+                                obs_xy_cam = dyn_obs.add_camera_obstacle(
+                                    rx, ry, ryaw,
+                                    float(co.get("distance_m") or cam_stop_info.get("nearest_m") or 0.65),
+                                    str(co.get("side") or "center"),
+                                    now_cam,
+                                    center_x=co.get("center_x"),
+                                )
+                        else:
+                            obs_xy_cam = dyn_obs.add_camera_obstacle(
+                                rx, ry, ryaw,
+                                float(cam_stop_info.get("nearest_m") or 0.65),
+                                "center",
+                                now_cam,
+                            )
+                        try:
+                            if hasattr(cam_live, "guard") and hasattr(cam_live.guard, "reset"):
+                                cam_live.guard.reset()
+                        except Exception:
+                            pass
+                        if _try_replan("camera_floor_obstacle", obs_xy_cam, now_cam):
+                            cam_stop_info = None
+                            continue
+                    stopped_by = "camera_floor_obstacle"
+                    if no_path_reason_de and cam_stop_info.get("reason_de"):
+                        cam_stop_info = dict(cam_stop_info)
+                        cam_stop_info["reason_de"] = f"Kein Weg frei: {cam_stop_info['reason_de']}"
                     break
+
+            # Proactive path-crossing check: replan early if a dynamic obstacle sits on our upcoming segment
+            if (
+                enable_replanning
+                and dyn_obs is not None
+                and guard_dir == "forward"
+                and not home_dock_zone
+                and sub_waypoints
+                and (_clock() - last_replan_t) >= DYNAMIC_OBS_REPLAN_COOLDOWN_S
+            ):
+                now_pr = _clock()
+                blk_xy = dyn_obs.path_blocked(sub_waypoints, sub_idx, rx, ry, now_pr)
+                if blk_xy is not None:
+                    if _try_replan("dynamic_path_blocked", blk_xy, now_pr):
+                        continue
 
             # HETX-96b: moderate acceleration ramp (deceleration / reversal is immediate).
             now_r = _clock()
@@ -5480,17 +6178,39 @@ def go_to_waypoint_continuous(
                 if guard_dir in ("forward", "backward") and lidar_guard_fn is not None:
                     chk = lidar_guard_fn(guard_dir)
                     if chk.get("state") != "clear":
-                        stopped_by = "lidar_collision_stop" if chk.get("state") == "blocked" else "lidar_lost"
-                        lidar_stop_info = chk
-                        trace.append({
-                            "tick": ticks_executed,
-                            "action": stopped_by,
-                            "guard_dir": guard_dir,
-                            "min_m": chk.get("min_m"),
-                            "reason": chk.get("reason"),
-                        })
-                        aborted_inner = True
-                        break
+                        if (
+                            home_dock_zone
+                            and chk.get("state") == "blocked"
+                            and chk.get("min_m") is not None
+                            and float(chk["min_m"]) >= HOME_DOCK_FRONT_STOP_M
+                        ):
+                            pass
+                        elif (
+                            chk.get("state") == "blocked"
+                            and guard_dir == "forward"
+                            and enable_replanning
+                            and dyn_obs is not None
+                            and (corridor_scan_fn is not None or _LAST_LIVE_SCAN.get("points") or float(chk.get("min_m") or 0.0) >= 0.26)
+                        ):
+                            try:
+                                set_wheels_fn(0, 0)
+                            except Exception:
+                                pass
+                            ramp_prev[0], ramp_prev[1] = 0, 0
+                            pending_lidar_replan = chk
+                            break
+                        else:
+                            stopped_by = "lidar_collision_stop" if chk.get("state") == "blocked" else "lidar_lost"
+                            lidar_stop_info = chk
+                            trace.append({
+                                "tick": ticks_executed,
+                                "action": stopped_by,
+                                "guard_dir": guard_dir,
+                                "min_m": chk.get("min_m"),
+                                "reason": chk.get("reason"),
+                            })
+                            aborted_inner = True
+                            break
                 rem = next_tick_at - now
                 if rem <= 0.0:
                     break
@@ -5549,6 +6269,13 @@ def go_to_waypoint_continuous(
             out["camera_floor_guard"] = {"enabled": False}
     except Exception:
         pass
+    out["replans_count"] = len(replans)
+    out["replans"] = replans
+    out["no_path"] = bool(replan_no_path)
+    if dyn_obs is not None:
+        out["dynamic_obstacles_count"] = len(dyn_obs.obstacles_log)
+    if no_path_reason_de is not None and not out.get("reason_de"):
+        out["reason_de"] = no_path_reason_de
     if cam_stop_info is not None:
         out["camera_stop"] = cam_stop_info
         out["reason_de"] = cam_stop_info.get("reason_de")
