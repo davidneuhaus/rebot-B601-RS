@@ -56,6 +56,15 @@ N_SECTORS = 9
 MIN_POINTS_PER_SECTOR = 4
 
 
+def is_self_body(u, v, w, h, z):
+    # Own grippers appear in the lower image corners, very close to the camera.
+    if z <= 0 or z > 0.45:
+        return False
+    x = u / float(max(1, w - 1))
+    y = v / float(max(1, h - 1))
+    return y >= 0.68 and (x <= 0.25 or x >= 0.80)
+
+
 def log(msg):
     print("[et-depth %s] %s" % (time.strftime("%H:%M:%S"), msg), flush=True)
 
@@ -396,6 +405,8 @@ def compute_obstacles(snap, head, mount, rotate_180=False, step=4):
             if z < 0.15 or z > MAX_RANGE_M + 0.5:
                 continue
             valid += 1
+            if is_self_body(u, v, w, h, z):
+                continue
             xc = (u - ppx) * z / fx
             yc = (v - ppy) * z / fy
             x_fwd = z * ca - yc * sa + shift
@@ -426,6 +437,7 @@ def compute_obstacles(snap, head, mount, rotate_180=False, step=4):
     alln = [s["nearest_m"] for s in sectors if s["nearest_m"] is not None]
     return {
         "ok": True,
+        "self_mask": True,
         "seq": snap["seq"],
         "age_s": round(time.time() - snap["t"], 3),
         "head": head,

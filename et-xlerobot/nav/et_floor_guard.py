@@ -1320,6 +1320,20 @@ class StreamFrameSource(object):
         self.errors = []
 
     def start(self, wait_s=6.0):
+        # The root D415 server owns the head camera and serves colour itself.
+        # Starting the UVC helper in parallel only waits for a timeout.
+        try:
+            saved_seq = getattr(self, "_ds_seq", None)
+            self._ds_seq = None
+            first = self._read_depth_server_color()
+            self._ds_seq = saved_seq
+        except Exception:
+            first = None
+        if first is not None:
+            self.mode = "depth_server_color"
+            self.started = True
+            self._ds_last_ok = time.monotonic()
+            return True
         try:
             r = _http_json(self.base + "/api/camstream/start", timeout=max(3.0, wait_s + 4.0))
             self.info = r
@@ -1344,6 +1358,9 @@ class StreamFrameSource(object):
             return {"ok": False, "error": str(e)}
 
     def stop(self):
+        if self.mode == "depth_server_color":
+            self.started = False
+            return
         if self.mode == "stream" or self.started:
             try:
                 _http_json(self.base + "/api/camstream/stop", timeout=3.0)
@@ -1436,7 +1453,17 @@ class StreamFrameSource(object):
     def read_new(self):
         fr = self._read_depth_server_color()
         if fr is not None:
+            self._ds_last_ok = time.monotonic()
             return fr
+        if self.mode == "depth_server_color":
+            if time.monotonic() - getattr(self, "_ds_last_ok", 0.0) < 1.0:
+                return None
+            # Depth server went away: fall back to the usual snapshot source.
+            if self.allow_snapshot_fallback and os.access("/tmp/et_cam_snap", os.X_OK):
+                self.mode = "snapshot"
+                self.errors.append("depth server colour unavailable; switched to snapshot")
+            else:
+                return None
         if self.mode == "stream":
             fr = self._read_stream()
             if fr is None:
@@ -1561,6 +1588,13 @@ class LiveFloorGuard(object):
                 out = self._apply_depth(out, near_home=near_home, goal_dist_m=goal_dist_m)
             except Exception:
                 pass
+        if out.get("action") == "slow":
+            try:
+                sc = float(out.get("speed_scale", 0.5))
+            except (TypeError, ValueError):
+                sc = 0.5
+            if not math.isfinite(sc) or sc < 0.5:
+                out["speed_scale"] = 0.5
         return out
 
     def _decide_rgb(self, guard_dir, near_home=False, goal_dist_m=None):
@@ -1718,7 +1752,14 @@ def apply_camera_decision_to_wheels(s9, s10, dec, clamp=None):
     """Scale forward speed and add a steering bias (forward: wheel 9 negative, 10 positive)."""
     if not dec or dec.get("action") != "slow":
         return s9, s10
-    scale = float(dec.get("speed_scale", 1.0))
+    try:
+        scale = float(dec.get("speed_scale", 1.0))
+    except (TypeError, ValueError):
+        scale = 0.5
+    if not math.isfinite(scale):
+        scale = 0.5
+    # A stop is a separate action. "slow" must keep the robot moving at >= 50 %.
+    scale = max(0.5, min(1.0, scale))
     steer = float(dec.get("steer_deg", 0.0))
     fwd9 = -float(s9)
     fwd10 = float(s10)

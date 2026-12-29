@@ -309,16 +309,28 @@ def _get_json(url, timeout):
 def fetch_depth_obstacles(cfg=None, timeout=0.35):
     """Obstacle sectors from the root depth server, or None if depth is disabled or the
     server is unreachable / has no fresh frame (caller keeps RGB-only behaviour)."""
-    d = _depth_cfg(cfg)
+    c = cfg if isinstance(cfg, dict) else load_camera_config()
+    d = _depth_cfg(c)
     if not d.get("enabled", False):
         return None
+    base = depth_server_url(c)
+    max_age = float(d.get("max_age_s", 1.0))
     try:
-        res = _get_json(depth_server_url(cfg) + "/api/depth/obstacles", timeout)
+        # Use the downsampled grid on the live server: smaller computation and a
+        # self-mask that also applies while the old root daemon is still running.
+        if base == DEPTH_SERVER_URL:
+            latest = _get_json(base + "/api/depth/latest", timeout)
+            if not isinstance(latest, dict) or not latest.get("ok"):
+                return None
+            if float(latest.get("age_s") or 0.0) > max_age:
+                return None
+            return obstacles_from_masked_grid(latest, c)
+        res = _get_json(base + "/api/depth/obstacles", timeout)
     except Exception:
         return None
     if not isinstance(res, dict) or not res.get("ok"):
         return None
-    if float(res.get("age_s") or 0.0) > float(d.get("max_age_s", 1.0)):
+    if float(res.get("age_s") or 0.0) > max_age:
         return None
     return res
 
@@ -349,6 +361,106 @@ def depth_server_health(cfg=None, timeout=0.35):
         return _get_json(depth_server_url(cfg) + "/health", timeout)
     except Exception:
         return None
+
+
+def obstacles_from_masked_grid(latest, cfg=None):
+    """Recompute obstacle sectors from the depth grid, ignoring the robot's own grippers.
+    Also works with an already running root server that predates the server-side mask."""
+    w, h, vals = decode_depth_grid(latest)
+    c = cfg if isinstance(cfg, dict) else load_camera_config()
+    mount = c.get("mount") or {}
+    geom = latest.get("geometry")
+    if not geom:
+        zero = float(mount.get("tilt_zero_ticks", 1850))
+        tilt = float((mount.get("drive_pose") or {}).get("tilt", 2140))
+        down = (tilt - zero) / (4096.0 / 360.0) - float(mount.get("mount_pitch_offset_deg", 0.0))
+        a0 = math.radians(down)
+        above = float(mount.get("camera_above_tilt_axis_m", 0.058))
+        forward = float(mount.get("camera_forward_of_tilt_axis_m", 0.02))
+        geom = {
+            "down_deg": down,
+            "height_m": float(mount.get("tilt_axis_height_m", 0.79)) + above * math.cos(a0) - forward * math.sin(a0),
+            "forward_of_axis_m": forward * math.cos(a0) + above * math.sin(a0),
+        }
+    intr = latest.get("intrinsics_src") or {}
+    sw = float(latest.get("src_width") or 640)
+    sh = float(latest.get("src_height") or 480)
+    fx = float(intr.get("fx") or sw / 1.6)
+    fy = float(intr.get("fy") or fx)
+    ppx = float(intr.get("ppx") or sw / 2.0)
+    ppy = float(intr.get("ppy") or sh / 2.0)
+    scale = float(latest.get("depth_scale_m") or 0.001)
+    a = math.radians(float(geom["down_deg"]))
+    ca, sa = math.cos(a), math.sin(a)
+    cam_h = float(geom["height_m"])
+    shift = float(geom.get("forward_of_axis_m", 0.0))
+    n = 9
+    width = 64.0 / n
+    data = [[] for _ in range(n)]
+    floors = [0] * n
+    valid = masked = band = 0
+    xcols = [(((x + 0.5) * sw / w) - ppx) / fx for x in range(w)]
+    for y in range(h):
+        yn = (((y + 0.5) * sh / h) - ppy) / fy
+        fy_part = ca - yn * sa
+        fz_part = sa + yn * ca
+        lower = y >= 0.68 * (h - 1)
+        row = y * w
+        for x in range(w):
+            raw = vals[row + x]
+            if not raw:
+                continue
+            z = raw * scale
+            if z < 0.15 or z > 3.5:
+                continue
+            valid += 1
+            if lower and z <= 0.45 and (x <= 0.25 * (w - 1) or x >= 0.80 * (w - 1)):
+                masked += 1
+                continue
+            xf = z * fy_part + shift
+            if xf < 0.18 or xf > 3.0:
+                continue
+            yl = -xcols[x] * z
+            ang = math.degrees(math.atan2(yl, xf))
+            if abs(ang) > 32.0:
+                continue
+            si = min(n - 1, int((ang + 32.0) / width))
+            zf = cam_h - z * fz_part
+            if zf < 0.06:
+                floors[si] += 1
+                continue
+            if zf > 1.10:
+                continue
+            band += 1
+            data[si].append(math.hypot(xf, yl))
+    sectors = []
+    for i in range(n):
+        d = sorted(data[i])
+        sectors.append({
+            "from_deg": round(-32.0 + i * width, 1),
+            "to_deg": round(-32.0 + (i + 1) * width, 1),
+            "nearest_m": round(d[int(len(d) * 0.10)], 3) if len(d) >= 2 else None,
+            "points": len(d),
+            "floor_points": floors[i],
+        })
+    cn = [s["nearest_m"] for s in sectors
+          if s["from_deg"] < 12.0 and s["to_deg"] > -12.0 and s["nearest_m"] is not None]
+    an = [s["nearest_m"] for s in sectors if s["nearest_m"] is not None]
+    return {
+        "ok": True,
+        "self_mask": True,
+        "self_masked_points": masked,
+        "seq": latest.get("seq"),
+        "age_s": latest.get("age_s", 0.0),
+        "head": latest.get("head"),
+        "head_known": latest.get("head") is not None,
+        "geometry": geom,
+        "valid_fraction": round(valid / float(w * h), 3) if w * h else 0.0,
+        "obstacle_points": band,
+        "sectors": sectors,
+        "nearest_center_m": min(cn) if cn else None,
+        "nearest_any_m": min(an) if an else None,
+    }
 
 
 def depth_decision(obs, stop_m=0.60, slow_m=1.00, min_valid_fraction=0.15):

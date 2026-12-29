@@ -2444,6 +2444,7 @@ class EtMcpExecutor:
         trigger_m = None
         reason = None
         t0 = time.monotonic()
+        setup_s = 0.0
         moved = False
         cam_live = None
         cam_stop_info = None
@@ -2459,6 +2460,9 @@ class EtMcpExecutor:
             self._motion_started = True
             adapter.prepare_wheels()
             moved = True
+            # Camera startup and wheel preparation must not consume the driving time.
+            setup_s = time.monotonic() - t0
+            t0 = time.monotonic()
             adapter.set_wheel_speeds(s9, s10)
             while True:
                 if self.abort_event.is_set():
@@ -2539,6 +2543,7 @@ class EtMcpExecutor:
             "settled_m": settled_m,
             "stop_distance_m": stop_m,
             "elapsed_s": round(elapsed, 3),
+            "setup_s": round(setup_s, 3),
             "lidar_guard": guarded,
             "wheel_voltage_v": {str(k): v for k, v in volts.items()},
         }
@@ -2561,6 +2566,13 @@ class EtMcpExecutor:
             if cam_stop_info is not None:
                 res["camera_stop"] = cam_stop_info
                 res["reason_de"] = cam_stop_info.get("reason_de")
+        try:
+            print("[ET-Drive] " + json.dumps({k: res.get(k) for k in (
+                "direction", "speed", "duration_s", "elapsed_s", "setup_s", "stopped_by",
+                "start_m", "settled_m", "wheel_health", "camera_floor_guard")},
+                ensure_ascii=False), flush=True)
+        except Exception:
+            pass
         return res
 
     def _tool_stop(self, args: Dict[str, Any]) -> Dict[str, Any]:
