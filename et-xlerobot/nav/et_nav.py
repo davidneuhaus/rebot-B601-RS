@@ -5292,6 +5292,23 @@ def camera_guard_apply(live: Any, s9: int, s10: int, guard_dir: str, near_home: 
     """Returns (s9, s10, stop_info or None). Never raises."""
     if live is None:
         return s9, s10, None
+    motion = hasattr(live, "note_motion")
+    if motion:
+        try:
+            live.note_motion(s9, s10)
+        except Exception:
+            pass
+    result = _camera_guard_apply_inner(live, s9, s10, guard_dir, near_home, goal_dist_m, tick, trace)
+    if motion:
+        try:
+            live.set_applied_motion(result[0], result[1])
+        except Exception:
+            pass
+    return result
+
+
+def _camera_guard_apply_inner(live: Any, s9: int, s10: int, guard_dir: str, near_home: bool,
+                              goal_dist_m: Optional[float], tick: int, trace: List[Dict[str, Any]]):
     try:
         dec = live.decide(guard_dir, near_home=near_home, goal_dist_m=goal_dist_m)
     except Exception:

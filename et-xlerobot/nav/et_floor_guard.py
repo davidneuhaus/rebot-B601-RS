@@ -1681,29 +1681,86 @@ class LiveFloorGuard(object):
         d[key] = d.get(key, 0) + 1
         self.last_signal = out.get("signal") or out.get("reason")
 
+    def note_motion(self, s9, s10):
+        """Record wheel commands so remembered obstacles move with the robot."""
+        mem = getattr(self, "_depth_memory", None)
+        if mem is None:
+            import et_depth_corridor
+            mem = et_depth_corridor.Memory(clock=self.clock if hasattr(self, "clock") else time.monotonic)
+            self._depth_memory = mem
+        mem.advance()
+
+    def set_applied_motion(self, s9, s10):
+        mem = getattr(self, "_depth_memory", None)
+        if mem is not None:
+            mem.cmd = (float(s9), float(s10))
+
     def _apply_depth(self, out, near_home=False, goal_dist_m=None):
-        """Fuse the D415 depth server (root, 127.0.0.1:8769) into the camera decision.
-        Conservative: depth may add stop/slow, never relaxes an RGB stop. Depth stop needs
-        two consecutive readings. Unavailable server -> RGB-only decision unchanged."""
+        """Fuse D415 depth into the camera decision using a robot-width 3D corridor.
+        Depth may add stop/slow, never relaxes an RGB stop."""
         try:
             import et_realsense
+            try:
+                import et_depth_corridor
+            except ImportError:
+                import sys as _sys
+                _here = os.path.dirname(os.path.abspath(__file__))
+                if _here not in _sys.path:
+                    _sys.path.insert(0, _here)
+                import et_depth_corridor
         except Exception:
             return out
         cfg = et_realsense.load_camera_config()
         dcfg = cfg.get("depth") or {}
         if not dcfg.get("enabled", False):
             return out
-        obs = et_realsense.fetch_depth_obstacles(cfg)
-        if obs is None:
-            self.depth_stop_count = 0
-            out["depth"] = {"available": False}
-            return out
-        dd = et_realsense.depth_decision(obs, stop_m=float(dcfg.get("stop_m", 0.60)),
-                                         slow_m=float(dcfg.get("slow_m", 1.00)))
+        mem = getattr(self, "_depth_memory", None)
+        if mem is None:
+            mem = et_depth_corridor.Memory(clock=getattr(self, "clock", time.monotonic))
+            self._depth_memory = mem
+        latest, legacy = et_depth_corridor.fetch(cfg)
+        age = None
+        valid = None
+        if legacy is not None:
+            dd = et_realsense.depth_decision(legacy, stop_m=float(dcfg.get("stop_m", 0.60)),
+                                             slow_m=float(dcfg.get("slow_m", 1.00)))
+            age = legacy.get("age_s")
+            valid = legacy.get("valid_fraction")
+        elif latest is not None:
+            key = (latest.get("seq"), latest.get("t_unix"))
+            if key[0] is not None and key == mem.last_key and mem.last_analysis is not None:
+                analysis = mem.last_analysis
+            else:
+                analysis = et_depth_corridor.analyze(latest, cfg)
+                analysis["t_unix"] = latest.get("t_unix")
+                mem.update(analysis)
+            dd = mem.decide(analysis["settings"], frame_available=True)
+            if analysis["valid_fraction"] < 0.15 and dd["action"] == "none":
+                dd = dict(dd, reason="depth_low_coverage")
+            dd["floor_fitted"] = analysis.get("floor_fitted")
+            dd["pitch_correction_deg"] = analysis.get("pitch_correction_deg")
+            dd["self_masked_points"] = analysis.get("self_masked_points")
+            age = latest.get("age_s")
+            valid = analysis.get("valid_fraction")
+        else:
+            if mem.cells:
+                # Keep protecting the robot with previously seen obstacles if depth drops out.
+                dd = mem.decide(et_depth_corridor.settings(cfg), frame_available=False)
+            else:
+                self.depth_stop_count = 0
+                out["depth"] = {"available": False}
+                return out
         if dd is None:
             return out
-        out["depth"] = dict(dd, available=True, age_s=obs.get("age_s"),
-                            valid_fraction=obs.get("valid_fraction"))
+        available = latest is not None or legacy is not None
+        out["depth"] = dict(dd, available=available, age_s=age, valid_fraction=valid)
+        stats = getattr(self, "stats", None)
+        if isinstance(stats, dict):
+            dc = stats.setdefault("depth_counts", {})
+            dc[dd["action"]] = dc.get(dd["action"], 0) + 1
+            stats["depth_last"] = {k: dd.get(k) for k in (
+                "action", "reason", "nearest_m", "lateral_m", "height_m", "side", "remembered")
+                if k in dd}
         dock = bool(near_home and goal_dist_m is not None
                     and goal_dist_m <= float(self.cfg["home_dock_radius_m"]))
         if dd["action"] == "stop":
@@ -1712,17 +1769,18 @@ class LiveFloorGuard(object):
             self.depth_stop_count = 0
         if out.get("action") == "stop":
             return out
-        if dd["action"] == "stop" and self.depth_stop_count >= 2 and not dock:
+        if dd["action"] == "stop" and (self.depth_stop_count >= 2 or dd.get("remembered")) and not dock:
             nd = dd.get("nearest_m")
             out.update(action="stop", signal="stop", reason="depth_obstacle_stop",
                        nearest_m=nd,
                        obstacles=[{"lane": "center", "side": dd.get("side", "center"),
-                                   "distance_m": nd, "kind": "depth_obstacle"}])
+                                   "distance_m": nd, "lateral_m": dd.get("lateral_m"),
+                                   "kind": "depth_obstacle"}])
             return out
         if dd["action"] in ("stop", "slow"):
             if out.get("action") != "slow":
                 out.update(action="slow", reason="depth_obstacle_slow")
-            out["speed_scale"] = min(float(out.get("speed_scale", 1.0)), float(self.cfg["slow_scale"]))
+            out["speed_scale"] = min(float(out.get("speed_scale", 1.0)), max(0.5, float(self.cfg["slow_scale"])))
             if dd["action"] == "stop" and dock:
                 out["depth"]["dock_stop_relaxed"] = True
         return out
@@ -1744,6 +1802,8 @@ class LiveFloorGuard(object):
             "errors": s["errors"],
             "last_signal": self.last_signal,
             "logged_frames": s["logged_frames"],
+            "depth_counts": dict(s.get("depth_counts", {})),
+            "depth_last": s.get("depth_last"),
             "log_dir": self.log_dir if self.cfg.get("log_frames") else None,
         }
 
