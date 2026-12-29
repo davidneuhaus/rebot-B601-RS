@@ -252,6 +252,9 @@ def try_locate_3d(cx: float, cy: float, cfg: Optional[Dict[str, Any]] = None) ->
     c = cfg if isinstance(cfg, dict) else load_camera_config()
     if not is_depth_enabled(c):
         return None
+    if (c.get("depth") or {}).get("server_url") or os.geteuid() != 0:
+        # Never open pyrealsense2 in the bridge process: without root it segfaults on macOS.
+        return locate_3d_from_server(cx, cy, c)
     rs_cam = RealSenseD415(c)
     try:
         cf, df, err = rs_cam.get_aligned_frames(timeout_ms=2500)
@@ -278,3 +281,144 @@ def probe_status(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
 
 if __name__ == "__main__":
     print(json.dumps(probe_status(), indent=2))
+
+
+# --------------------------------------------------------------------------
+# Depth server client (et_depth_server.py, root, 127.0.0.1:8769)
+# --------------------------------------------------------------------------
+import urllib.request
+
+DEPTH_SERVER_URL = "http://127.0.0.1:8769"
+
+
+def _depth_cfg(cfg=None):
+    c = cfg if isinstance(cfg, dict) else load_camera_config()
+    return c.get("depth") or {}
+
+
+def depth_server_url(cfg=None):
+    return str(_depth_cfg(cfg).get("server_url") or DEPTH_SERVER_URL).rstrip("/")
+
+
+def _get_json(url, timeout):
+    req = urllib.request.Request(url, headers={"Host": "127.0.0.1:8769"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def fetch_depth_obstacles(cfg=None, timeout=0.35):
+    """Obstacle sectors from the root depth server, or None if depth is disabled or the
+    server is unreachable / has no fresh frame (caller keeps RGB-only behaviour)."""
+    d = _depth_cfg(cfg)
+    if not d.get("enabled", False):
+        return None
+    try:
+        res = _get_json(depth_server_url(cfg) + "/api/depth/obstacles", timeout)
+    except Exception:
+        return None
+    if not isinstance(res, dict) or not res.get("ok"):
+        return None
+    if float(res.get("age_s") or 0.0) > float(d.get("max_age_s", 1.0)):
+        return None
+    return res
+
+
+def fetch_depth_latest(cfg=None, timeout=1.0):
+    d = _depth_cfg(cfg)
+    if not d.get("enabled", False):
+        return None
+    try:
+        res = _get_json(depth_server_url(cfg) + "/api/depth/latest", timeout)
+    except Exception:
+        return None
+    return res if isinstance(res, dict) and res.get("ok") else None
+
+
+def decode_depth_grid(latest):
+    """Decode /api/depth/latest into (width, height, list of uint16 raw values)."""
+    import base64
+    import zlib
+    raw = zlib.decompress(base64.b64decode(latest["data"]))
+    w, h = int(latest["width"]), int(latest["height"])
+    vals = [raw[2 * i] | (raw[2 * i + 1] << 8) for i in range(w * h)]
+    return w, h, vals
+
+
+def depth_server_health(cfg=None, timeout=0.35):
+    try:
+        return _get_json(depth_server_url(cfg) + "/health", timeout)
+    except Exception:
+        return None
+
+
+def depth_decision(obs, stop_m=0.60, slow_m=1.00, min_valid_fraction=0.15):
+    """Conservative depth decision from obstacle sectors.
+    Returns dict(action='stop'|'slow'|'none', nearest_m, side, reason) or None if unusable."""
+    if not obs or not obs.get("ok"):
+        return None
+    if float(obs.get("valid_fraction") or 0.0) < min_valid_fraction:
+        return {"action": "none", "reason": "depth_low_coverage", "nearest_m": None}
+    sectors = obs.get("sectors") or []
+    centre = [s for s in sectors if s.get("from_deg", 0) < 12.0 and s.get("to_deg", 0) > -12.0
+              and s.get("nearest_m") is not None]
+    if not centre:
+        return {"action": "none", "reason": "depth_clear", "nearest_m": None}
+    best = min(centre, key=lambda s: s["nearest_m"])
+    nd = float(best["nearest_m"])
+    mid = (float(best["from_deg"]) + float(best["to_deg"])) / 2.0
+    side = "left" if mid > 4.0 else ("right" if mid < -4.0 else "center")
+    if nd <= stop_m:
+        return {"action": "stop", "reason": "depth_obstacle_stop", "nearest_m": nd, "side": side}
+    if nd <= slow_m:
+        return {"action": "slow", "reason": "depth_obstacle_slow", "nearest_m": nd, "side": side}
+    return {"action": "none", "reason": "depth_clear", "nearest_m": nd, "side": side}
+
+
+def locate_3d_from_server(cx, cy, cfg=None):
+    """3D target from the depth server's downsampled grid. Approximate (grid + depth intrinsics).
+    Returns None if the server is unavailable."""
+    c = cfg if isinstance(cfg, dict) else load_camera_config()
+    latest = fetch_depth_latest(c)
+    if not latest:
+        return None
+    try:
+        w, h, vals = decode_depth_grid(latest)
+        scale = float(latest.get("depth_scale_m") or 0.001)
+        intr = latest.get("intrinsics_src") or {}
+        sw = float(latest.get("src_width") or 640)
+        sh = float(latest.get("src_height") or 480)
+        fx = float(intr.get("fx") or sw / 1.6) * w / sw
+        fy = float(intr.get("fy") or sw / 1.6) * h / sh
+        ppx = float(intr.get("ppx") or sw / 2.0) * w / sw
+        ppy = float(intr.get("ppy") or sh / 2.0) * h / sh
+        u = max(0, min(w - 1, int(round(float(cx) * (w - 1)))))
+        v = max(0, min(h - 1, int(round(float(cy) * (h - 1)))))
+        samples = []
+        for dv in (-1, 0, 1):
+            for du in (-1, 0, 1):
+                uu, vv = max(0, min(w - 1, u + du)), max(0, min(h - 1, v + dv))
+                d = vals[vv * w + uu] * scale
+                if 0.15 <= d <= 4.0:
+                    samples.append(d)
+        if not samples:
+            return None
+        med = float(statistics.median(samples))
+        xc, yc, zc = deproject_pixel_pinhole(float(u), float(v), med, fx, fy, ppx, ppy)
+        mount = dict(c.get("mount") or {})
+        g = latest.get("geometry") or {}
+        if g:
+            mount["height_m"] = g.get("height_m", mount.get("height_m", 0.85))
+            mount["pitch_deg"] = -float(g.get("down_deg", 0.0))
+        xf, yl, zf = camera_point_to_robot(xc, yc, zc, mount)
+        if g.get("forward_of_axis_m") is not None:
+            xf += float(g["forward_of_axis_m"])
+        return {
+            "source": "depth_server",
+            "depth_m": round(med, 4),
+            "samples": len(samples),
+            "point_3d_cam_m": [round(xc, 4), round(yc, 4), round(zc, 4)],
+            "point_3d_robot_m": [round(xf, 4), round(yl, 4), round(zf, 4)],
+            "approx": True,
+        }
+    except Exception:
+        return None

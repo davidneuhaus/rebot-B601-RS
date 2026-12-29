@@ -1377,6 +1377,24 @@ def get_head_pose(controller, allow_live=True):
     return snap
 
 
+
+def depth_server_color_jpeg(timeout=1.5):
+    """Colour JPEG from the root D415 depth server (127.0.0.1:8769), or None."""
+    try:
+        req = urllib.request.Request("http://127.0.0.1:8769/api/color/latest",
+                                     headers={"Host": "127.0.0.1:8769"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            if r.status != 200 or not (r.headers.get("Content-Type") or "").startswith("image/jpeg"):
+                return None
+            age = float(r.headers.get("X-Age") or 0)
+            data = r.read()
+        if age > 2.0 or len(data) < 100:
+            return None
+        return data
+    except Exception:
+        return None
+
+
 def get_head_cam_stream(controller):
     global _HEAD_CAM_STREAM
     if _HEAD_CAM_STREAM is None:
@@ -2189,6 +2207,13 @@ class ETRobotController:
     def _capture_jpeg_base64(self, camera: str = "head") -> str:
         if self.sim:
             return SIM_DUMMY_JPEG_B64
+        # D415 depth server (root) holds the camera; UVC colour then times out.
+        # Use the colour image served by the depth server when it is available.
+        _role0 = {"left_wrist": "wrist_left", "right_wrist": "wrist_right"}.get(camera, camera)
+        if _role0 == "head":
+            _jpg = depth_server_color_jpeg()
+            if _jpg:
+                return base64.b64encode(_jpg).decode("ascii")
         role = {"left_wrist": "wrist_left", "right_wrist": "wrist_right"}.get(camera, camera)
         uid = self.get_camera_uid(role)
         if not uid:

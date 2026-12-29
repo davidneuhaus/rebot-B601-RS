@@ -1410,7 +1410,33 @@ class StreamFrameSource(object):
         self.last_seq = (self.last_seq or 0) + 1
         return {"data": data, "seq": self.last_seq, "age_s": 0.0, "source": "snapshot"}
 
+    def _read_depth_server_color(self):
+        """Colour JPEG from the root D415 depth server, if it is running (UVC is blocked then)."""
+        now = time.monotonic()
+        if now - getattr(self, "_ds_check_t", -99) > 2.0 or getattr(self, "_ds_up", False):
+            pass
+        try:
+            req = urllib.request.Request("http://127.0.0.1:8769/api/color/latest",
+                                         headers={"Host": "127.0.0.1:8769"})
+            with urllib.request.urlopen(req, timeout=0.6) as r:
+                if r.status != 200:
+                    return None
+                age = float(r.headers.get("X-Age") or 0)
+                seq = int(r.headers.get("X-Seq") or 0)
+                data = r.read()
+            if age > 2.0 or len(data) < 100:
+                return None
+            if seq == getattr(self, "_ds_seq", None):
+                return None
+            self._ds_seq = seq
+            return {"data": data, "seq": seq, "age_s": age, "source": "depth_server_color"}
+        except Exception:
+            return None
+
     def read_new(self):
+        fr = self._read_depth_server_color()
+        if fr is not None:
+            return fr
         if self.mode == "stream":
             fr = self._read_stream()
             if fr is None:
@@ -1529,6 +1555,15 @@ class LiveFloorGuard(object):
 
     # ---- decision for the control loop (never blocks on camera/analysis) ----
     def decide(self, guard_dir, near_home=False, goal_dist_m=None):
+        out = self._decide_rgb(guard_dir, near_home=near_home, goal_dist_m=goal_dist_m)
+        if guard_dir == "forward":
+            try:
+                out = self._apply_depth(out, near_home=near_home, goal_dist_m=goal_dist_m)
+            except Exception:
+                pass
+        return out
+
+    def _decide_rgb(self, guard_dir, near_home=False, goal_dist_m=None):
         out = {"action": "none", "speed_scale": 1.0, "steer_deg": 0.0}
         if guard_dir != "forward":
             out["reason"] = "ignored_" + str(guard_dir)
@@ -1611,6 +1646,52 @@ class LiveFloorGuard(object):
         d = self.stats["decisions"]
         d[key] = d.get(key, 0) + 1
         self.last_signal = out.get("signal") or out.get("reason")
+
+    def _apply_depth(self, out, near_home=False, goal_dist_m=None):
+        """Fuse the D415 depth server (root, 127.0.0.1:8769) into the camera decision.
+        Conservative: depth may add stop/slow, never relaxes an RGB stop. Depth stop needs
+        two consecutive readings. Unavailable server -> RGB-only decision unchanged."""
+        try:
+            import et_realsense
+        except Exception:
+            return out
+        cfg = et_realsense.load_camera_config()
+        dcfg = cfg.get("depth") or {}
+        if not dcfg.get("enabled", False):
+            return out
+        obs = et_realsense.fetch_depth_obstacles(cfg)
+        if obs is None:
+            self.depth_stop_count = 0
+            out["depth"] = {"available": False}
+            return out
+        dd = et_realsense.depth_decision(obs, stop_m=float(dcfg.get("stop_m", 0.60)),
+                                         slow_m=float(dcfg.get("slow_m", 1.00)))
+        if dd is None:
+            return out
+        out["depth"] = dict(dd, available=True, age_s=obs.get("age_s"),
+                            valid_fraction=obs.get("valid_fraction"))
+        dock = bool(near_home and goal_dist_m is not None
+                    and goal_dist_m <= float(self.cfg["home_dock_radius_m"]))
+        if dd["action"] == "stop":
+            self.depth_stop_count = getattr(self, "depth_stop_count", 0) + 1
+        else:
+            self.depth_stop_count = 0
+        if out.get("action") == "stop":
+            return out
+        if dd["action"] == "stop" and self.depth_stop_count >= 2 and not dock:
+            nd = dd.get("nearest_m")
+            out.update(action="stop", signal="stop", reason="depth_obstacle_stop",
+                       nearest_m=nd,
+                       obstacles=[{"lane": "center", "side": dd.get("side", "center"),
+                                   "distance_m": nd, "kind": "depth_obstacle"}])
+            return out
+        if dd["action"] in ("stop", "slow"):
+            if out.get("action") != "slow":
+                out.update(action="slow", reason="depth_obstacle_slow")
+            out["speed_scale"] = min(float(out.get("speed_scale", 1.0)), float(self.cfg["slow_scale"]))
+            if dd["action"] == "stop" and dock:
+                out["depth"]["dock_stop_relaxed"] = True
+        return out
 
     def summary(self):
         s = self.stats
