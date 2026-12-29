@@ -110,6 +110,12 @@ DEFAULT_CONFIG = {
                      [0.65, 0.82], [0.70, 0.66], [0.75, 0.54], [0.80, 0.44],
                      [0.85, 0.36], [0.90, 0.30]],
     # temporal hysteresis
+    # sun / glare patches on the floor: high luma, low saturation, clearly brighter than
+    # the floor model -> treated as floor, not as obstacle
+    "glare_luma_ratio": 1.22,
+    "glare_luma_add": 30.0,
+    "glare_max_sat": 0.10,
+    "glare_min_frac": 0.60,
     "stop_frames": 2,
     "slow_frames": 2,
     "clear_frames": 3,
@@ -718,10 +724,34 @@ def analyze_rgb(w, h, rgb, config=None, debug_path=None, source=None):
     comps = _components(merged, w, h)
     min_area = max(6, int(cfg["min_blob_frac"] * max(1, corridor)))
     obstacles = []
+    glare_regions = []
+    glare_luma_min = max(float(ref[2]) * float(cfg.get("glare_luma_ratio", 1.22)),
+                         float(ref[2]) + float(cfg.get("glare_luma_add", 30.0)))
+    glare_max_sat = float(cfg.get("glare_max_sat", 0.10))
+    glare_min_frac = float(cfg.get("glare_min_frac", 0.60))
+
+    def _is_glare_px(x, y):
+        cr, cg, lu = F[y][x]
+        if lu < glare_luma_min:
+            return False
+        mn = min(cr, cg, 1.0 - cr - cg)
+        sat = max(0.0, 1.0 - 3.0 * mn)
+        return sat <= glare_max_sat
+
     for pts in comps:
         orig = [(x, y) for x, y in pts if nonfloor[y][x]]
         if len(orig) < min_area:
             continue
+        glare_pts = sum(1 for x, y in orig if _is_glare_px(x, y))
+        if glare_pts >= glare_min_frac * len(orig):
+            # bright, unsaturated sunlight / glare patch on the floor: ignore as obstacle.
+            # Dark or coloured parts (legs, shoes, objects) are not glare, so a blob that
+            # is only partly bright keeps its non-glare pixels.
+            rest = [(x, y) for x, y in orig if not _is_glare_px(x, y)]
+            glare_regions.append(len(orig))
+            if len(rest) < min_area:
+                continue
+            orig = rest
         xs = [p[0] for p in orig]
         ys = [p[1] for p in orig]
         x0, x1 = min(xs), max(xs)
@@ -822,6 +852,7 @@ def analyze_rgb(w, h, rgb, config=None, debug_path=None, source=None):
         "floor_support": round(support, 3),
         "floor_model": {"chroma_r": round(ref[0], 3), "chroma_g": round(ref[1], 3),
                         "luma": round(ref[2], 1)},
+        "glare_regions_ignored": len(glare_regions),
     })
     if debug_path:
         _write_debug(debug_path, w, h, rgb, G, merged, selfm, result, cfg)

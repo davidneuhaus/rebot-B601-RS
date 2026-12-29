@@ -350,5 +350,94 @@ class AgileNavTests(unittest.TestCase):
                 os.environ["ET_LAST_POSE_PATH"] = old_env
 
 
+    def test_9_repeated_same_obstacle_consumes_at_most_one_replan(self):
+        """Re-detection of the same obstacle while the robot moves (creeping detection,
+        as in the live runs: obstacle ~0.2 m right of E.T. moving along with it) must
+        consume at most one counted replan."""
+        fm = et_nav.FloorMap()
+        layer = et_nav.DynamicObstacleLayer(fm)
+        # live run 2 detections
+        dets = [(1.525, 2.675), (1.675, 2.625), (1.675, 2.575), (1.775, 2.625), (1.825, 2.675)]
+        ids = set()
+        for d in dets:
+            ids.add(id(layer.cluster_for(*d)))
+        self.assertEqual(len(ids), 1, layer.clusters)
+        # live run 1 detections
+        layer2 = et_nav.DynamicObstacleLayer(fm)
+        ids2 = set(id(layer2.cluster_for(*d)) for d in
+                   [(0.375, 1.025), (0.425, 1.075), (0.475, 1.125), (0.475, 1.175), (0.525, 1.275)])
+        self.assertEqual(len(ids2), 1, layer2.clusters)
+        # a genuinely different obstacle far away is a new cluster
+        layer.cluster_for(3.0, 3.0)
+        self.assertEqual(len(layer.clusters), 2)
+
+        # End-to-end: drive with a phantom self-hit on the right side (~0.19-0.22 m at -89 deg)
+        walls, mg_path, fm_path, fm = build_two_room_map()
+        sim = DiffDriveSim(1.8, 0.7, 170.0, drift_bias=0.0)
+
+        def with_self_hit(scan):
+            return list(scan) + [[-89.0, 0.215, 150], [-88.6, 0.218, 150]]
+
+        def loc(wp_name, prior_pose=None):
+            scan = simulate_scan(walls, sim.x, sim.y, sim.yaw_deg)
+            et_nav._LAST_LIVE_SCAN["points"] = scan
+            return et_nav.localize_on_floor_map(
+                scan, fm, goal_pose=(0.0, 0.0, 0.0), prior_pose=prior_pose,
+                fast_track=(prior_pose is not None),
+            )
+
+        res = et_nav.go_to_waypoint_continuous(
+            set_wheels_fn=sim.set_wheels,
+            stop_wheels_fn=sim.stop_wheels,
+            prepare_wheels_fn=sim.prepare_wheels,
+            lidar_guard_fn=lambda d: {"state": "clear", "min_m": 1.5, "stop_m": 0.30},
+            corridor_scan_fn=lambda: with_self_hit(simulate_scan(walls, sim.x, sim.y, sim.yaw_deg)),
+            waypoint="home",
+            pos_tol_m=0.08,
+            yaw_tol_deg=8.0,
+            wall_timeout_s=95.0,
+            map_graph_path=mg_path,
+            floor_map_path=fm_path,
+            localize_fn=loc,
+            sleep_fn=sim.sleep,
+            clock_fn=sim.clock,
+        )
+        print(f"  [SIM self-hit] arrived={res['arrived']} stopped_by={res['stopped_by']} replans={res['replans_count']} uncounted={len(res.get('replans_uncounted') or [])}")
+        self.assertLessEqual(res["replans_count"], 1, res.get("replans"))
+        corner = [t for t in res.get("trace", []) if t.get("action") == "corridor_steer"
+                  and (t.get("corridor") or {}).get("reason") in ("corner_right", "corner_left")]
+        self.assertEqual(corner, [], corner[:3])
+        self.assertTrue(res["arrived"], res)
+
+    def test_10_corridor_ignores_near_axle_self_hit_and_side_wall(self):
+        # leaked self reflection on the right at ~-89 deg, 0.215 m -> x ~0.004
+        res = et_nav.footprint_corridor_check([[-89.0, 0.215], [0.0, 1.5]])
+        self.assertEqual(res["state"], "clear", res)
+        # side wall alongside on the left, slightly behind the axle, plus right self hit
+        pts = [[95.0, 0.318], [97.0, 0.318], [96.0, 0.318], [-89.0, 0.215]]
+        res = et_nav.footprint_corridor_check(pts)
+        self.assertNotEqual(res["state"], "blocked", res)
+        self.assertNotIn(res.get("reason"), ("corner_right", "corner_left"), res)
+        # real obstacle ahead still blocks
+        res = et_nav.footprint_corridor_check([[5.0, 0.30], [-5.0, 0.30]])
+        self.assertEqual(res["state"], "blocked")
+
+    def test_11_near_wall_escape_decision(self):
+        # wall on the left at 0.32 m, rear free -> reverse
+        pts = [[a, 0.32] for a in range(60, 120, 3)] + [[0.0, 1.5], [180.0, 1.2]]
+        d = et_nav.near_wall_escape_decision(pts)
+        self.assertIsNotNone(d)
+        self.assertEqual(d["close_side"], "left")
+        self.assertEqual(d["action"], "reverse")
+        # rear blocked -> rotate away (to the right, negative)
+        pts = [[a, 0.32] for a in range(60, 120, 3)] + [[0.0, 1.5], [180.0, 0.25]]
+        d = et_nav.near_wall_escape_decision(pts)
+        self.assertEqual(d["action"], "rotate_away")
+        self.assertLess(d["turn_deg"], 0.0)
+        # free surroundings -> no escape
+        pts = [[a, 1.2] for a in range(-180, 180, 5)]
+        self.assertIsNone(et_nav.near_wall_escape_decision(pts))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

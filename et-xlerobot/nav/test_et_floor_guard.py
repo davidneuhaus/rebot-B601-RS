@@ -177,5 +177,31 @@ class FloorGuardTests(unittest.TestCase):
         self.assertEqual(r["signal"], "stop", r)
 
 
+    def test_sun_stripe_not_stop(self):
+        # Bright, unsaturated sunlight stripes on the laminate floor (right of centre,
+        # ~0.6 m ahead) must NOT trigger a stop.
+        sun = (250, 249, 246)
+        r = fg.analyze_rgb(*synth([
+            (270, 130, 350, 205, sun),
+            (150, 150, 215, 175, sun),
+            (300, 205, 380, 225, sun),
+        ]))
+        self.assertNotEqual(r["signal"], "stop", r)
+        self.assertFalse([o for o in r["obstacles"] if o["lane"] == "center" and o["distance_m"] <= 0.75], r)
+
+    def test_dark_object_center_still_stops_with_sun(self):
+        # Dark object (shoe / leg) in the centre lane at ~0.5 m, with sun stripes around
+        sun = (250, 249, 246)
+        r = fg.analyze_rgb(*synth([
+            (270, 130, 350, 170, sun),
+            (225, 185, 290, 225, (30, 28, 26)),
+        ]))
+        self.assertEqual(r["signal"], "stop", r)
+
+    def test_dark_object_center_still_stops(self):
+        r = fg.analyze_rgb(*synth([(225, 185, 290, 225, (30, 28, 26))]))
+        self.assertEqual(r["signal"], "stop", r)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

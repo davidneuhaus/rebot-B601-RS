@@ -139,7 +139,15 @@ HOME_DEPARTURE_EXIT_M = 0.55
 KITCHEN_DOORWAY_X_OFFSET_M = 0.10
 DYNAMIC_OBS_TTL_S = 90.0
 DYNAMIC_OBS_MAX_REPLANS = 5
-DYNAMIC_OBS_REPLAN_COOLDOWN_S = 1.2
+DYNAMIC_OBS_REPLAN_COOLDOWN_S = 1.5      # path_blocked replan allowed again after >= 1.5 s ...
+DYNAMIC_OBS_REPLAN_COOLDOWN_M = 0.30     # ... OR >= 0.30 m travelled since the last one
+DYNAMIC_OBS_CLUSTER_MERGE_M = 0.30       # detections within this distance belong to one obstacle cluster
+DYNAMIC_OBS_CLUSTER_PROGRESS_M = 0.50    # same cluster may count again only after this much progress
+DYNAMIC_OBS_SAME_PATH_M = 0.12           # replanned path within this of the old one = identical
+DYNAMIC_OBS_MAX_UNCOUNTED_REPLANS = 15   # safety cap on free (same-cluster) replans per drive
+LIDAR_SELF_HIT_SECTORS = ((-96.0, -86.0, 0.28),)  # right-side self reflection 0.19-0.25 m at ~-89 deg (live /api/lidar 12:07 and later)
+NEAR_WALL_START_M = 0.35
+NEAR_WALL_ESCAPE_REVERSE_M = 0.18
 STALE_POSE_DISAGREE_M = 0.50
 STALE_POSE_DISAGREE_YAW_DEG = 30.0
 ODOM_BRIDGE_MAX_S = 2.5
@@ -2567,6 +2575,36 @@ def _polyline_length(waypoints: Sequence[Dict[str, Any]]) -> float:
     return tot
 
 
+def _load_masked_near_sectors() -> List[Tuple[float, float, float]]:
+    try:
+        with open(os.path.expanduser("~/.et_lidar_config.json"), "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        out = []
+        for sec in raw.get("masked_near_sectors") or []:
+            out.append((float(sec[0]), float(sec[1]), float(sec[2])))
+        return out
+    except Exception:
+        return []
+
+
+_MASKED_NEAR_CACHE: Dict[str, Any] = {"v": None}
+
+
+def is_lidar_self_hit(ang_deg: float, dist_m: float) -> bool:
+    """True for persistent self reflections close to the LiDAR (robot body / posts).
+
+    Uses the configured masked_near_sectors plus LIDAR_SELF_HIT_SECTORS, which covers the
+    right-side reflection at about -89 deg / 0.19 m that leaked past the -95..-90 mask and
+    showed up as corridor front_x_m ~= 0.006 and as a 'dynamic obstacle' moving with E.T.
+    """
+    if _MASKED_NEAR_CACHE["v"] is None:
+        _MASKED_NEAR_CACHE["v"] = _load_masked_near_sectors()
+    for s0, s1, mx in list(_MASKED_NEAR_CACHE["v"]) + list(LIDAR_SELF_HIT_SECTORS):
+        if dist_m <= mx and _angle_in_sector(ang_deg, s0, s1):
+            return True
+    return False
+
+
 class DynamicObstacleLayer:
     """Temporary decaying obstacle layer on top of a static FloorMap for agile replanning.
 
@@ -2581,6 +2619,8 @@ class DynamicObstacleLayer:
         self.ttl_s = float(ttl_s)
         self.cells: Dict[Tuple[int, int], float] = {}  # (gx, gy) -> expiry_ts
         self.obstacles_log: List[Dict[str, Any]] = []
+        # Obstacle clusters: dicts with x, y, pts [(x, y)...], counted_at (rx, ry) or None
+        self.clusters: List[Dict[str, Any]] = []
         # Precompute static occupied cells (inflated by 3 cells = 15 cm) to ignore static walls
         self._static_occ: set = set()
         for (gx, gy), val in floor_map.grid.items():
@@ -2679,6 +2719,8 @@ class DynamicObstacleLayer:
                         free_clear_cells.add(cell)
             if d > max_range_m:
                 continue
+            if is_lidar_self_hit(math.degrees(ang), d):
+                continue
             lx = d * math.cos(ang)
             ly = d * math.sin(ang)
             wx = rx + c_yaw * lx - s_yaw * ly
@@ -2732,6 +2774,26 @@ class DynamicObstacleLayer:
         wy = ry + d * math.sin(ang)
         self.add_obstacle_world(wx, wy, radius_m=radius_m, now=now, source="camera", record=True)
         return (round(wx, 3), round(wy, 3))
+
+    def cluster_for(self, ox: float, oy: float, merge_m: float = DYNAMIC_OBS_CLUSTER_MERGE_M) -> Dict[str, Any]:
+        """Return the cluster containing (ox, oy), merging detections within merge_m of any member."""
+        best = None
+        best_d = None
+        for cl in self.clusters:
+            d = min(math.hypot(ox - px, oy - py) for px, py in cl["pts"])
+            d = min(d, math.hypot(ox - cl["x"], oy - cl["y"]))
+            if d <= merge_m and (best_d is None or d < best_d):
+                best, best_d = cl, d
+        if best is None:
+            best = {"x": float(ox), "y": float(oy), "pts": [(float(ox), float(oy))], "counted_at": None}
+            self.clusters.append(best)
+            return best
+        best["pts"].append((float(ox), float(oy)))
+        if len(best["pts"]) > 40:
+            best["pts"] = best["pts"][-40:]
+        best["x"] = sum(p[0] for p in best["pts"]) / len(best["pts"])
+        best["y"] = sum(p[1] for p in best["pts"]) / len(best["pts"])
+        return best
 
     def make_planning_map(self, now: float) -> FloorMap:
         """Return a lightweight FloorMap overlay containing static + active dynamic cells."""
@@ -4166,6 +4228,9 @@ CORRIDOR_SIDE_BAND_M = 0.14       # side band outside the corridor used for stee
 CORRIDOR_SIDE_SLOW_M = 0.40       # side obstacle closer than this (laterally) -> slow/steer
 CORRIDOR_SELF_MIN_RANGE_M = 0.21   # nearer returns are E.T. itself (basket rim / posts ~0.16-0.19 m)
 CORRIDOR_FRONT_STOP_X_M = 0.36    # obstacle straight ahead inside corridor closer than this -> stop
+CORRIDOR_AHEAD_MIN_X_M = 0.08     # inside points closer to the axle line than this are beside E.T., not ahead
+CORRIDOR_MIN_AHEAD_POINTS = 1     # kept at 1: a real front-corner obstacle may show as one return; near-axle self-hits are excluded by CORRIDOR_AHEAD_MIN_X_M
+CORRIDOR_OPPOSE_MAX_TICKS = 3     # corridor steer opposing the path heading is dropped after this many ticks     # a single inside point is noise / self-hit    # obstacle straight ahead inside corridor closer than this -> stop
 
 
 def sub_waypoint_reached(
@@ -4203,6 +4268,66 @@ def _prev_sub_xy(sub_waypoints: List[Dict[str, Any]], sub_idx: int,
     return (float(p["x_m"]), float(p["y_m"]))
 
 
+def near_wall_escape_decision(
+    polar_pts: Sequence[Sequence[float]],
+    near_m: float = NEAR_WALL_START_M,
+) -> Optional[Dict[str, Any]]:
+    """Decide a safe escape when E.T. starts within near_m of a wall / furniture.
+
+    Looks at lateral sectors (+-50..130 deg) and the rear sector (|angle| >= 150 deg),
+    ignoring self reflections. Returns None if no lateral side is closer than near_m.
+    Prefers reversing (rear clearance >= 0.40 m), otherwise rotating away from the
+    close side if the front is free (>= 0.45 m).
+    """
+    left_min = None
+    right_min = None
+    rear_min = None
+    front_min = None
+    for p in polar_pts or []:
+        try:
+            ang = normalize_deg(float(p[0]))
+            d = float(p[1])
+        except Exception:
+            continue
+        if not (math.isfinite(ang) and math.isfinite(d)) or d < 0.12 or d > 4.0:
+            continue
+        if is_lidar_self_hit(ang, d):
+            continue
+        a = abs(ang)
+        if 50.0 <= ang <= 130.0:
+            left_min = d if left_min is None else min(left_min, d)
+        elif -130.0 <= ang <= -50.0:
+            right_min = d if right_min is None else min(right_min, d)
+        if a >= 150.0:
+            rear_min = d if rear_min is None else min(rear_min, d)
+        if a <= 35.0:
+            front_min = d if front_min is None else min(front_min, d)
+    sides = [v for v in (left_min, right_min) if v is not None]
+    if not sides or min(sides) >= near_m:
+        return None
+    close_side = "left" if (right_min is None or (left_min is not None and left_min <= right_min)) else "right"
+    info = {
+        "close_side": close_side,
+        "left_m": None if left_min is None else round(left_min, 3),
+        "right_m": None if right_min is None else round(right_min, 3),
+        "rear_m": None if rear_min is None else round(rear_min, 3),
+        "front_m": None if front_min is None else round(front_min, 3),
+    }
+    if rear_min is None or rear_min >= 0.40:
+        info["action"] = "reverse"
+    elif front_min is None or front_min >= 0.45:
+        info["action"] = "rotate_away"
+        # turn away from the close side: wall on left -> turn right (CW, negative yaw)
+        info["turn_deg"] = -30.0 if close_side == "left" else 30.0
+    else:
+        info["action"] = "none"
+    return info
+
+
+def footprint_corridor_check_marker_escape() -> None:
+    return None
+
+
 def footprint_corridor_check_marker() -> None:
     return None
 
@@ -4225,6 +4350,7 @@ def footprint_corridor_check(
     right_min: Optional[float] = None
     front_min_x: Optional[float] = None
     inside = 0
+    ahead_inside = 0
     side_hits = {"left": 0, "right": 0}
     for p in polar_pts or []:
         try:
@@ -4234,6 +4360,8 @@ def footprint_corridor_check(
             continue
         if not (math.isfinite(ang) and math.isfinite(d)) or d < CORRIDOR_SELF_MIN_RANGE_M or d > 3.0:
             continue
+        if is_lidar_self_hit(float(p[0]), d):
+            continue
         x = sign * d * math.cos(ang)
         y = sign * d * math.sin(ang)
         if x < -CORRIDOR_BEHIND_M or x > ahead_m:
@@ -4241,12 +4369,17 @@ def footprint_corridor_check(
         ay = abs(y)
         if ay <= half_width_m:
             inside += 1
-            if x > 0.0 and (front_min_x is None or x < front_min_x):
-                front_min_x = x
-            if y >= 0:
-                side_hits["left"] += 1
-            else:
-                side_hits["right"] += 1
+            # Points beside the axle (x < CORRIDOR_AHEAD_MIN_X_M) are not "in front":
+            # a side wall alongside E.T. or a leaked self reflection (front_x_m ~0.006)
+            # must not trigger corner steering or a corridor block.
+            if x >= CORRIDOR_AHEAD_MIN_X_M:
+                ahead_inside += 1
+                if front_min_x is None or x < front_min_x:
+                    front_min_x = x
+                if y >= 0:
+                    side_hits["left"] += 1
+                else:
+                    side_hits["right"] += 1
         elif ay <= half_width_m + CORRIDOR_SIDE_BAND_M + 0.10:
             if y > 0:
                 if left_min is None or ay < left_min:
@@ -4263,7 +4396,7 @@ def footprint_corridor_check(
         "steer_deg": 0.0,
         "speed_scale": 1.0,
     }
-    if inside > 0 and front_min_x is not None and front_min_x < float(front_stop_x_m):
+    if ahead_inside >= CORRIDOR_MIN_AHEAD_POINTS and front_min_x is not None and front_min_x < float(front_stop_x_m):
         # obstacle inside the footprint corridor ahead: steer toward the freer side if it is
         # only a corner beside the wheels, otherwise stop.
         if side_hits["left"] > 0 and side_hits["right"] == 0:
@@ -5436,6 +5569,11 @@ def go_to_waypoint_continuous(
     dyn_obs: Optional[DynamicObstacleLayer] = DynamicObstacleLayer(fm) if (has_floor_map and fm is not None) else None
     replans: List[Dict[str, Any]] = []
     last_replan_t: float = -999.0
+    last_replan_xy: Optional[Tuple[float, float]] = None
+    uncounted_replans: int = 0
+    uncounted_replan_log: List[Dict[str, Any]] = []
+    corridor_oppose_ticks = 0
+    escape_info: Optional[Dict[str, Any]] = None
     no_path_reason_de: Optional[str] = None
     replan_no_path: bool = False
     pending_lidar_replan: Optional[Dict[str, Any]] = None
@@ -5561,8 +5699,38 @@ def go_to_waypoint_continuous(
         spd = max(min_speed, min(DRIVE_SPEED_TURN, spd))
         return (sign * spd, sign * spd)
 
+    def _path_samples(pts: Sequence[Tuple[float, float]], horizon_m: float = 2.0) -> List[Tuple[float, float]]:
+        out_pts: List[Tuple[float, float]] = []
+        travelled = 0.0
+        for i in range(len(pts) - 1):
+            ax, ay = pts[i]
+            bx, by = pts[i + 1]
+            seg = math.hypot(bx - ax, by - ay)
+            if seg < 1e-6:
+                continue
+            n = max(1, int(math.ceil(seg / 0.10)))
+            for k in range(1, n + 1):
+                if travelled + seg * k / n > horizon_m:
+                    return out_pts
+                out_pts.append((ax + (bx - ax) * k / n, ay + (by - ay) * k / n))
+            travelled += seg
+        return out_pts
+
+    def _paths_identical(old_pts: Sequence[Tuple[float, float]], new_pts: Sequence[Tuple[float, float]]) -> bool:
+        a = _path_samples(list(old_pts))
+        b = _path_samples(list(new_pts))
+        if not a or not b:
+            return False
+        def _dev(src, dst):
+            worst = 0.0
+            for px, py in src:
+                worst = max(worst, min(math.hypot(px - qx, py - qy) for qx, qy in dst))
+            return worst
+        return max(_dev(a, b), _dev(b, a)) <= DYNAMIC_OBS_SAME_PATH_M
+
     def _try_replan(trigger: str, obs_xy: Optional[Tuple[float, float]], now_t: float) -> bool:
         nonlocal sub_waypoints, sub_idx, path_start_xy, astar_plan_info, stall_ref, last_replan_t, no_path_reason_de, replan_no_path
+        nonlocal last_replan_xy, uncounted_replans
         if not (enable_replanning and has_floor_map and fm is not None and dyn_obs is not None):
             return False
         try:
@@ -5572,11 +5740,29 @@ def go_to_waypoint_continuous(
         ramp_prev[0], ramp_prev[1] = 0, 0
         odom_cmd[0], odom_cmd[1] = 0, 0
         _odom_integrate()
-        if len(replans) >= int(max_replans):
+        # Cluster accounting: re-detections of the same obstacle (within 0.30 m of an
+        # existing cluster member) do not consume the replan budget again, unless E.T.
+        # has made > 0.5 m progress since that cluster was last counted.
+        cluster = None
+        counts_against_budget = True
+        if obs_xy is not None:
+            cluster = dyn_obs.cluster_for(float(obs_xy[0]), float(obs_xy[1]))
+            ca = cluster.get("counted_at")
+            if ca is not None and math.hypot(rx - ca[0], ry - ca[1]) <= DYNAMIC_OBS_CLUSTER_PROGRESS_M:
+                counts_against_budget = False
+        if counts_against_budget and len(replans) >= int(max_replans):
             no_path_reason_de = (
                 f"Kein Weg frei: Maximale Anzahl Umplanungen ({int(max_replans)}) erreicht."
             )
             return False
+        if not counts_against_budget and uncounted_replans >= DYNAMIC_OBS_MAX_UNCOUNTED_REPLANS:
+            no_path_reason_de = (
+                f"Kein Weg frei: Maximale Anzahl Umplanungen ({int(max_replans)}) erreicht."
+            )
+            return False
+        old_path_pts: List[Tuple[float, float]] = [(rx, ry)]
+        for i in range(sub_idx, len(sub_waypoints)):
+            old_path_pts.append((float(sub_waypoints[i]["x_m"]), float(sub_waypoints[i]["y_m"])))
         planning_fm = dyn_obs.make_planning_map(now_t)
         new_plan = plan_path_astar(
             planning_fm,
@@ -5595,6 +5781,20 @@ def go_to_waypoint_continuous(
                 "error": new_plan.get("error"),
             })
             return False
+        new_path_pts = [(float(w["x_m"]), float(w["y_m"])) for w in new_plan["waypoints"]]
+        identical = _paths_identical(old_path_pts, new_path_pts)
+        if identical and trigger != "dynamic_path_blocked":
+            # Hard stop (LiDAR / camera) and the planner cannot find a different route:
+            # do not resume into the obstacle.
+            trace.append({
+                "tick": ticks_executed,
+                "action": "replan_identical_path",
+                "trigger": trigger,
+                "obstacle_xy": [round(obs_xy[0], 3), round(obs_xy[1], 3)] if obs_xy else None,
+            })
+            return False
+        if identical:
+            counts_against_budget = False
         sub_waypoints = list(new_plan["waypoints"][1:])
         sub_idx = 0
         path_start_xy = (rx, ry)
@@ -5611,7 +5811,20 @@ def go_to_waypoint_continuous(
             "hard_clearance_used_m": new_plan.get("hard_clearance_used_m"),
             "waypoints_count": len(sub_waypoints),
         }
-        replans.append(rec)
+        last_replan_xy = (rx, ry)
+        rec["counted"] = bool(counts_against_budget)
+        rec["identical_path"] = bool(identical)
+        if cluster is not None:
+            rec["cluster_xy"] = [round(cluster["x"], 3), round(cluster["y"], 3)]
+        if counts_against_budget:
+            rec["index"] = len(replans) + 1
+            replans.append(rec)
+            if cluster is not None:
+                cluster["counted_at"] = (rx, ry)
+        else:
+            uncounted_replans += 1
+            rec["index"] = len(replans)
+            uncounted_replan_log.append(rec)
         trace.append({"tick": ticks_executed, "action": "replan", **rec})
         return True
 
@@ -5627,6 +5840,56 @@ def go_to_waypoint_continuous(
             cam_live = start_live_floor_guard(source=floor_guard_source)
             cam_owned = cam_live is not None
         cam_stop_info: Optional[Dict[str, Any]] = None
+
+        # Start within 0.35 m of a wall (e.g. pressed against the pillar left of the
+        # kitchen opening): reverse or rotate away safely before following the path.
+        if enable_replanning and (corridor_scan_fn is not None or _real_robot):
+            try:
+                esc_scan = corridor_scan_fn() if corridor_scan_fn is not None else fetch_lidar_scan(url=lidar_url, timeout_s=0.6).get("points")
+            except Exception:
+                esc_scan = None
+            esc = near_wall_escape_decision(esc_scan) if esc_scan else None
+            if esc is not None and esc.get("action") in ("reverse", "rotate_away"):
+                escape_info = dict(esc)
+                escape_info["moved_m"] = 0.0
+                esc_t0 = _clock()
+                try:
+                    if esc["action"] == "reverse":
+                        # gentle reverse, abort if rear gets closer than 0.25 m
+                        rev_speed = 420
+                        est_speed_mps = 0.065 * rev_speed / 800.0
+                        max_t = NEAR_WALL_ESCAPE_REVERSE_M / max(0.01, est_speed_mps)
+                        while _clock() - esc_t0 < max_t:
+                            if abort_check is not None and abort_check():
+                                break
+                            if lidar_guard_fn is not None:
+                                rc = lidar_guard_fn("backward")
+                                if rc.get("state") == "blocked" and float(rc.get("min_m") or 0.0) < 0.25:
+                                    escape_info["aborted"] = "rear_blocked"
+                                    break
+                            set_wheels_fn(rev_speed, -rev_speed)
+                            _sleep(0.05)
+                        escape_info["moved_m"] = round(min(NEAR_WALL_ESCAPE_REVERSE_M, (_clock() - esc_t0) * est_speed_mps), 3)
+                    else:
+                        turn = float(esc.get("turn_deg", 0.0))
+                        sgn = 1 if turn > 0 else -1
+                        # CCW (+yaw) = both wheels positive
+                        max_t = abs(turn) / 19.0 * 1050.0 / 700.0
+                        while _clock() - esc_t0 < max_t:
+                            if abort_check is not None and abort_check():
+                                break
+                            set_wheels_fn(sgn * 700, sgn * 700)
+                            _sleep(0.05)
+                        escape_info["turned_deg"] = turn
+                finally:
+                    try:
+                        set_wheels_fn(0, 0)
+                    except Exception:
+                        pass
+                    odom_cmd[0], odom_cmd[1] = 0, 0
+                    ramp_prev[0], ramp_prev[1] = 0, 0
+                trace.append({"tick": 0, "action": "near_wall_escape", "escape": escape_info})
+                _sleep(0.2)
 
         while True:
             tick_t0 = _clock()
@@ -5941,6 +6204,17 @@ def go_to_waypoint_continuous(
                                       "corridor": corridor_info})
                         break
                     if corridor_info.get("state") == "slow" and guard_dir == "forward":
+                        # Corridor steering is only a trim: it must not persistently override
+                        # the planned path heading. steer_deg > 0 = left, bearing > 0 = path left.
+                        c_steer = float(corridor_info.get("steer_deg", 0.0) or 0.0)
+                        if ctrl_mode == "cruise" and c_steer != 0.0 and c_steer * float(bearing) < 0.0:
+                            corridor_oppose_ticks += 1
+                            if corridor_oppose_ticks > CORRIDOR_OPPOSE_MAX_TICKS or abs(float(bearing)) >= 6.0:
+                                corridor_info = dict(corridor_info)
+                                corridor_info["steer_suppressed_deg"] = c_steer
+                                corridor_info["steer_deg"] = 0.0
+                        else:
+                            corridor_oppose_ticks = 0
                         s9, s10 = apply_corridor_to_wheels(s9, s10, corridor_info)
                         if ticks_executed % 5 == 0:
                             trace.append({"tick": ticks_executed, "action": "corridor_steer",
@@ -6064,7 +6338,11 @@ def go_to_waypoint_continuous(
                 and guard_dir == "forward"
                 and not home_dock_zone
                 and sub_waypoints
-                and (_clock() - last_replan_t) >= DYNAMIC_OBS_REPLAN_COOLDOWN_S
+                and (
+                    (_clock() - last_replan_t) >= DYNAMIC_OBS_REPLAN_COOLDOWN_S
+                    or last_replan_xy is None
+                    or math.hypot(rx - last_replan_xy[0], ry - last_replan_xy[1]) >= DYNAMIC_OBS_REPLAN_COOLDOWN_M
+                )
             ):
                 now_pr = _clock()
                 blk_xy = dyn_obs.path_blocked(sub_waypoints, sub_idx, rx, ry, now_pr)
@@ -6269,8 +6547,16 @@ def go_to_waypoint_continuous(
             out["camera_floor_guard"] = {"enabled": False}
     except Exception:
         pass
+    if escape_info is not None:
+        out["near_wall_escape"] = escape_info
     out["replans_count"] = len(replans)
     out["replans"] = replans
+    out["replans_uncounted"] = uncounted_replan_log
+    if dyn_obs is not None:
+        out["dynamic_clusters"] = [
+            {"x_m": round(c["x"], 3), "y_m": round(c["y"], 3), "detections": len(c["pts"])}
+            for c in dyn_obs.clusters
+        ]
     out["no_path"] = bool(replan_no_path)
     if dyn_obs is not None:
         out["dynamic_obstacles_count"] = len(dyn_obs.obstacles_log)
