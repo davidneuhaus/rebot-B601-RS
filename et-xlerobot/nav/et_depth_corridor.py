@@ -319,6 +319,44 @@ def analyze(latest, cfg=None, live_head=None):
         if support >= 3:
             obstacles.append((cell[4], cell[1] / n, cell[2]))
 
+    # Invalid depth inside the corridor at close range is unknown, not free.
+    close_total = close_invalid = 0
+    slow_m = float(st["slow_m"])
+    width = float(st["corridor_half_width_m"])
+    for y in range(h):
+        yn = (((y + 0.5) * sh / h) - ppy) / fy
+        kx = ca - yn * sa
+        kz = -(sa + yn * ca)
+        dx1 = kx * cd + kz * sd
+        dz1 = -kx * sd + kz * cd
+        for x in range(w):
+            dy = -cols[x]
+            denom = dz1 - qa * dx1 - qb * dy
+            if abs(denom) < 1e-6:
+                continue
+            t = qc / denom
+            if t <= 0.05:
+                continue
+            x1 = t * dx1 + shift
+            yh = t * dy
+            rx = cp * x1 - sp * yh
+            ry = sp * x1 + cp * yh
+            fwd = rx - front
+            if fwd < 0.0 or fwd > slow_m or abs(ry) > width:
+                continue
+            close_total += 1
+            sx, sy = (w - 1 - x, h - 1 - y) if rot else (x, y)
+            i = 2 * (sy * w + sx)
+            v = raw[i] | (raw[i + 1] << 8)
+            if not v:
+                close_invalid += 1
+            else:
+                zz = v * scale
+                if zz < 0.15 or zz > 3.5:
+                    close_invalid += 1
+    close_frac = (close_invalid / float(close_total)) if close_total else 0.0
+    close_unknown = close_total >= 12 and close_frac >= 0.15
+
     # Distance from front edge at which the bottom image row sees the floor.
     bottom = ((sh - 0.5) - ppy) / fy
     ray = math.radians(delta_eff) + math.atan(bottom)
@@ -339,6 +377,8 @@ def analyze(latest, cfg=None, live_head=None):
         "camera_height_m": round(effective_h, 3),
         "pan_deg": round(yaw, 2),
         "tilt_down_deg": round(down, 2),
+        "close_invalid_fraction": round(close_frac, 3),
+        "close_unknown": bool(close_unknown),
         "settings": st,
     }
 
@@ -461,12 +501,31 @@ class Memory(object):
 
     def _classify_body_fixed(self, observed, now):
         """A point that stays put in the robot frame while the robot moves or turns
-        is attached to E.T. (gripper, cable) and must not be remembered as a world obstacle."""
+        is attached to E.T. (gripper, cable) and must not be remembered as a world obstacle.
+
+        A world obstacle moves in the robot frame by about the robot's own motion.
+        After only a few centimetres that shift is still within 10 cm, so a small
+        robot-frame displacement is not enough: the observation must stay near the
+        old robot-frame position and clearly away from where a world-fixed point
+        would now appear.
+        """
         for x, y, z in observed:
             for hx, hy, px, py, pth, ht in self.body_hist:
                 if now - ht > 8.0:
                     continue
-                if math.hypot(x - hx, y - hy) <= 0.10 and self._pose_changed(px, py, pth):
+                if not self._pose_changed(px, py, pth):
+                    continue
+                c, s = math.cos(pth), math.sin(pth)
+                wx = px + c * hx - s * hy
+                wy = py + s * hx + c * hy
+                ex, ey = self._robot(wx, wy)
+                sep = math.hypot(ex - hx, ey - hy)
+                # Too little motion to tell a body-fixed point from a world obstacle.
+                if sep < 0.08:
+                    continue
+                d_body = math.hypot(x - hx, y - hy)
+                d_world = math.hypot(x - ex, y - ey)
+                if d_body <= 0.06 and d_body + 0.04 < d_world:
                     if not any(math.hypot(x - bx, y - by) <= 0.08 for bx, by in self.body_fixed):
                         self.body_fixed.append((x, y))
                     break
@@ -519,8 +578,10 @@ class Memory(object):
             moved = math.hypot(self.x - cell.get("rx", self.x), self.y - cell.get("ry", self.y))
             near = max(blind + 0.10, st.get("slow_m", 0.90) + 0.10)
             retain = fwd <= blind + 0.10 or (fwd <= near and (moved > 0.01 or not frame_available))
-            if not current and not retain and age > 1.0:
-                # Object moved away or was noise.
+            confirmed_mem = int(cell.get("hits", 1)) >= 2
+            if not current and not retain and not confirmed_mem and age > 1.0:
+                # Object moved away or was noise. An obstacle confirmed in >= 2
+                # frames stays in the world frame until it is passed or expires.
                 del self.cells[k]
                 continue
             kept += 1

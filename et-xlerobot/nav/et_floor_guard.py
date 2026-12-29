@@ -1593,8 +1593,9 @@ class LiveFloorGuard(object):
                 sc = float(out.get("speed_scale", 0.5))
             except (TypeError, ValueError):
                 sc = 0.5
-            if not math.isfinite(sc) or sc < 0.5:
-                out["speed_scale"] = 0.5
+            floor = 0.35 if out.get("depth_slow") or str(out.get("reason") or "").startswith("depth_") else 0.5
+            if not math.isfinite(sc) or sc < floor:
+                out["speed_scale"] = floor
         return out
 
     def _decide_rgb(self, guard_dir, near_home=False, goal_dist_m=None):
@@ -1737,6 +1738,9 @@ class LiveFloorGuard(object):
             dd = mem.decide(analysis["settings"], frame_available=True)
             if analysis["valid_fraction"] < 0.15 and dd["action"] == "none":
                 dd = dict(dd, reason="depth_low_coverage")
+            if analysis.get("close_unknown") and dd.get("action") != "stop":
+                dd = dict(dd, action="slow", reason="depth_unknown_close",
+                          close_invalid_fraction=analysis.get("close_invalid_fraction"))
             dd["floor_fitted"] = analysis.get("floor_fitted")
             dd["pitch_correction_deg"] = analysis.get("pitch_correction_deg")
             dd["self_masked_points"] = analysis.get("self_masked_points")
@@ -1784,7 +1788,8 @@ class LiveFloorGuard(object):
         if dd["action"] in ("stop", "slow"):
             if out.get("action") != "slow":
                 out.update(action="slow", reason="depth_obstacle_slow")
-            out["speed_scale"] = min(float(out.get("speed_scale", 1.0)), max(0.5, float(self.cfg["slow_scale"])))
+            out["speed_scale"] = min(float(out.get("speed_scale", 1.0)), 0.35)
+            out["depth_slow"] = True
             if dd["action"] == "stop" and dock:
                 out["depth"]["dock_stop_relaxed"] = True
         return out
@@ -1822,8 +1827,9 @@ def apply_camera_decision_to_wheels(s9, s10, dec, clamp=None):
         scale = 0.5
     if not math.isfinite(scale):
         scale = 0.5
-    # A stop is a separate action. "slow" must keep the robot moving at >= 50 %.
-    scale = max(0.5, min(1.0, scale))
+    # Depth slow may go below 50 % so the stop distance is still respected.
+    floor = 0.35 if dec.get("depth_slow") or str(dec.get("reason") or "").startswith("depth_") else 0.5
+    scale = max(floor, min(1.0, scale))
     steer = float(dec.get("steer_deg", 0.0))
     fwd9 = -float(s9)
     fwd10 = float(s10)

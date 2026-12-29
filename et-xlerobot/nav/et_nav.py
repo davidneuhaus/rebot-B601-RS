@@ -5983,6 +5983,18 @@ def start_live_floor_guard(enabled: Optional[bool] = None, source: Optional[Any]
         return None
 
 
+
+def _storm_may_override(info):
+    """Storm fallback may slow only an unconfirmed depth stop. Confirmed or remembered stops stay stops."""
+    if not info:
+        return False
+    obs = info.get("obstacles") or []
+    depth = [o for o in obs if o.get("kind") == "depth_obstacle"]
+    if not depth:
+        return False
+    return not any(o.get("confirmed", True) or o.get("remembered") for o in depth)
+
+
 def camera_guard_apply(live: Any, s9: int, s10: int, guard_dir: str, near_home: bool,
                        goal_dist_m: Optional[float], tick: int, trace: List[Dict[str, Any]]):
     """Returns (s9, s10, stop_info or None). Never raises."""
@@ -7109,8 +7121,9 @@ def go_to_waypoint_continuous(
                 pre_cam_s9, pre_cam_s10 = s9, s10
                 s9, s10, cam_stop_info = camera_guard_apply(
                     cam_live, s9, s10, guard_dir, wp_name == "home", goal_d_now, ticks_executed, trace)
-                if cam_stop_info is not None and depth_lidar_fallback:
+                if cam_stop_info is not None and depth_lidar_fallback and _storm_may_override(cam_stop_info):
                     # False-stop storm: keep LiDAR protection, drive slowly, do not replan again.
+                    # Never override an obstacle confirmed in the current or a remembered frame.
                     s9 = int(round(pre_cam_s9 * 0.45))
                     s10 = int(round(pre_cam_s10 * 0.45))
                     trace.append({"tick": ticks_executed, "action": "depth_lidar_fallback",
@@ -7130,16 +7143,17 @@ def go_to_waypoint_continuous(
                     cam_obs_list0 = cam_stop_info.get("obstacles") or []
                     confirmed_stop = True
                     if cam_obs_list0 and any(o.get("kind") == "depth_obstacle" for o in cam_obs_list0):
-                        confirmed_stop = any(o.get("confirmed", True) and not o.get("remembered") for o in cam_obs_list0 if o.get("kind") == "depth_obstacle")
+                        confirmed_stop = any(o.get("confirmed", True) for o in cam_obs_list0 if o.get("kind") == "depth_obstacle")
                     depth_stop_events.append((rx, ry, bool(confirmed_stop)))
                     recent = [e for e in depth_stop_events if math.hypot(rx - e[0], ry - e[1]) <= 1.0]
                     if len(recent) > 2 and not any(e[2] for e in recent):
                         depth_lidar_fallback = True
-                        s9 = int(round(pre_cam_s9 * 0.45))
-                        s10 = int(round(pre_cam_s10 * 0.45))
-                        trace.append({"tick": ticks_executed, "action": "depth_lidar_fallback",
-                                      "stops_within_1m": len(recent)})
-                        cam_stop_info = None
+                        if _storm_may_override(cam_stop_info):
+                            s9 = int(round(pre_cam_s9 * 0.45))
+                            s10 = int(round(pre_cam_s10 * 0.45))
+                            trace.append({"tick": ticks_executed, "action": "depth_lidar_fallback",
+                                          "stops_within_1m": len(recent)})
+                            cam_stop_info = None
                     elif enable_replanning and dyn_obs is not None and not home_dock_zone:
                         cam_obs_list = cam_stop_info.get("obstacles") or []
                         center_cam = [o for o in cam_obs_list if o.get("lane") == "center"] or cam_obs_list

@@ -1,0 +1,58 @@
+{
+  "head_preferred": "realsense_d415",
+  "head_uid": "0x20000080860ad3",
+  "fallback_head_uid": "0x11100005a39230",
+  "rotate_180": false,
+  "mount": {
+    "type": "on_pan_tilt_head",
+    "moves_with_head_tilt": true,
+    "height_m": 0.85,
+    "pitch_deg": 0,
+    "hfov_deg": 69.4,
+    "vfov_deg": 42.5,
+    "note": "Seit 29.12.2026 20:57: D415 sitzt oben auf der alten Kopfkamera auf dem Pan/Tilt-Kopf und schwenkt/neigt mit. Pitch = -(tilt8 - 1850)/11.378 - mount_pitch_offset_deg (negativ = nach unten). Hoehe = tilt_axis_height + above*cos - forward*sin. Schaetzung aus Foto: D415-Mitte ca. 5.8 cm ueber der Neigeachse. Fallback height_m/pitch_deg gelten nur, wenn die Kopfneigung unbekannt ist.",
+    "tilt_zero_ticks": 1850,
+    "mount_pitch_offset_deg": 0.0,
+    "tilt_axis_height_m": 0.79,
+    "camera_above_tilt_axis_m": 0.058,
+    "camera_forward_of_tilt_axis_m": 0.02,
+    "drive_pose": {
+      "pan": 2048,
+      "tilt": 2140,
+      "tilt_deg": -25.5,
+      "note": "Live getestet 29.12. 21:07: bei 2140 ist der Boden bis zum unteren Bildrand sichtbar und oben bleibt ein Streifen Raum; ab ~2180 verschwindet der Raum, bei 2214 sieht man nur noch Boden und eigene Arme."
+    },
+    "grasp_pose": {
+      "pan": 2048,
+      "tilt": 1952,
+      "note": "Hand-Auge-Kalibrierpose beibehalten, bis die Kalibrierung fuer die D415 neu gemacht ist."
+    }
+  },
+  "exposure": {
+    "uvc_enabled": true,
+    "backlight": 1,
+    "brightness": 24,
+    "gamma": 420,
+    "power_line": 1,
+    "ae_priority": 1,
+    "software_enhance": true,
+    "shadow_amount": 0.72,
+    "highlight_amount": 0.78,
+    "target_mean_luma": 100
+  },
+  "depth": {
+    "enabled": true,
+    "fallback_to_uvc": true,
+    "ae_roi_lower_half": true,
+    "width": 640,
+    "height": 480,
+    "fps": 15,
+    "note": "Tiefe kommt vom Root-Tiefenserver et_depth_server.py (127.0.0.1:8769), gestartet ueber et_depth_start.command (macOS-Admin-Dialog). Ist der Server aus, faellt alles auf RGB-only zurueck.",
+    "server_url": "http://127.0.0.1:8769",
+    "max_age_s": 1.0,
+    "stop_m": 0.6,
+    "slow_m": 1.0,
+    "corridor_stop_m": 0.2,
+    "corridor_slow_m": 0.7
+  }
+}
