@@ -4019,6 +4019,8 @@ def go_to_waypoint(
     t0 = time.monotonic()
     trace: List[Dict[str, Any]] = []
     last_loc: Optional[Dict[str, Any]] = None
+    depth_stop_events: List[Tuple[float, float, bool]] = []
+    depth_lidar_fallback = False
     prev_pose: Optional[Tuple[float, float, float]] = None
     stopped_by = "max_steps"
     arrived = False
@@ -4350,6 +4352,98 @@ def near_wall_escape_decision(
     else:
         info["action"] = "none"
     return info
+
+
+
+# Side / near-field sweep safety. Footprint includes drive wheels; margin 0.10 m.
+SWEEP_FRONT_M = 0.34
+SWEEP_REAR_M = -0.32
+SWEEP_HALF_WIDTH_M = 0.30
+SWEEP_MARGIN_M = 0.10
+
+
+def _point_in_swept_footprint(x: float, y: float, margin: float = SWEEP_MARGIN_M) -> bool:
+    return (SWEEP_REAR_M - margin <= x <= SWEEP_FRONT_M + margin
+            and abs(y) <= SWEEP_HALF_WIDTH_M + margin)
+
+
+def footprint_sweep_hit(
+    points: Sequence[Sequence[float]],
+    s9: float,
+    s10: float,
+    turn_deg: float = 0.0,
+) -> Optional[Tuple[float, float]]:
+    """Return a robot-frame point that the footprint would sweep, or None.
+
+    Turn-in-place checks the commanded heading change in 5 degree steps.
+    An arc checks a short forward curve. Straight driving is left to the corridor.
+    """
+    if not points:
+        return None
+    spin = (s9 * s10) > 0 and (abs(s9) + abs(s10)) > 40
+    arc = (s9 * s10) < 0 and abs(abs(s9) - abs(s10)) > 80
+    if not spin and not arc:
+        return None
+    samples = []
+    if spin:
+        delta = float(turn_deg)
+        if abs(delta) < 8.0:
+            # Both wheels negative = clockwise = negative yaw.
+            sign = -1.0 if s9 < 0 else 1.0
+            delta = sign * 90.0
+        steps = max(1, int(math.ceil(abs(delta) / 5.0)))
+        for i in range(steps + 1):
+            samples.append((0.0, 0.0, math.radians(delta * i / steps)))
+    else:
+        # Forward arc. Positive (s9+s10) is counter-clockwise on this base.
+        yaw_cmd = (float(s9) + float(s10)) / 2.0
+        dist = 0.45
+        steps = 6
+        for i in range(steps + 1):
+            frac = i / float(steps)
+            samples.append((dist * frac, 0.0, math.radians(yaw_cmd / 700.0 * 35.0 * frac)))
+    for px, py, yaw in samples:
+        c, sn = math.cos(-yaw), math.sin(-yaw)
+        for p in points:
+            try:
+                x, y = float(p[0]), float(p[1])
+            except Exception:
+                continue
+            dx, dy = x - px, y - py
+            xr = c * dx - sn * dy
+            yr = sn * dx + c * dy
+            if _point_in_swept_footprint(xr, yr):
+                return (round(x, 3), round(y, 3))
+    return None
+
+
+def depth_points_from_live(cam_live: Any) -> List[Tuple[float, float]]:
+    guard = getattr(cam_live, "guard", None) if cam_live is not None else None
+    mem = getattr(guard, "_depth_memory", None) if guard is not None else None
+    if mem is None or not hasattr(mem, "robot_points"):
+        return []
+    try:
+        return [(p[0], p[1]) for p in mem.robot_points()]
+    except Exception:
+        return []
+
+
+def lidar_points_robot(polar_pts: Optional[Sequence[Sequence[float]]]) -> List[Tuple[float, float]]:
+    out = []
+    for p in polar_pts or []:
+        try:
+            ang = math.radians(float(p[0]))
+            d = float(p[1])
+        except Exception:
+            continue
+        if not (math.isfinite(ang) and math.isfinite(d)):
+            continue
+        if d < CORRIDOR_SELF_MIN_RANGE_M or d > 2.5:
+            continue
+        if is_lidar_self_hit(float(p[0]), d):
+            continue
+        out.append((d * math.cos(ang), d * math.sin(ang)))
+    return out
 
 
 def footprint_corridor_check_marker_escape() -> None:
@@ -6431,8 +6525,16 @@ def go_to_waypoint_continuous(
 
             # HETX-97: head-camera floor guard (forward motion only).
             if cam_live is not None and guard_dir == "forward":
+                pre_cam_s9, pre_cam_s10 = s9, s10
                 s9, s10, cam_stop_info = camera_guard_apply(
                     cam_live, s9, s10, guard_dir, wp_name == "home", goal_d_now, ticks_executed, trace)
+                if cam_stop_info is not None and depth_lidar_fallback:
+                    # False-stop storm: keep LiDAR protection, drive slowly, do not replan again.
+                    s9 = int(round(pre_cam_s9 * 0.45))
+                    s10 = int(round(pre_cam_s10 * 0.45))
+                    trace.append({"tick": ticks_executed, "action": "depth_lidar_fallback",
+                                  "nearest_m": cam_stop_info.get("nearest_m")})
+                    cam_stop_info = None
                 if cam_stop_info is not None:
                     now_cam = _clock()
                     try:
@@ -6444,13 +6546,28 @@ def go_to_waypoint_continuous(
                             cam_live.set_applied_motion(0, 0)
                         except Exception:
                             pass
-                    if enable_replanning and dyn_obs is not None and not home_dock_zone:
+                    cam_obs_list0 = cam_stop_info.get("obstacles") or []
+                    confirmed_stop = True
+                    if cam_obs_list0 and any(o.get("kind") == "depth_obstacle" for o in cam_obs_list0):
+                        confirmed_stop = any(o.get("confirmed", True) and not o.get("remembered") for o in cam_obs_list0 if o.get("kind") == "depth_obstacle")
+                    depth_stop_events.append((rx, ry, bool(confirmed_stop)))
+                    recent = [e for e in depth_stop_events if math.hypot(rx - e[0], ry - e[1]) <= 1.0]
+                    if len(recent) > 2 and not any(e[2] for e in recent):
+                        depth_lidar_fallback = True
+                        s9 = int(round(pre_cam_s9 * 0.45))
+                        s10 = int(round(pre_cam_s10 * 0.45))
+                        trace.append({"tick": ticks_executed, "action": "depth_lidar_fallback",
+                                      "stops_within_1m": len(recent)})
+                        cam_stop_info = None
+                    elif enable_replanning and dyn_obs is not None and not home_dock_zone:
                         cam_obs_list = cam_stop_info.get("obstacles") or []
                         center_cam = [o for o in cam_obs_list if o.get("lane") == "center"] or cam_obs_list
                         obs_xy_cam: Optional[Tuple[float, float]] = None
                         if center_cam:
                             for co in center_cam[:2]:
                                 if co.get("kind") == "depth_obstacle" or co.get("lateral_m") is not None:
+                                    if co.get("kind") == "depth_obstacle" and not co.get("confirmed", True):
+                                        continue
                                     obs_xy_cam = dyn_obs.add_depth_obstacle(
                                         rx, ry, ryaw,
                                         float(co.get("distance_m") or cam_stop_info.get("nearest_m") or 0.65),
@@ -6525,6 +6642,28 @@ def go_to_waypoint_continuous(
             if not skip_ramp:
                 s9, s10 = ramped[0], ramped[1]
             ramp_prev[0], ramp_prev[1] = s9, s10
+            sweep_pts = depth_points_from_live(cam_live)
+            if guard_dir == "turn" or (s9 * s10 < 0 and abs(abs(s9) - abs(s10)) > 80):
+                try:
+                    scan_pts = None
+                    if corridor_scan_fn is not None:
+                        scan_pts = corridor_scan_fn()
+                    elif _LAST_LIVE_SCAN.get("points"):
+                        scan_pts = _LAST_LIVE_SCAN.get("points")
+                    sweep_pts = list(sweep_pts) + lidar_points_robot(scan_pts)
+                except Exception:
+                    pass
+                hit = footprint_sweep_hit(sweep_pts, s9, s10, turn_deg=float(bearing) if guard_dir == "turn" else 0.0)
+                if hit is not None:
+                    try:
+                        set_wheels_fn(0, 0)
+                    except Exception:
+                        pass
+                    stopped_by = "side_sweep_obstacle"
+                    trace.append({"tick": ticks_executed, "action": "side_sweep_obstacle",
+                                  "guard_dir": guard_dir, "hit_xy_robot": [hit[0], hit[1]],
+                                  "wheel_speeds": [s9, s10]})
+                    break
             set_wheels_fn(s9, s10)
             _odom_integrate()
             odom_cmd[0], odom_cmd[1] = s9, s10

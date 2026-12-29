@@ -382,6 +382,8 @@ class Memory(object):
         self.cells = {}          # world cell -> dict
         self.last_analysis = None
         self.last_key = None
+        self.body_hist = []      # recent robot-frame observations for body-fixed rejection
+        self.body_fixed = []     # robot-frame positions classified as attached to E.T.
         self.traveled_m = 0.0
         self.mps_at_600 = DEFAULT_MPS_AT_600
 
@@ -427,11 +429,72 @@ class Memory(object):
         self.mps_at_600 = analysis["settings"]["mps_at_600"]
         if analysis["valid_fraction"] < 0.15:
             return
+        observed = []
         for x, y, z in analysis["obstacles"]:
+            observed.append((x, y, z))
+        self._classify_body_fixed(observed, now)
+        for x, y, z in observed:
+            if self._is_body_fixed(x, y):
+                continue
             wx, wy = self._world(x, y)
             k = (int(math.floor(wx / 0.08)), int(math.floor(wy / 0.08)))
+            prev = self.cells.get(k)
+            hits = 1
+            if prev is not None:
+                hits = int(prev.get("hits", 1))
+                if prev.get("frame") != key:
+                    hits += 1
+            else:
+                # Same object can straddle a cell boundary between frames.
+                for (ox, oy), other in self.cells.items():
+                    if math.hypot(other["x"] - wx, other["y"] - wy) <= 0.12:
+                        hits = max(hits, int(other.get("hits", 1)) + (0 if other.get("frame") == key else 1))
             self.cells[k] = {"x": wx, "y": wy, "z": z, "t": now, "frame": key,
-                             "rx": self.x, "ry": self.y}
+                             "rx": self.x, "ry": self.y, "hits": hits,
+                             "bx": x, "by": y}
+        self._drop_body_fixed_cells()
+
+    def _pose_changed(self, px, py, pth):
+        dist = math.hypot(self.x - px, self.y - py)
+        dth = abs((self.th - pth + math.pi) % (2 * math.pi) - math.pi)
+        return dist >= 0.06 or dth >= math.radians(12.0)
+
+    def _classify_body_fixed(self, observed, now):
+        """A point that stays put in the robot frame while the robot moves or turns
+        is attached to E.T. (gripper, cable) and must not be remembered as a world obstacle."""
+        for x, y, z in observed:
+            for hx, hy, px, py, pth, ht in self.body_hist:
+                if now - ht > 8.0:
+                    continue
+                if math.hypot(x - hx, y - hy) <= 0.10 and self._pose_changed(px, py, pth):
+                    if not any(math.hypot(x - bx, y - by) <= 0.08 for bx, by in self.body_fixed):
+                        self.body_fixed.append((x, y))
+                    break
+        for x, y, z in observed:
+            self.body_hist.append((x, y, self.x, self.y, self.th, now))
+        self.body_hist = [h for h in self.body_hist if now - h[5] <= 8.0][-400:]
+        if len(self.body_fixed) > 40:
+            self.body_fixed = self.body_fixed[-40:]
+
+    def _is_body_fixed(self, x, y):
+        return any(math.hypot(x - bx, y - by) <= 0.10 for bx, by in self.body_fixed)
+
+    def _drop_body_fixed_cells(self):
+        if not self.body_fixed:
+            return
+        for k, cell in list(self.cells.items()):
+            x, y = self._robot(cell["x"], cell["y"])
+            bx, by = cell.get("bx"), cell.get("by")
+            if self._is_body_fixed(x, y) or (bx is not None and self._is_body_fixed(bx, by)):
+                del self.cells[k]
+
+    def robot_points(self):
+        """Remembered obstacles in the current robot frame, for footprint sweep checks."""
+        pts = []
+        for cell in self.cells.values():
+            x, y = self._robot(cell["x"], cell["y"])
+            pts.append((x, y, int(cell.get("hits", 1)), float(cell.get("z", 0.0))))
+        return pts
 
     def decide(self, st, frame_available=True):
         now = self.clock()
@@ -464,7 +527,7 @@ class Memory(object):
             if abs(y) > width:
                 continue
             if best is None or fwd < best[0]:
-                best = (fwd, y, cell["z"], not current)
+                best = (fwd, y, cell["z"], not current, int(cell.get("hits", 1)))
         base = {
             "corridor_half_width_m": round(width, 3),
             "front_offset_m": round(front, 3),
@@ -472,13 +535,18 @@ class Memory(object):
         }
         if best is None:
             return dict(base, action="none", reason="depth_clear", nearest_m=None)
-        d, y, z, remembered = best
+        d, y, z, remembered, hits = best
         side = "left" if y > 0.08 else ("right" if y < -0.08 else "center")
+        confirmed = hits >= 2
         out = dict(base, nearest_m=round(max(0.0, d), 3), lateral_m=round(y, 3),
                    height_m=round(z, 3), side=side, remembered=remembered,
+                   hits=hits, confirmed=confirmed,
                    reference="front_edge")
-        if d <= st["stop_m"]:
+        if d <= st["stop_m"] and confirmed:
             out.update(action="stop", reason="depth_obstacle_stop")
+        elif d <= st["stop_m"]:
+            # Seen in only one frame: slow down, do not stop or replan yet.
+            out.update(action="slow", reason="depth_obstacle_unconfirmed")
         elif d <= st["slow_m"]:
             out.update(action="slow", reason="depth_obstacle_slow")
         else:

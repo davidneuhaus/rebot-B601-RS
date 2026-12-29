@@ -1775,7 +1775,11 @@ class LiveFloorGuard(object):
                        nearest_m=nd,
                        obstacles=[{"lane": "center", "side": dd.get("side", "center"),
                                    "distance_m": nd, "lateral_m": dd.get("lateral_m"),
-                                   "kind": "depth_obstacle"}])
+                                   "kind": "depth_obstacle",
+                                   "confirmed": bool(dd.get("confirmed", True)),
+                                   "hits": dd.get("hits"),
+                                   "remembered": dd.get("remembered"),
+                                   "height_m": dd.get("height_m")}])
             return out
         if dd["action"] in ("stop", "slow"):
             if out.get("action") != "slow":
