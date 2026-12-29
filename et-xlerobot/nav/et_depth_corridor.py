@@ -223,9 +223,9 @@ def analyze(latest, cfg=None, live_head=None):
             if is_self_image(x, y, w, h, z):
                 masked += 1
                 continue
-            pts.append((z * kx, -cols[x] * z, z * kz))
+            pts.append((z * kx, -cols[x] * z, z * kz, x, y))
 
-    plane = fit_floor(pts)
+    plane = fit_floor([(p[0], p[1], p[2]) for p in pts])
     if plane is not None:
         # Level the point cloud on the observed floor. The D415 mount can add a
         # fixed pitch offset that the nominal head geometry does not include.
@@ -262,7 +262,7 @@ def analyze(latest, cfg=None, live_head=None):
     delta_eff = down + math.degrees(delta)
 
     cells = {}
-    for xh, yh, zh in pts:
+    for xh, yh, zh, px, py in pts:
         x1 = xh * cd + zh * sd
         z1 = -xh * sd + zh * cd
         height = z1 - (qa * x1 + qb * yh + qc)
@@ -279,6 +279,17 @@ def analyze(latest, cfg=None, live_head=None):
         # Outer arms/grippers: elevated, close to the robot and beside its centre line.
         # Low objects on the floor (shoes) are not removed by this mask.
         if height >= 0.35 and rx <= front + 0.25 and abs(ry) >= half - 0.10 and abs(ry) <= half + 0.25:
+            masked += 1
+            continue
+        # Grippers can sit farther than the close-depth image mask (about 1.1 m
+        # camera depth) and only about 20 cm above the floor. They are fixed to
+        # the robot, so remembering them creates ghosts after driving or turning.
+        u = px / float(max(1, w - 1))
+        v = py / float(max(1, h - 1))
+        if (v >= 0.72 and (u <= 0.22 or u >= 0.78)
+                and 0.12 <= height <= 0.45
+                and -0.05 <= fwd <= 0.55
+                and 0.30 <= abs(ry) <= 0.70):
             masked += 1
             continue
         if fwd < -0.05 or fwd > 3.0 or abs(ry) > keep_y:
