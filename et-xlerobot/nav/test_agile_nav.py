@@ -439,5 +439,159 @@ class AgileNavTests(unittest.TestCase):
         self.assertIsNone(et_nav.near_wall_escape_decision(pts))
 
 
+    def test_12_doorway_centering_ignores_self_hits_and_configured_near_masks(self):
+        from unittest import mock
+
+        walls = [[90.0, 0.45], [-80.0, 0.45 / math.sin(math.radians(80.0))]]
+        baseline = et_nav.doorway_lidar_centering(walls)
+        self.assertIsNotNone(baseline)
+        self.assertEqual(baseline["steer_deg"], 0.0)
+
+        # Load the near masks from a config file, as on the robot.
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = os.path.join(tmp, ".et_lidar_config.json")
+            with open(cfg, "w", encoding="utf-8") as fh:
+                json.dump({"masked_near_sectors": [[94.0, 102.0, 0.23]]}, fh)
+            with mock.patch("os.path.expanduser", return_value=cfg):
+                configured = et_nav._load_masked_near_sectors()
+
+        with mock.patch.dict(et_nav._MASKED_NEAR_CACHE, {"v": configured}):
+            for ang, dist in [(-89.0, 0.233), (-89.0, 0.24), (-89.0, 0.246),
+                              (-96.0, 0.28), (-86.0, 0.28), (271.0, 0.24), (98.0, 0.225)]:
+                hits = [[ang, dist]]
+                self.assertEqual(et_nav.doorway_lidar_centering(walls + hits), baseline)
+                self.assertIsNone(et_nav.near_wall_escape_decision(hits))
+
+            # Without an actual right-hand wall, do not use the reflection to steer.
+            self.assertIsNone(et_nav.doorway_lidar_centering([[90.0, 0.45], [-89.0, 0.24]]))
+
+            # Genuine close measurements outside the masked angle/distance bands remain.
+            left = et_nav.doorway_lidar_centering(walls + [[110.0, 0.26]])
+            self.assertLess(left["steer_deg"], 0.0)
+            for ang, dist in [(-89.0, 0.30), (-80.0, 0.25)]:
+                right = et_nav.doorway_lidar_centering(walls + [[ang, dist]])
+                self.assertAlmostEqual(right["right_m"], abs(dist * math.sin(math.radians(ang))), places=3)
+                self.assertGreater(right["steer_deg"], 0.0)
+
+
+    def test_13_reverse_home_docking_relaxes_navigation_and_bridge_guards(self):
+        from unittest import mock
+        import et_bridge
+        import et_lidar
+
+        walls, mg_path, fm_path, fm = build_two_room_map()
+
+        def run(close_at=None, target="home", stop_during=False):
+            # Home is (0, 0, 0 deg); E.T. faces +x and reverses into home.
+            sim = DiffDriveSim(0.425, 0.0, 0.0, drift_bias=0.0)
+
+            def rear():
+                if close_at is not None and sim.x <= 0.25:
+                    return close_at
+                # Rear wall is 0.23 m behind the parking position.
+                return 0.23 + max(0.0, sim.x)
+
+            class Reader:
+                def check_travel_clearance(self, direction="forward", stop_distance_m=None, max_age_sec=1.0):
+                    threshold = 0.35 if stop_distance_m is None else stop_distance_m
+                    d = rear() if direction == "backward" else 1.5
+                    return {"clear": d >= threshold, "min_dist_m": d, "active": True,
+                            "stop_distance_m": threshold}
+
+            reader = Reader()
+            bridge_stops = []
+            seen = []
+
+            def loc(wp_name, prior_pose=None):
+                scan = simulate_scan(walls, sim.x, sim.y, sim.yaw_deg)
+                return et_nav.localize_on_floor_map(
+                    scan, fm, goal_pose=(0.0, 0.0, 0.0), prior_pose=prior_pose, fast_track=True)
+
+            def nav_guard(direction):
+                d = rear() if direction == "backward" else 1.5
+                return {"state": "blocked" if d < 0.35 else "clear", "min_m": d, "stop_m": 0.35}
+
+            real_decision = et_lidar.collision_stop_decision
+
+            def decision(s9, s10, reader_arg=None, max_age_sec=1.0):
+                return real_decision(s9, s10, reader=reader, max_age_sec=max_age_sec)
+
+            def set_wheels(s9, s10):
+                d = et_bridge.lidar_wheel_guard(s9, s10)
+                if d.get("collision_stopped"):
+                    bridge_stops.append((s9, s10, d))
+                    sim.set_wheels(0, 0)
+                else:
+                    sim.set_wheels(s9, s10)
+                if et_lidar.classify_wheel_motion(s9, s10) == "backward":
+                    seen.append((s9, s10, et_lidar._HOME_DOCK_OVERRIDE))
+
+            with mock.patch.object(et_bridge, "_ET_LIDAR", et_lidar), \
+                 mock.patch.object(et_bridge, "_ET_LIDAR_TRIED", True), \
+                 mock.patch.object(et_lidar, "collision_stop_decision", side_effect=decision):
+                res = et_nav.go_to_waypoint_continuous(
+                    set_wheels_fn=set_wheels,
+                    stop_wheels_fn=sim.stop_wheels,
+                    prepare_wheels_fn=sim.prepare_wheels,
+                    lidar_guard_fn=nav_guard,
+                    corridor_scan_fn=lambda: [[180.0, rear(), 200]],
+                    waypoint=target,
+                    pos_tol_m=0.07,
+                    yaw_tol_deg=8.0,
+                    wall_timeout_s=30.0,
+                    map_graph_path=mg_path,
+                    floor_map_path=fm_path,
+                    localize_fn=loc,
+                    sleep_fn=sim.sleep,
+                    clock_fn=sim.clock,
+                    enable_replanning=True,
+                    abort_check=(lambda: sim.x < 0.3) if stop_during else None,
+                )
+            self.assertIsNone(et_lidar._HOME_DOCK_OVERRIDE)
+            self.assertEqual((sim.s9, sim.s10), (0, 0))
+            return res, sim, seen, bridge_stops
+
+        et_lidar.set_home_dock_clearance(None)
+        res, sim, seen, stops = run()
+        self.assertTrue(res["arrived"], {k: res.get(k) for k in ("stopped_by", "lidar_stop", "final_pose")})
+        self.assertEqual(stops, [])
+        self.assertTrue(any(o is not None and o[0] == "backward" for _, _, o in seen), seen)
+        for s9, s10, o in seen:
+            if o is not None:
+                self.assertLessEqual(max(abs(s9), abs(s10)), et_nav.HOME_DOCK_MAX_SPEED)
+        self.assertLess(sim.x, 0.1)
+
+        res2, _, _, _ = run(close_at=0.14)
+        self.assertFalse(res2["arrived"])
+        self.assertEqual(res2["stopped_by"], "lidar_collision_stop")
+
+        res3, _, _, _ = run(stop_during=True)
+        self.assertEqual(res3["stopped_by"], "et_stop")
+
+        class FixedReader:
+            def __init__(self, d):
+                self.d = d
+            def check_travel_clearance(self, direction="forward", stop_distance_m=None, max_age_sec=1.0):
+                threshold = 0.35 if stop_distance_m is None else stop_distance_m
+                return {"clear": self.d >= threshold, "min_dist_m": self.d, "active": True}
+
+        try:
+            def stopped(d, s9=500, s10=-500):
+                return et_lidar.collision_stop_decision(s9, s10, reader=FixedReader(d))["collision_stopped"]
+
+            self.assertTrue(stopped(0.34))  # normal driving retains 0.35 m
+            et_lidar.set_home_dock_clearance("backward")
+            self.assertFalse(stopped(0.34))
+            self.assertFalse(stopped(0.15))
+            self.assertTrue(stopped(0.14))
+            self.assertTrue(stopped(0.34, -500, 500))  # opposite direction
+            self.assertTrue(stopped(0.34, 1000, -1000))  # too fast
+            with mock.patch.object(et_lidar.time, "monotonic", return_value=time.monotonic() + 3.0):
+                self.assertTrue(stopped(0.34))  # expired permission
+        finally:
+            et_lidar.set_home_dock_clearance(None)
+        self.assertTrue(stopped(0.34))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

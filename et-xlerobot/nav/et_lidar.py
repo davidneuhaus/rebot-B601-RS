@@ -801,6 +801,20 @@ def classify_wheel_motion(speed9: int, speed10: int) -> str:
     return "forward" if linear > 0 else "backward"
 
 
+# Temporary permission published only by continuous navigation during final home docking.
+_HOME_DOCK_OVERRIDE = None
+HOME_DOCK_OVERRIDE_TTL_S = 2.0
+
+
+def set_home_dock_clearance(direction=None) -> None:
+    """Allow the bridge-level guards to use 0.15 m for one docking direction; None clears."""
+    global _HOME_DOCK_OVERRIDE
+    if direction in ("forward", "backward"):
+        _HOME_DOCK_OVERRIDE = (direction, time.monotonic() + HOME_DOCK_OVERRIDE_TTL_S)
+    else:
+        _HOME_DOCK_OVERRIDE = None
+
+
 def collision_stop_decision(speed9: int, speed10: int, reader: Ld19Reader = None,
                             max_age_sec: float = 1.0) -> dict:
     """Decide whether a wheel command must be blocked. Never raises."""
@@ -810,7 +824,17 @@ def collision_stop_decision(speed9: int, speed10: int, reader: Ld19Reader = None
         if decision["motion"] in ("stop", "turn"):
             return decision
         r = reader or get_shared_reader()
-        chk = r.check_travel_clearance(decision["motion"], max_age_sec=max_age_sec)
+        dock = _HOME_DOCK_OVERRIDE
+        if (
+            dock is not None
+            and time.monotonic() <= dock[1]
+            and decision["motion"] == dock[0]
+            and max(abs(int(speed9)), abs(int(speed10))) <= 800
+        ):
+            chk = r.check_travel_clearance(decision["motion"], stop_distance_m=0.15, max_age_sec=max_age_sec)
+            decision["home_docking"] = True
+        else:
+            chk = r.check_travel_clearance(decision["motion"], max_age_sec=max_age_sec)
         decision["active"] = bool(chk.get("active"))
         decision["obstacle_m"] = chk.get("min_dist_m")
         decision["stop_distance_m"] = chk.get("stop_distance_m")

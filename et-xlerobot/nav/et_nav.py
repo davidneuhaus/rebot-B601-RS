@@ -4441,6 +4441,9 @@ def doorway_lidar_centering(
             continue
         if not (math.isfinite(ang) and math.isfinite(d)) or d < CORRIDOR_SELF_MIN_RANGE_M or d > 2.0:
             continue
+        # Same self-reflection and configured near masks as corridor check and near-wall escape.
+        if is_lidar_self_hit(float(p[0]), d):
+            continue
         x = d * math.cos(ang)
         y = d * math.sin(ang)
         if x < -0.15 or x > 0.65:
@@ -5314,6 +5317,30 @@ def camera_guard_apply(live: Any, s9: int, s10: int, guard_dir: str, near_home: 
     return s9, s10, None
 
 
+def _publish_home_dock_clearance(direction: Optional[str]) -> None:
+    """Share the active docking direction with the bridge's LiDAR guards (same process)."""
+    import sys
+
+    lid = sys.modules.get("et_lidar")
+    if lid is None:
+        if direction is None:
+            return
+        try:
+            import et_lidar as lid  # type: ignore
+        except Exception:
+            return
+    setter = getattr(lid, "set_home_dock_clearance", None)
+    if setter is not None:
+        setter(direction)
+
+
+def _home_dock_allows(chk: Dict[str, Any]) -> bool:
+    if chk.get("state") != "blocked" or chk.get("min_m") is None:
+        return False
+    d = float(chk["min_m"])
+    return math.isfinite(d) and d >= HOME_DOCK_FRONT_STOP_M
+
+
 def go_to_waypoint_continuous(
     set_wheels_fn: Callable[[int, int], None],
     stop_wheels_fn: Callable[[], None],
@@ -5566,6 +5593,7 @@ def go_to_waypoint_continuous(
     sub_idx = 0
     astar_plan_info: Optional[Dict[str, Any]] = None
     lidar_stop_info: Optional[Dict[str, Any]] = None
+    home_dock_active_dir: Optional[str] = None
     dyn_obs: Optional[DynamicObstacleLayer] = DynamicObstacleLayer(fm) if (has_floor_map and fm is not None) else None
     replans: List[Dict[str, Any]] = []
     last_replan_t: float = -999.0
@@ -5972,8 +6000,20 @@ def go_to_waypoint_continuous(
                 # Keep the collision stop active while bridging on wheel odometry.
                 bridge_lin = (-float(odom_cmd[0]) + float(odom_cmd[1])) / 2.0
                 if lidar_guard_fn is not None and bridge_lin != 0.0:
-                    bridge_chk = lidar_guard_fn("forward" if bridge_lin > 0.0 else "backward")
-                    if bridge_chk.get("state") != "clear":
+                    bridge_dir = "forward" if bridge_lin > 0.0 else "backward"
+                    bridge_chk = lidar_guard_fn(bridge_dir)
+                    dock_odom_ok = False
+                    if odom_pred is not None and lidar_guard_fn is not None:
+                        dock_odom_ok = (
+                            is_home_goal
+                            and home_dock_active_dir == bridge_dir
+                            and math.hypot(odom_pred[0] - final_goal_x, odom_pred[1] - final_goal_y)
+                            <= HOME_DOCK_APPROACH_RADIUS_M
+                            and _home_dock_allows(bridge_chk)
+                        )
+                    if dock_odom_ok:
+                        _publish_home_dock_clearance(bridge_dir)
+                    elif bridge_chk.get("state") != "clear":
                         stopped_by = "lidar_collision_stop" if bridge_chk.get("state") == "blocked" else "lidar_lost"
                         lidar_stop_info = bridge_chk
                         trace.append({
@@ -6126,7 +6166,18 @@ def go_to_waypoint_continuous(
                     guard_dir = "forward"
 
             goal_d_now = math.hypot(rx - final_goal_x, ry - final_goal_y)
-            home_dock_zone = is_home_goal and goal_d_now <= HOME_DOCK_APPROACH_RADIUS_M and guard_dir == "forward"
+            # E.T. parks at home by reversing, so the final backward docking leg needs the
+            # same reduced clearance as a forward final approach.
+            home_dock_zone = (
+                is_home_goal
+                and goal_d_now <= HOME_DOCK_APPROACH_RADIUS_M
+                and (
+                    guard_dir == "forward"
+                    or (guard_dir == "backward" and ctrl_mode == "dock_backward" and is_final_leg)
+                )
+            )
+            _publish_home_dock_clearance(guard_dir if home_dock_zone else None)
+            home_dock_active_dir = guard_dir if home_dock_zone else None
             if home_dock_zone:
                 # Proportionally cap speed for final approach into home (preserving steering)
                 mx_spd = max(abs(s9), abs(s10))
@@ -6136,6 +6187,12 @@ def go_to_waypoint_continuous(
                     s10 = int(round(s10 * sc))
 
             # Handle any pending LiDAR block caught during the 25 Hz inner poll loop
+            if (
+                pending_lidar_replan is not None
+                and home_dock_zone
+                and _home_dock_allows(pending_lidar_replan)
+            ):
+                pending_lidar_replan = None  # the checks below re-read the current LiDAR scan
             if pending_lidar_replan is not None:
                 pchk = pending_lidar_replan
                 pending_lidar_replan = None
@@ -6505,6 +6562,7 @@ def go_to_waypoint_continuous(
             stop_wheels_fn()
         except Exception:
             pass
+        _publish_home_dock_clearance(None)
         try:
             if cam_live is not None and cam_owned:
                 cam_live.stop()
