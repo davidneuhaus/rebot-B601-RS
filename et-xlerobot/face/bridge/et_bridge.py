@@ -935,6 +935,7 @@ guard let dev = chosen else {
 }
 
 try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+let devUid = dev.uniqueID
 let stopPath = outDir + "/stop"
 
 func atomicWrite(_ data: Data, _ path: String) {
@@ -1018,7 +1019,7 @@ final class Streamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         if stamps.count > 30 { stamps.removeFirst(stamps.count - 30) }
         var fps = 0.0
         if stamps.count > 1 { fps = Double(stamps.count - 1) / max(0.001, stamps.last! - stamps.first!) }
-        let meta = "{\"seq\":\(seq),\"t_unix\":\(Date().timeIntervalSince1970),\"width\":\(cg.width),\"height\":\(cg.height),\"pid\":\(getpid()),\"fps\":\(String(format: "%.2f", fps)),\"uid\":\"\(dev.uniqueID)\"}\n"
+        let meta = "{\"seq\":\(seq),\"t_unix\":\(Date().timeIntervalSince1970),\"width\":\(cg.width),\"height\":\(cg.height),\"pid\":\(getpid()),\"fps\":\(String(format: "%.2f", fps)),\"uid\":\"\(devUid)\"}\n"
         atomicWrite(meta.data(using: .utf8)!, outDir + "/latest.json")
     }
 }
@@ -1156,8 +1157,8 @@ class HeadCamStream(object):
 
     def stop(self, force=False):
         with self.lock:
-            self.clients = max(0, self.clients - 1)
-            if self.clients > 0 and not force:
+            self.clients = 0 if force else max(0, self.clients - 1)
+            if self.clients > 0:
                 return {"ok": True, "running": self._alive(), "clients": self.clients}
             proc = self.proc
             if proc is None or proc.poll() is not None:
