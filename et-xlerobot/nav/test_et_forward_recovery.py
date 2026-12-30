@@ -205,12 +205,11 @@ class ForwardRecovery(unittest.TestCase):
         actions = [e.get("action") for e in res.get("trace") or []]
         self.assertIn("stall_recovery_start", actions, self.loop.brief(res))
         recovery = [e for e in res["trace"]
-                    if e.get("action") == "forward_recovery" and e.get("reason") == "stalled"]
+                    if e.get("action") == "maneuver_recovery" and e.get("reason") == "stalled"]
         self.assertTrue(recovery, self.loop.brief(res))
-        self.assertIn("forward_wheels", recovery[0], recovery)
-        w = recovery[0]["forward_wheels"]
-        self.assertLess(w[0], 0)
-        self.assertGreater(w[1], 0)
+        self.assertEqual(recovery[0]["result"], "ok", recovery)
+        self.assertEqual(recovery[0]["selected"]["reverse_m"], 0.0)
+        self.assertIn((-600, 600), sim.history)
         self.assertTrue(res["arrived"], self.loop.brief(res))
 
     def test_permanent_stall_ends_stopped_after_bounded_attempts(self):
@@ -218,8 +217,10 @@ class ForwardRecovery(unittest.TestCase):
             stuck=lambda sim, a, b: True,
             start=(2.0, 0.0, 0.0), goal=(3.5, 0.0, 0.0), timeout=60)
         self.assertEqual(res["stopped_by"], "stalled", self.loop.brief(res))
-        attempts = [e for e in res["trace"] if e.get("action") == "stall_recovery_start"]
-        self.assertEqual(len(attempts), 2, self.loop.brief(res))
+        attempts = [e for e in res["trace"] if e.get("action") == "maneuver_recovery"]
+        self.assertTrue(1 <= len(attempts) <= 9, self.loop.brief(res))
+        self.assertFalse(any(e.get("result") == "ok" for e in attempts), self.loop.brief(res))
+        self.assertLess(res["elapsed_s"], 60.0)
         self.assertEqual(sim.cmd, (0, 0))
         self.assertTrue(sim.torque_off)
 

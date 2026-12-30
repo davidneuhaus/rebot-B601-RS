@@ -4793,8 +4793,14 @@ def side_sweep_reason_de(hit: Optional[Sequence[float]], details: Optional[Dict[
         elif reason == "camera_obstacle":
             extra.append(f"{label}: die Kamera sieht ein Hindernis")
         elif info.get("clear"):
-            extra.append(f"{label}: auch nach maximal 60 cm nicht genug Platz zum Drehen")
+            checked = int(round((min(SHORT_REVERSE_MAX_M, SWEEP_ESCAPE_MAX_M)
+                                  if key == "backward" else SWEEP_ESCAPE_MAX_M) * 100))
+            extra.append(f"{label}: freier Fahrweg, aber innerhalb der geprüften {checked} cm "
+                             f"keine freie Stelle für die ursprünglich geplante Drehung")
     suffix = (" " + "; ".join(extra) + ".") if extra else ""
+    back = details.get("backward")
+    if isinstance(back, dict) and back.get("clear"):
+        return where + " Rückwärts wäre noch Platz, aber die bisherige Drehung war dort nicht frei." + suffix + " Ich habe angehalten."
     return where + " Kein sicherer Ausweg geradeaus oder rückwärts." + suffix + " Ich habe angehalten."
 
 
@@ -6657,6 +6663,112 @@ def _home_dock_allows(chk: Dict[str, Any]) -> bool:
     return math.isfinite(d) and d >= HOME_DOCK_FRONT_STOP_M
 
 
+MIN_FORWARD_WHEEL_SPEED = 400
+
+
+def enforce_drive_speed(s9, s10):
+    """Keep both wheels above the speed needed to overcome caster friction."""
+    a, b = float(s9), float(s10)
+    if a == 0.0 and b == 0.0:
+        return int(a), int(b)
+    linear = (-a + b) / 2.0
+    yaw = (a + b) / 2.0
+    if linear <= 0.0:
+        return int(round(a)), int(round(b))
+    if a * b > 0 and linear < 0.25 * abs(yaw):
+        # Predominantly an in-place rotation; do not turn it into forward travel.
+        return int(round(a)), int(round(b))
+    left, right = -a, b
+    if a <= 0 <= b and min(left, right) >= MIN_FORWARD_WHEEL_SPEED:
+        return int(round(a)), int(round(b))
+    diff = (right - left) / 2.0
+    diff = max(-120.0, min(120.0, diff))
+    base = max(linear, MIN_FORWARD_WHEEL_SPEED + abs(diff))
+    return int(round(-(base - diff))), int(round(base + diff))
+
+
+def recovery_transform(points, pose):
+    px, py, pa = pose
+    c, s = math.cos(math.radians(pa)), math.sin(math.radians(pa))
+    out = []
+    for p in points:
+        dx, dy = float(p[0]) - px, float(p[1]) - py
+        out.append((c * dx + s * dy, -s * dx + c * dy))
+    return out
+
+
+def recovery_move_hit(points, distance=0.0, angle=0.0):
+    """Rectangular footprint check for a straight move or an in-place rotation."""
+    steps = max(1, int(math.ceil(max(abs(distance) / 0.04, abs(angle) / 5.0))))
+    margin = 0.035
+    for p in points:
+        x, y = float(p[0]), float(p[1])
+        if math.hypot(x, y) > 1.4 + abs(distance):
+            continue
+        initial = _sweep_clearance(x, y)
+        for i in range(1, steps + 1):
+            f = i / float(steps)
+            a = math.radians(angle * f)
+            c, s = math.cos(a), math.sin(a)
+            dx = x - distance * f
+            xr, yr = c * dx + s * y, -s * dx + c * y
+            cl = _sweep_clearance(xr, yr)
+            if cl <= margin and (cl < initial - 1e-6 or initial <= 0.0):
+                return (round(x, 3), round(y, 3))
+    return None
+
+
+def recovery_candidates(points, target_deg=0.0, reverse_options=(0.0,), prefer_straight=False,
+                        extra_angles=()):
+    """Find reverse / in-place turn / forward sequences using the real footprint."""
+    out = []
+    for rev in reverse_options:
+        if rev > 0 and recovery_move_hit(points, distance=-rev) is not None:
+            continue
+        shifted = [(float(x) + rev, float(y)) for x, y in points]
+        angles = [0.0] + [float(v) for v in extra_angles]
+        angles += [float(v) for k in range(1, 13) for v in (15 * k, -15 * k)]
+        unique = []
+        for ang in angles:
+            ang = normalize_deg(ang)
+            if all(abs(normalize_deg(ang - q)) > 4.0 for q in unique):
+                unique.append(ang)
+        for ang in unique:
+            if recovery_move_hit(shifted, angle=ang) is not None:
+                continue
+            rotated = recovery_transform(shifted, (0.0, 0.0, ang))
+            forward = 0.0
+            for d in (0.45, 0.35, 0.25):
+                if recovery_move_hit(rotated, distance=d) is None:
+                    forward = d
+                    break
+            if not forward:
+                continue
+            c, s = math.cos(math.radians(ang)), math.sin(math.radians(ang))
+            end = (-rev + forward * c, forward * s, ang)
+            continuing = recovery_move_hit(rotated, distance=forward + 0.18) is None
+            if rev > 0 and abs(ang) < 1.0 and not continuing:
+                continue
+            clearance = 1.5
+            for x, y in rotated:
+                dx, dy = x - forward, y
+                if -0.4 <= dx <= 0.8:
+                    clearance = min(clearance, math.hypot(max(0.0, dx - SWEEP_FRONT_M, SWEEP_REAR_M - dx),
+                                                          max(0.0, abs(dy) - SWEEP_HALF_WIDTH_M)))
+            deviation = abs(normalize_deg(ang - target_deg))
+            score = (3.2 * rev + 0.0045 * abs(ang) + 0.010 * deviation
+                     - 0.8 * min(clearance, 0.6) - 0.8 * forward)
+            if not continuing:
+                score += 0.65
+            if prefer_straight and rev == 0 and abs(ang) < 1:
+                score -= 1.0
+            out.append({"reverse_m": float(rev), "turn_deg": round(float(ang), 2),
+                        "forward_m": float(forward), "end": end,
+                        "score": round(float(score), 4)})
+    out.sort(key=lambda q: q["score"])
+    return out
+
+
 def go_to_waypoint_continuous(
     set_wheels_fn: Callable[[int, int], None],
     stop_wheels_fn: Callable[[], None],
@@ -7294,7 +7406,22 @@ def go_to_waypoint_continuous(
                         continue
                 fwd["memory"][key] = (wx, wy, now_m)
 
+        def _fw_sync_pose():
+            base = fwd.get("pose_anchor")
+            ob = fwd.get("odom_anchor")
+            if base is None or ob is None or odom_pred is None:
+                return
+            _odom_integrate()
+            dx, dy = odom_pred[0] - ob[0], odom_pred[1] - ob[1]
+            da = math.radians(base[2] - ob[2])
+            fwd["pose"] = (
+                base[0] + math.cos(da) * dx - math.sin(da) * dy,
+                base[1] + math.sin(da) * dx + math.cos(da) * dy,
+                normalize_deg(base[2] + odom_pred[2] - ob[2]),
+            )
+
         def _fw_capture():
+            _fw_sync_pose()
             if cam_live is None:
                 return
             mem_c = getattr(cam_live, "_depth_memory", None)
@@ -7303,10 +7430,40 @@ def go_to_waypoint_continuous(
             if mem_c is None or not hasattr(mem_c, "robot_points"):
                 return
             try:
-                pts_c = mem_c.robot_points()
+                # Use the depth camera's expiring observations. Re-copying expired
+                # points would make a short-lived depth error persist indefinitely.
+                source_c = getattr(mem_c, "sweep_points", None)
+                pts_c = source_c() if callable(source_c) else mem_c.robot_points()
             except Exception:
                 return
-            _fw_remember([q for q in pts_c if len(q) < 3 or int(q[2]) >= 2], confirmed=True)
+            frame_c = getattr(mem_c, "last_key", None)
+            if frame_c is not None and fwd.get("captured_frame") == frame_c:
+                return
+            fwd["captured_frame"] = frame_c
+            confirmed_c = [q for q in pts_c if len(q) < 3 or int(q[2]) >= 2]
+            if isinstance(getattr(mem_c, "cells", None), dict) and hasattr(mem_c, "_robot"):
+                now_c = _clock()
+                try:
+                    clock_c = mem_c.clock()
+                    for cell_c in list(mem_c.cells.values()):
+                        if int(cell_c.get("hits", 1)) < 2:
+                            continue
+                        age_c = max(0.0, clock_c - float(cell_c["t"]))
+                        if age_c > 30.0:
+                            continue
+                        x_c, y_c = mem_c._robot(cell_c["x"], cell_c["y"])
+                        if not (math.isfinite(x_c) and math.isfinite(y_c)) or math.hypot(x_c, y_c) > 1.8:
+                            continue
+                        wx_c, wy_c = _fw_world(x_c, y_c)
+                        key_c = (int(math.floor(wx_c/0.06)), int(math.floor(wy_c/0.06)))
+                        tm_c = now_c - age_c
+                        old_c = fwd["memory"].get(key_c)
+                        if old_c is None or old_c[2] < tm_c:
+                            fwd["memory"][key_c] = (wx_c, wy_c, tm_c)
+                except Exception:
+                    _fw_remember(confirmed_c, confirmed=True)
+            else:
+                _fw_remember(confirmed_c, confirmed=True)
             _fw_remember([q for q in pts_c if len(q) >= 3 and int(q[2]) < 2], confirmed=False)
 
         def _fw_depth():
@@ -7316,13 +7473,15 @@ def go_to_waypoint_continuous(
             px, py, _ = fwd["pose"]
             expired = []
             for key, (wx, wy, tm) in fwd["memory"].items():
-                if now_d - tm > 120.0:
+                ttl_d = fwd.get("memory_ttl", {}).get(key, 30.0)
+                if now_d - tm > ttl_d:
                     expired.append(key)
                     continue
                 if math.hypot(wx-px, wy-py) <= 1.8:
                     out_d.append(_fw_local(wx, wy))
             for key in expired:
                 del fwd["memory"][key]
+                fwd.get("memory_ttl", {}).pop(key, None)
             return out_d
 
         def _fw_stop():
@@ -7427,7 +7586,32 @@ def go_to_waypoint_continuous(
                 return (int(a), int(b))
             return None
 
-        def _fw_recover(reason):
+        def _fw_remember_scan(info):
+            all_pts = list(info.get("obstacles") or [])
+            weak = set()
+            for q in info.get("single_frame_obstacles") or []:
+                weak.add((float(q[0]), float(q[1])))
+            strong = [q for q in all_pts if (float(q[0]), float(q[1])) not in weak]
+            _fw_remember(strong, confirmed=True)
+            ttl = fwd.setdefault("memory_ttl", {})
+            for q in strong:
+                wx, wy = _fw_world(float(q[0]), float(q[1]))
+                ttl.pop((int(math.floor(wx/0.06)), int(math.floor(wy/0.06))), None)
+            # Keep a single-frame observation briefly, but do not let it block
+            # navigation for the whole drive.
+            for q in all_pts:
+                if (float(q[0]), float(q[1])) not in weak:
+                    continue
+                x, y = float(q[0]), float(q[1])
+                if not (math.isfinite(x) and math.isfinite(y)) or math.hypot(x, y) > 1.8:
+                    continue
+                wx, wy = _fw_world(x, y)
+                key = (int(math.floor(wx/0.06)), int(math.floor(wy/0.06)))
+                if key not in fwd["memory"]:
+                    fwd["memory"][key] = (wx, wy, _clock())
+                    ttl[key] = 5.0
+
+        def _fw_gap_recover(reason):
             """Stop, look left/right, mark the blocked side and route through the widest gap."""
             nonlocal sub_waypoints, sub_idx, path_start_xy, astar_plan_info
             nonlocal stall_ref, stall_prev_t, locked_turn_sign, last_replan_t
@@ -7451,8 +7635,9 @@ def go_to_waypoint_continuous(
                     raise
                 except Exception as exc_h:
                     scan_info = {"ok": False, "error": "%s: %s" % (type(exc_h).__name__, exc_h)}
+                fwd["last_scan"] = (ticks_executed, _clock())
                 if isinstance(scan_info, dict):
-                    _fw_remember(scan_info.get("obstacles") or [], confirmed=True)
+                    _fw_remember_scan(scan_info)
                 trace.append({
                     "tick": ticks_executed, "action": "head_scan", "reason": reason,
                     "ok": bool(isinstance(scan_info, dict) and scan_info.get("ok")),
@@ -7485,12 +7670,10 @@ def go_to_waypoint_continuous(
                 pass
             blocked_side = 0
             if recent_hits:
-                blocked_side = -1 if sum(1 if h[3] < 0 else -1 for h in recent_hits) > 0 else 1
+                blocked_side = -1 if recent_hits[-1][3] < 0 else 1
                 hx, hy, lx, ly = recent_hits[-1]
                 lateral_sign = -1 if ly < 0 else 1
-                for k in range(0, 7):
-                    marked.append(_fw_world(max(lx, 0.38), ly + lateral_sign * 0.07 * k))
-                marked.insert(0, (hx, hy))
+                marked.append((hx, hy))
 
             if dyn_obs is not None:
                 for mx, my in marked:
@@ -7629,6 +7812,457 @@ def go_to_waypoint_continuous(
                 event_r["forward_wheels"] = list(choice_r)
                 return True
             return new_path is not None
+
+        def _fw_maneuver_recover(reason, reuse_scan=False):
+            """Mandatory recovery: scan, mark obstacles, plan and execute a checked maneuver."""
+            nonlocal sub_waypoints, sub_idx, path_start_xy, astar_plan_info
+            nonlocal stall_ref, stall_prev_t, locked_turn_sign, last_replan_t
+            nonlocal prev_pose, prior_pose, spin_prev_yaw, active_mode, odom_pred
+            _fw_sync_pose()
+            _fw_stop()
+            state = fwd.setdefault("terminal", {"calls": 0, "failed": []})
+            if state["calls"] >= 8:
+                return False
+            if not enable_replanning:
+                return False
+            if reason == "stalled":
+                state["stall_calls"] = state.get("stall_calls", 0) + 1
+                if state["stall_calls"] > 3:
+                    return False
+            state["calls"] += 1
+            if abort_check is not None and abort_check():
+                return False
+
+            scan_recent = fwd.get("last_scan")
+            reuse = bool(reuse_scan and scan_recent is not None
+                         and scan_recent[0] == ticks_executed)
+            if head_scan_fn is not None and not reuse:
+                side_hint = 0
+                if fwd["hits"]:
+                    side_hint = -1 if _fw_local(fwd["hits"][-1][0], fwd["hits"][-1][1])[1] < 0 else 1
+                try:
+                    scan_info = head_scan_fn(first_side=-side_hint if side_hint else 1)
+                except InterruptedError:
+                    raise
+                except Exception as exc:
+                    scan_info = {"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)}
+                fwd["scans"] += 1
+                fwd["last_scan"] = (ticks_executed, _clock())
+                if isinstance(scan_info, dict):
+                    _fw_remember_scan(scan_info)
+                trace.append({
+                    "tick": ticks_executed, "action": "head_scan", "reason": reason,
+                    "ok": bool(isinstance(scan_info, dict) and scan_info.get("ok")),
+                    "views": scan_info.get("views") if isinstance(scan_info, dict) else None,
+                    "obstacles": len(scan_info.get("obstacles") or []) if isinstance(scan_info, dict) else 0,
+                    "error": scan_info.get("error") if isinstance(scan_info, dict) else None,
+                })
+                if isinstance(scan_info, dict) and scan_info.get("centered") is False:
+                    _fw_stop()
+                    raise RuntimeError("Kopf konnte nach dem Umschauen nicht zentriert werden; Fahrt gestoppt.")
+                if abort_check is not None and abort_check():
+                    return False
+
+            def set_cmd(a, b):
+                _odom_integrate()
+                if cam_live is not None:
+                    try:
+                        if hasattr(cam_live, "note_motion"):
+                            cam_live.note_motion(odom_cmd[0], odom_cmd[1])
+                    except Exception:
+                        pass
+                set_wheels_fn(a, b)
+                odom_cmd[0], odom_cmd[1] = int(a), int(b)
+                if cam_live is not None:
+                    try:
+                        if hasattr(cam_live, "set_applied_motion"):
+                            cam_live.set_applied_motion(a, b)
+                    except Exception:
+                        pass
+
+            def stop_cmd():
+                set_cmd(0, 0)
+                _fw_sync_pose()
+
+            def run_segment(kind, amount):
+                """Execute one segment, rechecking sensors; rotate in increments <= 10 deg."""
+                nonlocal odom_pred
+                remaining = float(amount)
+                chunks = []
+                segment_start = tuple(fwd["pose"])
+                if kind == "turn":
+                    while abs(remaining) > 0.5:
+                        ch = math.copysign(min(10.0, abs(remaining)), remaining)
+                        chunks.append(ch)
+                        remaining -= ch
+                else:
+                    chunks = [remaining]
+                for chunk in chunks:
+                    _fw_sync_pose()
+                    start = tuple(fwd["pose"])
+                    t_start = _clock()
+                    target_yaw = normalize_deg(start[2] + chunk)
+                    done = False
+                    last_sensor = -1.0
+                    sensor_ok = False
+                    try:
+                        while True:
+                            if abort_check is not None and abort_check():
+                                raise InterruptedError("Motion aborted by et_stop")
+                            _fw_sync_pose()
+                            now = _clock()
+                            pose = fwd["pose"]
+                            if kind == "turn":
+                                err = normalize_deg(target_yaw - pose[2])
+                                progress_done = err * chunk <= 0.0 or abs(err) <= 1.5
+                            else:
+                                progress_done = math.hypot(pose[0]-start[0], pose[1]-start[1]) >= abs(chunk)
+                            if progress_done:
+                                done = True
+                                break
+                            limit_t = 5.0 if kind == "turn" else max(6.0, abs(chunk) / 0.025 + 2.0)
+                            if now - t_start > limit_t or _fw_timeout():
+                                break
+                            if now - last_sensor >= 0.10 or last_sensor < 0:
+                                sc = _fw_read_scan()
+                                if not sc:
+                                    break
+                                dp = _fw_depth()
+                                pts = _clean_nav_points(sc, dp, resolution=0.04, radius=1.5)
+                                if kind == "reverse":
+                                    sensor_ok = safe_reverse_check(
+                                        sc, dp, min(0.06, abs(chunk)), guard=lidar_guard_fn)["clear"]
+                                    sensor_ok = sensor_ok and recovery_move_hit(pts, distance=-0.04) is None
+                                elif kind == "turn":
+                                    sensor_ok = recovery_move_hit(pts, angle=err) is None
+                                else:
+                                    sensor_ok = recovery_move_hit(pts, distance=0.08) is None
+                                    if sensor_ok and lidar_guard_fn is not None:
+                                        try:
+                                            sensor_ok = lidar_guard_fn("forward").get("state") == "clear"
+                                        except Exception:
+                                            sensor_ok = False
+                                    if sensor_ok and cam_live is not None:
+                                        try:
+                                            dec = cam_live.decide("forward", near_home=False,
+                                                goal_dist_m=math.hypot(fwd["pose"][0]-final_goal_x,
+                                                                       fwd["pose"][1]-final_goal_y))
+                                            if isinstance(dec, dict) and dec.get("action") == "stop":
+                                                sensor_ok = False
+                                        except Exception:
+                                            sensor_ok = False
+                                last_sensor = now
+                            if not sensor_ok:
+                                break
+                            elapsed = now - t_start
+                            if kind == "turn":
+                                sp = 450 if elapsed < 0.15 else (500 if abs(err) < 4.0 else 650)
+                                a = b = sp if chunk > 0 else -sp
+                            elif kind == "reverse":
+                                sp = 400 if elapsed < 0.15 else 480
+                                a, b = sp, -sp
+                            else:
+                                sp = 450 if elapsed < 0.15 else (600 if reason == "stalled" else 520)
+                                a, b = -sp, sp
+                            set_cmd(a, b)
+                            _sleep(0.05)
+                            fault = wheel_health.poll(_clock(), a, b)
+                            if fault:
+                                fwd["terminal_wheel_fault"] = fault
+                                break
+                    finally:
+                        stop_cmd()
+                    if not done:
+                        return False
+                # Confirm the movement independently: encoders can slip, and
+                # commanded-time odometry cannot detect a stationary robot.
+                try:
+                    prior_pose = tuple(fwd["pose"])
+                    observed = _do_localize(fast_track=True, allow_global_fallback=False)
+                except Exception:
+                    observed = None
+                if isinstance(observed, dict) and _is_conf_ok(observed):
+                    actual = (float(observed.get("robot_x_m", fwd["pose"][0])),
+                              float(observed.get("robot_y_m", fwd["pose"][1])),
+                              float(observed.get("robot_yaw_deg", fwd["pose"][2])))
+                    if kind == "turn":
+                        expected = abs(float(amount))
+                        measured = abs(normalize_deg(actual[2] - segment_start[2]))
+                    else:
+                        expected = abs(float(amount))
+                        measured = math.hypot(actual[0]-segment_start[0], actual[1]-segment_start[1])
+                    if math.hypot(actual[0]-fwd["pose"][0], actual[1]-fwd["pose"][1]) <= 0.65:
+                        fwd["pose"] = actual
+                        fwd["pose_anchor"] = actual
+                        odom_pred = actual
+                        fwd["odom_anchor"] = actual
+                        prior_pose = actual
+                    if expected >= (5.0 if kind == "turn" else 0.08) and measured < 0.35 * expected:
+                        trace.append({"tick": ticks_executed, "action": "maneuver_no_motion",
+                                      "segment": kind, "expected": round(expected, 3),
+                                      "measured": round(measured, 3)})
+                        return False
+                return True
+
+            success = False
+            try:
+                for attempt in range(3):
+                    if abort_check is not None and abort_check():
+                        raise InterruptedError("Motion aborted by et_stop")
+                    if _fw_timeout() or fwd.get("terminal_wheel_fault"):
+                        break
+                    _fw_sync_pose()
+                    scan = _fw_read_scan()
+                    if not scan:
+                        trace.append({"tick": ticks_executed, "action": "maneuver_recovery",
+                                      "reason": reason, "result": "lidar_unavailable"})
+                        break
+                    depth = _fw_depth()
+                    points = _clean_nav_points(scan, depth, resolution=0.05, radius=1.8)
+                    px, py, pa = fwd["pose"]
+                    now = _clock()
+
+                    # Store actual nearby obstacles; do not extend an artificial barrier
+                    # across a free passage beside them.
+                    if dyn_obs is not None:
+                        for hx, hy, _ in fwd["hits"][-4:]:
+                            lx, ly = _fw_local(hx, hy)
+                            if 0.30 <= math.hypot(lx, ly) <= 1.3:
+                                fwd["blocked"][dyn_obs._w2g(hx, hy)] = (hx, hy)
+                        for lx, ly in _clean_nav_points(None, depth, resolution=0.10, radius=1.5):
+                            if math.hypot(lx, ly) >= 0.36:
+                                wx, wy = _fw_world(lx, ly)
+                                fwd["blocked"][dyn_obs._w2g(wx, wy)] = (wx, wy)
+                        for wx, wy in fwd["blocked"].values():
+                            dyn_obs.cells[dyn_obs._w2g(wx, wy)] = now + DYNAMIC_OBS_TTL_S
+
+                    planning = None
+                    if has_floor_map and fm is not None:
+                        base_map = dyn_obs.make_planning_map(now) if dyn_obs is not None else fm
+                        planning = FloorMap(res_m=base_map.res_m)
+                        planning.grid = dict(base_map.grid)
+                        for lx, ly in _clean_nav_points(scan, (), resolution=0.10, radius=1.8):
+                            wx, wy = _fw_world(lx, ly)
+                            planning.grid[planning.world_to_cell(wx, wy)] = max(
+                                planning.grid.get(planning.world_to_cell(wx, wy), 0.0),
+                                LOG_ODDS_OCC_THRESH + 1.5)
+
+                    reverse_options = [0.0]
+                    if not (reason == "stalled" and fwd.get("last_reverse_stall")):
+                        reverse_options += [0.15, 0.30]
+                    allowed_reverse = [0.0]
+                    for rv in reverse_options[1:]:
+                        if safe_reverse_check(scan, depth, rv, guard=lidar_guard_fn)["clear"]:
+                            allowed_reverse.append(rv)
+                    # Bound cumulative reversing across repeated recoveries.
+                    if fwd.get("recovery_reverse_total", 0.0) >= 0.60:
+                        allowed_reverse = [0.0]
+
+                    goal_angle = normalize_deg(math.degrees(math.atan2(final_goal_y-py, final_goal_x-px))-pa)
+                    target = goal_angle
+                    extra = []
+                    if planning is not None:
+                        for rv in (allowed_reverse[0], allowed_reverse[-1]):
+                            sx, sy = _fw_world(-rv, 0.0)
+                            try:
+                                pl = plan_path_astar(planning, (sx, sy), (final_goal_x, final_goal_y),
+                                                     hard_clearance_m=SWEEP_HALF_WIDTH_M + SWEEP_MARGIN_M + 0.01,
+                                                     doorway_waypoints=False, home_departure=False)
+                            except Exception:
+                                pl = {"ok": False}
+                            if pl.get("ok"):
+                                wps_a = pl.get("waypoints") or []
+                                look = None
+                                for wp in wps_a[1:]:
+                                    look = (float(wp["x_m"]), float(wp["y_m"]))
+                                    if math.hypot(look[0]-sx, look[1]-sy) >= 0.35:
+                                        break
+                                if look is not None:
+                                    ang = normalize_deg(math.degrees(math.atan2(look[1]-sy, look[0]-sx))-pa)
+                                    extra.append(ang)
+                                    if len(extra) == 1:
+                                        target = ang
+                            if len(allowed_reverse) == 1:
+                                break
+
+                    candidates = recovery_candidates(
+                        points, target_deg=target, reverse_options=allowed_reverse,
+                        prefer_straight=(reason == "stalled" and attempt == 0),
+                        extra_angles=extra)
+                    selected = None
+                    route = None
+                    plan_info = None
+                    astar_tries = 0
+                    for cand in candidates:
+                        ex, ey, ea = cand["end"]
+                        wx, wy = _fw_world(ex, ey)
+                        wh = normalize_deg(pa + ea)
+                        if any(math.hypot(wx-fx, wy-fy) < 0.18 and abs(normalize_deg(wh-fh)) < 25.0
+                               for fx, fy, fh in state["failed"]):
+                            continue
+                        gd = math.hypot(final_goal_x-px, final_goal_y-py)
+                        if gd <= math.hypot(ex, ey) + 0.05 and abs(goal_angle) <= 10.0 and cand["reverse_m"] == 0:
+                            cand = dict(cand, forward_m=max(0.05, min(cand["forward_m"], gd)))
+                        endwp = {"x_m": round(wx, 4), "y_m": round(wy, 4),
+                                 "narrow_passage": True, "recovery_gap": True}
+                        if planning is not None:
+                            if astar_tries >= 8:
+                                break
+                            astar_tries += 1
+                            try:
+                                plan = plan_path_astar(
+                                    planning, (wx, wy), (final_goal_x, final_goal_y),
+                                    hard_clearance_m=SWEEP_HALF_WIDTH_M + SWEEP_MARGIN_M + 0.01,
+                                    doorway_waypoints=False, home_departure=False)
+                            except Exception:
+                                plan = {"ok": False}
+                            if not plan.get("ok"):
+                                try:
+                                    plan = plan_path_astar(
+                                        planning, (wx, wy), (final_goal_x, final_goal_y),
+                                        hard_clearance_m=0.25,
+                                        doorway_waypoints=False, home_departure=False)
+                                except Exception:
+                                    plan = {"ok": False}
+                            if not plan.get("ok") or len(plan.get("waypoints") or []) < 2:
+                                continue
+                            plan_info = dict(plan)
+                            tail = list(plan["waypoints"][1:])
+                            plan_info["waypoints"] = [
+                                {"x_m": round(px, 4), "y_m": round(py, 4), "narrow_passage": False},
+                                endwp] + tail
+                            route = [endwp] + tail
+                        else:
+                            route = [endwp, {"x_m": round(final_goal_x, 4), "y_m": round(final_goal_y, 4),
+                                             "narrow_passage": False}]
+                        selected = cand
+                        break
+
+                    event = {
+                        "tick": ticks_executed, "action": "maneuver_recovery", "reason": reason,
+                        "attempt": attempt + 1, "candidates": len(candidates),
+                        "reverse_options": allowed_reverse,
+                        "selected": ({k: selected[k] for k in ("reverse_m", "turn_deg", "forward_m")}
+                                     if selected else None),
+                        "pose": [round(px, 3), round(py, 3), round(pa, 2)],
+                        "near_lidar": [[round(x, 3), round(y, 3)] for x, y in
+                                       sorted(_clean_nav_points(scan, (), .1, 1.2),
+                                              key=lambda q: math.hypot(q[0], q[1]))[:12]],
+                        "near_depth": [[round(x, 3), round(y, 3)] for x, y in
+                                       sorted(_clean_nav_points(None, depth, .1, 1.2),
+                                              key=lambda q: math.hypot(q[0], q[1]))[:12]],
+                    }
+                    trace.append(event)
+                    if selected is None:
+                        break
+
+                    sub_waypoints = route
+                    sub_idx = 0
+                    path_start_xy = (px, py)
+                    if plan_info is not None:
+                        astar_plan_info = plan_info
+                    replans.append({
+                        "index": len(replans)+1, "tick": ticks_executed,
+                        "trigger": "maneuver_" + str(reason),
+                        "from_xy": [round(px, 3), round(py, 3)],
+                        "obstacle_xy": None, "waypoints_count": len(route), "counted": True,
+                    })
+                    last_replan_t = now
+
+                    ok = True
+                    phase = None
+                    if selected["reverse_m"] > 0:
+                        phase = "reverse"
+                        before = tuple(fwd["pose"])
+                        ok = run_segment("reverse", selected["reverse_m"])
+                        _fw_sync_pose()
+                        fwd["recovery_reverse_total"] = fwd.get("recovery_reverse_total", 0.0) + math.hypot(
+                            fwd["pose"][0]-before[0], fwd["pose"][1]-before[1])
+                    if ok and abs(selected["turn_deg"]) >= 1.0:
+                        phase = "turn"
+                        ok = run_segment("turn", selected["turn_deg"])
+                    if ok:
+                        phase = "forward"
+                        ok = run_segment("forward", selected["forward_m"])
+                    event["result"] = "ok" if ok else "blocked_" + str(phase)
+                    if ok:
+                        success = True
+                        break
+                    state["failed"].append((
+                        float(route[0]["x_m"]), float(route[0]["y_m"]),
+                        normalize_deg(pa + selected["turn_deg"])))
+            except InterruptedError:
+                stop_cmd()
+                if abort_check is not None and abort_check():
+                    return False
+                raise
+            finally:
+                stop_cmd()
+                ramp_prev[0], ramp_prev[1] = 0, 0
+                ramp_last_t[0] = None
+
+            if success:
+                prev_pose = tuple(fwd["pose"])
+                prior_pose = odom_pred if odom_pred is not None else tuple(fwd["pose"])
+                spin_prev_yaw = fwd["pose"][2]
+                active_mode = None
+                stall_ref = None
+                stall_prev_t = None
+                locked_turn_sign = 0
+                fwd["reverses"] = []
+                fwd["reverse_m"] = 0.0
+                fwd["forward_m"] = 0.0
+                fwd["no_reverse"] = False
+                fwd["pending"] = None
+                fwd["maneuver"] = None
+                fwd["progress_t"] = _clock()
+                fwd["best_remaining"] = None
+                fwd["best_heading"] = None
+                fwd["hits"] = []
+                fwd.pop("last_sweep_recovery", None)
+                fwd["recovery_reverse_total"] = 0.0
+                sweep_state["count"] = 0
+                sweep_state["opposite"] = None
+                sweep_state["partial_ticks"] = 0
+                sweep_state["reverse_ticks"] = 0
+            return success
+
+        def _fw_recover(reason):
+            if not enable_replanning and reason not in ("stalled",):
+                return _fw_gap_recover(reason)
+            if reason == "stalled":
+                ok_m = _fw_maneuver_recover(reason)
+                fwd["terminal_failed_tick"] = None if ok_m else ticks_executed
+                return ok_m
+            ok_g = _fw_gap_recover(reason)
+            if ok_g:
+                fwd["terminal_failed_tick"] = None
+                return True
+            if abort_check is not None and abort_check():
+                return False
+            if not enable_replanning:
+                return False
+            ok_m = _fw_maneuver_recover(reason, reuse_scan=True)
+            fwd["terminal_failed_tick"] = None if ok_m else ticks_executed
+            return ok_m
+
+        def _fw_terminal(reason):
+            nonlocal wheel_fault
+            if abort_check is not None and abort_check():
+                return False
+            if not enable_replanning:
+                return False
+            if fwd.get("terminal_failed_tick") == ticks_executed:
+                return False
+            _fw_stop()
+            try:
+                fwd["terminal_call"] = True
+                ok_t = _fw_maneuver_recover(reason, reuse_scan=True)
+            finally:
+                fwd["terminal_call"] = False
+                if fwd.get("terminal_wheel_fault"):
+                    wheel_fault = fwd["terminal_wheel_fault"]
+            return ok_t
 
         # Start within 0.35 m of a wall (e.g. pressed against the pillar left of the
         # kitchen opening): reverse or rotate away safely before following the path.
@@ -7819,6 +8453,17 @@ def go_to_waypoint_continuous(
                             "min_m": bridge_chk.get("min_m"),
                             "reason": bridge_chk.get("reason"),
                         })
+                        if stopped_by == "lidar_collision_stop" and _fw_terminal("lidar_collision_stop"):
+                            stopped_by = "wall_timeout"
+                            sweep_reason_de = None
+                            lidar_stop_info = None
+                            cam_stop_info = None
+                            spin_accum_deg = 0.0
+                            continue
+                        if abort_check is not None and abort_check():
+                            stopped_by = "et_stop"
+                        elif fwd.get("terminal_wheel_fault"):
+                            stopped_by = "wheel_health_stop"
                         break
                 trace.append({
                     "tick": ticks_executed,
@@ -7867,10 +8512,23 @@ def go_to_waypoint_continuous(
                     "pose": [round(rx, 3), round(ry, 3), round(ryaw, 2)],
                     "reason_de": "E.T. hat sich mehr als 540 Grad auf der Stelle gedreht, ohne voranzukommen. Ich habe angehalten.",
                 })
+                if stopped_by == "turn_in_place_limit" and _fw_terminal("turn_in_place_limit"):
+                    stopped_by = "wall_timeout"
+                    sweep_reason_de = None
+                    lidar_stop_info = None
+                    cam_stop_info = None
+                    spin_accum_deg = 0.0
+                    continue
+                if abort_check is not None and abort_check():
+                    stopped_by = "et_stop"
+                elif fwd.get("terminal_wheel_fault"):
+                    stopped_by = "wheel_health_stop"
                 break
             prior_pose = prev_pose
             odom_pred = prev_pose
             fwd["pose"] = (rx, ry, ryaw)
+            fwd["pose_anchor"] = (rx, ry, ryaw)
+            fwd["odom_anchor"] = (rx, ry, ryaw)
             fwd["tick"] = ticks_executed
             _fw_capture()
             if dyn_obs is not None and fwd["blocked"]:
@@ -8183,6 +8841,17 @@ def go_to_waypoint_continuous(
                 lidar_stop_info = pchk
                 trace.append({"tick": ticks_executed, "action": stopped_by, "guard_dir": guard_dir,
                               "min_m": pchk.get("min_m"), "reason": pchk.get("reason")})
+                if stopped_by == "lidar_collision_stop" and _fw_terminal("lidar_collision_stop"):
+                    stopped_by = "wall_timeout"
+                    sweep_reason_de = None
+                    lidar_stop_info = None
+                    cam_stop_info = None
+                    spin_accum_deg = 0.0
+                    continue
+                if abort_check is not None and abort_check():
+                    stopped_by = "et_stop"
+                elif fwd.get("terminal_wheel_fault"):
+                    stopped_by = "wheel_health_stop"
                 break
 
             corridor_info: Optional[Dict[str, Any]] = None
@@ -8224,6 +8893,17 @@ def go_to_waypoint_continuous(
                         trace.append({"tick": ticks_executed, "action": stopped_by,
                                       "guard_dir": guard_dir, "reason": "corridor_blocked",
                                       "corridor": corridor_info})
+                        if stopped_by == "lidar_collision_stop" and _fw_terminal("lidar_collision_stop"):
+                            stopped_by = "wall_timeout"
+                            sweep_reason_de = None
+                            lidar_stop_info = None
+                            cam_stop_info = None
+                            spin_accum_deg = 0.0
+                            continue
+                        if abort_check is not None and abort_check():
+                            stopped_by = "et_stop"
+                        elif fwd.get("terminal_wheel_fault"):
+                            stopped_by = "wheel_health_stop"
                         break
                     if corridor_info.get("state") == "slow" and guard_dir == "forward":
                         # Corridor steering is only a trim: it must not persistently override
@@ -8296,6 +8976,17 @@ def go_to_waypoint_continuous(
                             "min_m": chk.get("min_m"),
                             "reason": chk.get("reason"),
                         })
+                        if stopped_by == "lidar_collision_stop" and _fw_terminal("lidar_collision_stop"):
+                            stopped_by = "wall_timeout"
+                            sweep_reason_de = None
+                            lidar_stop_info = None
+                            cam_stop_info = None
+                            spin_accum_deg = 0.0
+                            continue
+                        if abort_check is not None and abort_check():
+                            stopped_by = "et_stop"
+                        elif fwd.get("terminal_wheel_fault"):
+                            stopped_by = "wheel_health_stop"
                         break
                     else:
                         stopped_by = "lidar_collision_stop" if chk.get("state") == "blocked" else "lidar_lost"
@@ -8307,6 +8998,17 @@ def go_to_waypoint_continuous(
                             "min_m": chk.get("min_m"),
                             "reason": chk.get("reason"),
                         })
+                        if stopped_by == "lidar_collision_stop" and _fw_terminal("lidar_collision_stop"):
+                            stopped_by = "wall_timeout"
+                            sweep_reason_de = None
+                            lidar_stop_info = None
+                            cam_stop_info = None
+                            spin_accum_deg = 0.0
+                            continue
+                        if abort_check is not None and abort_check():
+                            stopped_by = "et_stop"
+                        elif fwd.get("terminal_wheel_fault"):
+                            stopped_by = "wheel_health_stop"
                         break
 
             # HETX-97: head-camera floor guard (forward motion only).
@@ -8389,6 +9091,17 @@ def go_to_waypoint_continuous(
                     if no_path_reason_de and cam_stop_info.get("reason_de"):
                         cam_stop_info = dict(cam_stop_info)
                         cam_stop_info["reason_de"] = f"Kein Weg frei: {cam_stop_info['reason_de']}"
+                    if stopped_by == "camera_floor_obstacle" and _fw_terminal("camera_floor_obstacle"):
+                        stopped_by = "wall_timeout"
+                        sweep_reason_de = None
+                        lidar_stop_info = None
+                        cam_stop_info = None
+                        spin_accum_deg = 0.0
+                        continue
+                    if abort_check is not None and abort_check():
+                        stopped_by = "et_stop"
+                    elif fwd.get("terminal_wheel_fault"):
+                        stopped_by = "wheel_health_stop"
                     break
 
             # Proactive path-crossing check: replan early if a dynamic obstacle sits on our upcoming segment
@@ -8429,6 +9142,9 @@ def go_to_waypoint_continuous(
                     ramped.append(int(round(math.copysign(abs(prev_c) + step, tgt))))
             if not skip_ramp:
                 s9, s10 = ramped[0], ramped[1]
+            if guard_dir == "forward" and ctrl_mode != "dock_backward":
+                # Even this minimum speed is slow (~0.04-0.08 m/s), but overcomes caster friction.
+                s9, s10 = enforce_drive_speed(s9, s10)
             ramp_prev[0], ramp_prev[1] = s9, s10
             sweep_pts = depth_points_from_live(cam_live)
             if sweep_state["home_pending"] and math.hypot(rx - rx0, ry - ry0) >= SWEEP_ESCAPE_STEP_M:
@@ -8728,6 +9444,16 @@ def go_to_waypoint_continuous(
                             stopped_by = sw_result.get("stopped_by", "et_stop")
                             if sw_result.get("wheel_fault"):
                                 wheel_fault = sw_result["wheel_fault"]
+                            if (stopped_by in ("side_sweep_obstacle", "stalled", "lidar_collision_stop",
+                                                 "camera_floor_obstacle", "blocked", "escape_exhausted")
+                                    and not sw_result.get("wheel_fault")
+                                    and _fw_terminal(stopped_by)):
+                                stopped_by = "wall_timeout"
+                                continue
+                            if abort_check is not None and abort_check():
+                                stopped_by = "et_stop"
+                            elif fwd.get("terminal_wheel_fault"):
+                                stopped_by = "wheel_health_stop"
                             break
 
                     if (sw_alt is None and not sweep_home and
@@ -8780,7 +9506,49 @@ def go_to_waypoint_continuous(
                                       "guard_dir": guard_dir, "hit_xy_robot": sw_hit,
                                       "wheel_speeds": [s9, s10], "reason_de": sweep_reason_de,
                                       "forward": sw_plan.get("forward"), "backward": sw_plan.get("backward")})
+                        if stopped_by == "side_sweep_obstacle" and _fw_terminal("side_sweep_obstacle"):
+                            stopped_by = "wall_timeout"
+                            sweep_reason_de = None
+                            lidar_stop_info = None
+                            cam_stop_info = None
+                            spin_accum_deg = 0.0
+                            continue
+                        if abort_check is not None and abort_check():
+                            stopped_by = "et_stop"
+                        elif fwd.get("terminal_wheel_fault"):
+                            stopped_by = "wheel_health_stop"
                         break
+            # Alternatives selected above may also contain low forward speeds.
+            if guard_dir == "forward" and ctrl_mode != "dock_backward":
+                boosted = enforce_drive_speed(s9, s10)
+                if tuple(boosted) != (int(s9), int(s10)):
+                    bscan = _fw_read_scan()
+                    if not bscan:
+                        _fw_stop()
+                        if _fw_terminal("side_sweep_obstacle"):
+                            continue
+                        stopped_by = "side_sweep_obstacle"
+                        break
+                    bdepth = _fw_depth()
+                    if boosted[0] == -boosted[1]:
+                        bhit = not sweep_straight_check(bscan, bdepth, "forward", 0.10)["clear"]
+                    else:
+                        bhit = footprint_sweep_hit(
+                            bdepth, boosted[0], boosted[1],
+                            turn_deg=12.0 if sum(boosted) > 0 else -12.0,
+                            lidar_points=lidar_points_robot(bscan)) is not None
+                    if bhit:
+                        _fw_stop()
+                        if _fw_recover("no_forward_arc"):
+                            continue
+                        if abort_check is not None and abort_check():
+                            stopped_by = "et_stop"
+                        else:
+                            stopped_by = "side_sweep_obstacle"
+                        break
+                    s9, s10 = boosted
+                    ramp_prev[0], ramp_prev[1] = s9, s10
+
             # Final reverse gate covers every command issued by the main control loop.
             if (-float(s9) + float(s10)) < 0.0 and not (s9 * s10 > 0):
                 _reverse_allowed = (
@@ -8808,6 +9576,14 @@ def go_to_waypoint_continuous(
                     else:
                         stopped_by = "side_sweep_obstacle"
                         sweep_reason_de = "E.T. ist stehen geblieben: Rückwärtsfahren ist hier nicht sicher."
+                    if stopped_by != "et_stop" and _fw_terminal("reverse_refused"):
+                        stopped_by = "wall_timeout"
+                        sweep_reason_de = None
+                        continue
+                    if abort_check is not None and abort_check():
+                        stopped_by = "et_stop"
+                    elif fwd.get("terminal_wheel_fault"):
+                        stopped_by = "wheel_health_stop"
                     break
 
             set_wheels_fn(s9, s10)
@@ -8880,6 +9656,17 @@ def go_to_waypoint_continuous(
                                           "attempt": fwd["stalls"]})
                             continue
                         stopped_by = "stalled"
+                        if stopped_by == "stalled" and _fw_terminal("stalled"):
+                            stopped_by = "wall_timeout"
+                            sweep_reason_de = None
+                            lidar_stop_info = None
+                            cam_stop_info = None
+                            spin_accum_deg = 0.0
+                            continue
+                        if abort_check is not None and abort_check():
+                            stopped_by = "et_stop"
+                        elif fwd.get("terminal_wheel_fault"):
+                            stopped_by = "wheel_health_stop"
                         break
                 stall_prev_t = stall_now
             else:
@@ -8956,6 +9743,14 @@ def go_to_waypoint_continuous(
                 _sleep(min(safety_poll_s, rem))
 
             if aborted_inner:
+                if stopped_by == "lidar_collision_stop" and _fw_terminal("lidar_collision_stop"):
+                    stopped_by = "wall_timeout"
+                    lidar_stop_info = None
+                    continue
+                if abort_check is not None and abort_check():
+                    stopped_by = "et_stop"
+                elif fwd.get("terminal_wheel_fault"):
+                    stopped_by = "wheel_health_stop"
                 break
     finally:
         try:

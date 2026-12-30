@@ -2754,6 +2754,7 @@ class EtMcpExecutor:
         cfg = et_realsense.load_camera_config()
         first = 35.0 if first_side >= 0 else -35.0
         obstacles = []
+        single_frame_obstacles = []
         views = []
         aborted = False
 
@@ -2808,9 +2809,12 @@ class EtMcpExecutor:
                                     cells[cell] = (x, y, old[2] + 1)
                     if view["frames"] < 2:
                         self._interruptible_pause(0.15)
-                # One valid view is still kept: missing a low obstacle is worse.
+                # One valid view is still kept briefly: missing a low obstacle is worse.
                 for x, y, count in cells.values():
-                    obstacles.append([round(float(x), 3), round(float(y), 3)])
+                    point = [round(float(x), 3), round(float(y), 3)]
+                    obstacles.append(point)
+                    if count < 2:
+                        single_frame_obstacles.append(point)
                 view["obstacles"] = len(cells)
                 views.append(view)
         except InterruptedError:
@@ -2840,6 +2844,7 @@ class EtMcpExecutor:
                    sum(1 for v in views if v.get("frames", 0) > 0) >= 2),
             "views": views,
             "obstacles": obstacles,
+            "single_frame_obstacles": single_frame_obstacles,
             "centered": centered,
         }
 

@@ -218,7 +218,10 @@ class SweepEscapeTests(unittest.TestCase):
         actions = [e.get("action") for e in res.get("trace", [])]
         self.assertIn("forward_recovery", actions)
         reverses = [(a, b) for a, b in moves if a > 0 > b]
-        self.assertTrue(reverses, res)
+        # A clear forward gap is preferred over reversing.
+        recovery = [e for e in res.get("trace", []) if e.get("action") == "forward_recovery"]
+        self.assertTrue(recovery[0]["replanned"] or reverses, res)
+        self.assertTrue(res["arrived"], {k: res.get(k) for k in ("stopped_by", "reason_de")})
         for a, b in reverses:
             self.assertEqual(a, -b)
         for e in res.get("side_sweep_escapes", []):
