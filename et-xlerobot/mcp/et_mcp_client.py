@@ -2744,6 +2744,105 @@ class EtMcpExecutor:
             info["error"] = f"{type(exc).__name__}: {exc}"[:200]
         return info
 
+    def _scan_head_for_gaps(self, first_side: int = 1) -> Dict[str, Any]:
+        """Look left and right while the wheels are stopped; return robot-frame obstacles."""
+        import et_realsense
+        import et_depth_corridor
+
+        self.adapter.set_wheel_speeds(0, 0)
+        self._check_voltage(["left"])
+        cfg = et_realsense.load_camera_config()
+        first = 35.0 if first_side >= 0 else -35.0
+        obstacles = []
+        views = []
+        aborted = False
+
+        def move(pan_deg):
+            targets, _ = validate_head_target({"pan_deg": pan_deg})
+            pan = max(HEAD_LIMITS[7][0], min(HEAD_LIMITS[7][1], int(targets[7])))
+            # Send both joints: the bridge caches the head pose when tilt is included.
+            final = self._move_head_interpolated(
+                {7: pan, 8: DRIVE_HEAD_POSE[8]}, DRIVE_HEAD_SPEED, hold_after=True)
+            _cache_head_pose({int(k): int(v) for k, v in final.items()}, "gap_scan")
+            return final
+
+        try:
+            for angle in (first, -first, 0.0):
+                if self.abort_event.is_set():
+                    raise InterruptedError("Motion aborted by et_stop")
+                final = move(angle)
+                expected = max(HEAD_LIMITS[7][0], min(
+                    HEAD_LIMITS[7][1],
+                    int(validate_head_target({"pan_deg": angle})[0][7])))
+                view = {"pan_deg": angle, "frames": 0, "obstacles": 0}
+                if abs(int(final.get(7, -9999)) - expected) > 80:
+                    view["error"] = "head did not reach scan angle"
+                    views.append(view)
+                    continue
+                settled = time.time()
+                self._interruptible_pause(0.25)
+                seen = set()
+                deadline = time.monotonic() + 1.2
+                cells = {}
+                while view["frames"] < 2 and time.monotonic() < deadline:
+                    if self.abort_event.is_set():
+                        raise InterruptedError("Motion aborted by et_stop")
+                    latest, _legacy = et_depth_corridor.fetch(cfg)
+                    if latest is not None:
+                        key = (latest.get("seq"), latest.get("t_unix"))
+                        hp = (latest.get("head") or {}).get("pan")
+                        stamp = latest.get("t_unix")
+                        fresh = stamp is None or float(stamp) >= settled
+                        aligned = hp is not None and abs(int(hp) - expected) <= 80
+                        if key not in seen and fresh and aligned:
+                            seen.add(key)
+                            analysis = et_depth_corridor.analyze(latest, cfg)
+                            if analysis.get("ok") and analysis.get("valid_fraction", 0.0) >= 0.15:
+                                view["frames"] += 1
+                                frame_cells = set()
+                                for x, y, z in analysis.get("obstacles") or []:
+                                    cell = (int(math.floor(float(x) / 0.08)),
+                                            int(math.floor(float(y) / 0.08)))
+                                    frame_cells.add(cell)
+                                    old = cells.get(cell, (x, y, 0))
+                                    cells[cell] = (x, y, old[2] + 1)
+                    if view["frames"] < 2:
+                        self._interruptible_pause(0.15)
+                # One valid view is still kept: missing a low obstacle is worse.
+                for x, y, count in cells.values():
+                    obstacles.append([round(float(x), 3), round(float(y), 3)])
+                view["obstacles"] = len(cells)
+                views.append(view)
+        except InterruptedError:
+            aborted = True
+        finally:
+            if not aborted and not self.abort_event.is_set():
+                try:
+                    current = self.adapter.read_head_positions()
+                    if abs(int(current.get(7, -9999)) - DRIVE_HEAD_POSE[7]) > 40:
+                        move(0.0)
+                except InterruptedError:
+                    aborted = True
+                except Exception:
+                    aborted_restore = True
+                    views.append({"pan_deg": 0.0, "frames": 0,
+                                  "error": "could not restore drive head pose"})
+            self.adapter.set_wheel_speeds(0, 0)
+
+        centered = False
+        try:
+            current = self.adapter.read_head_positions()
+            centered = abs(int(current.get(7, -9999)) - DRIVE_HEAD_POSE[7]) <= 80
+        except Exception:
+            pass
+        return {
+            "ok": (not aborted and centered and
+                   sum(1 for v in views if v.get("frames", 0) > 0) >= 2),
+            "views": views,
+            "obstacles": obstacles,
+            "centered": centered,
+        }
+
     def _stop_wheels_safe(self) -> None:
         """Guaranteed stop: reg 46 = 0 on wheels 9 & 10, then reg 40 = 0 (torque off)."""
         adapter = self.adapter
@@ -2788,6 +2887,8 @@ class EtMcpExecutor:
                     wall_timeout_s=float(wall_timeout_s),
                     lidar_url=ET_DRIVE_LIDAR_URL,
                     abort_check=self.abort_event.is_set,
+                    **({"head_scan_fn": self._scan_head_for_gaps}
+                       if getattr(self.adapter, "mode", None) == "hardware" else {}),
                 )
                 if isinstance(res_nav, dict) and res_nav.get("stopped_by") == "side_sweep_obstacle":
                     if not res_nav.get("reason_de"):

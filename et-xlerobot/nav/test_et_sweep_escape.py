@@ -102,11 +102,15 @@ class SweepEscapeTests(unittest.TestCase):
         self.assertEqual(p["action"], "backward", p)
 
     def test_reverse_when_front_blocked(self):
-        # Shelf corner behind/beside the robot blocks turning; front is blocked.
-        scan = polar([(0.55, 0.0,)])
-        depth = [(-0.10, 0.37)]
-        p = nav.plan_sweep_escape(scan, depth, 1050, 1050, turn_deg=90)
+        # Front is blocked and a nearby side obstacle prevents turning.
+        scan = polar([(0.55, 0.0)])
+        p = nav.plan_sweep_escape(scan, [(0.0, 0.36)], 1050, 1050, turn_deg=90)
         self.assertEqual(p["action"], "backward", p)
+        self.assertLessEqual(p["distance_m"], nav.SHORT_REVERSE_MAX_M)
+
+        # A longer reverse is not planned just to complete a rotation.
+        p = nav.plan_sweep_escape(scan, [(-0.10, 0.37)], 1050, 1050, turn_deg=90)
+        self.assertIsNone(p["backward"].get("distance_m"), p)
 
     def test_trapped_reports_side_and_distance(self):
         depth = [(0.0, 0.35), (0.55, 0.0), (-0.48, 0.0)]
@@ -211,9 +215,16 @@ class SweepEscapeTests(unittest.TestCase):
         res, sim = self.run_controller([(0.55, 0.0)], depth=[(-0.10, 0.37)])
         moves = [c for c in sim.history if c != (0, 0)]
         self.assertTrue(moves, res)
-        self.assertGreater(moves[0][0], 0)
-        self.assertEqual(-moves[0][0], moves[0][1])
-        self.assertEqual(res["side_sweep_escapes"][0]["direction"], "backward")
+        actions = [e.get("action") for e in res.get("trace", [])]
+        self.assertIn("forward_recovery", actions)
+        reverses = [(a, b) for a, b in moves if a > 0 > b]
+        self.assertTrue(reverses, res)
+        for a, b in reverses:
+            self.assertEqual(a, -b)
+        for e in res.get("side_sweep_escapes", []):
+            if e.get("direction") == "backward":
+                self.assertLessEqual(e.get("moved_m", 0.0), nav.SHORT_REVERSE_MAX_M + 0.02)
+        self.assertEqual(sim.cmd, (0, 0))
 
     def test_controller_trapped_stops_with_reason(self):
         # Surround the base so no rotation, curve or translation is safe.

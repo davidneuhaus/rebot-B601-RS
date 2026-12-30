@@ -238,7 +238,6 @@ class FullGoToLoop(unittest.TestCase):
     def test_alternative_maneuvers_through_full_loop(self):
         cases = [
             (dict(depth=[(0.40, 0.33)], goal=(4.0, 1.2, 15.0)), "gentle_arc"),
-            (dict(depth=[(0.0, 0.36), (0.55, 0.0)], goal=(4.0, 1.2, 15.0)), "reverse_diagonal"),
             (dict(depth=[(-0.25, 0.32), (0.55, 0.0)], goal=(2.0, 1.5, 90.0)), "partial_turn"),
         ]
         for kw, expected in cases:
@@ -247,6 +246,21 @@ class FullGoToLoop(unittest.TestCase):
                 kinds = [e.get("kind") for e in res.get("trace", [])
                          if e.get("action") == "side_sweep_alternative"]
                 self.assertIn(expected, kinds, self.brief(res))
+
+    def test_front_obstacle_allows_only_short_straight_reverse(self):
+        res, sim = self.drive(depth=[(0.0, 0.36), (0.55, 0.0)],
+                              goal=(4.0, 1.2, 15.0), timeout=40.0)
+        reverses = [(a, b) for a, b in sim.history if a > 0 > b]
+        self.assertTrue(reverses, self.brief(res))
+        for a, b in reverses:
+            self.assertEqual(a, -b)
+        self.assertNotIn("reverse_diagonal",
+                         [e.get("kind") for e in res.get("trace", [])])
+        self.assertTrue(any(e.get("action") == "forward_recovery"
+                            for e in res.get("trace", [])), self.brief(res))
+        if not res.get("arrived"):
+            self.assertEqual(sim.cmd, (0, 0))
+            self.assertTrue(sim.torque_off)
 
     def test_gentle_arc_then_arrives(self):
         res, sim = self.drive(depth=[(0.40, 0.33)], goal=(4.0, 1.2, 15.0))
