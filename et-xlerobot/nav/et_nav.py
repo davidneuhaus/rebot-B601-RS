@@ -5304,17 +5304,10 @@ def observe_forward_gaps(scan, depth=(), target_deg=0.0, min_travel=0.50, extra_
     return gaps
 
 def navigation_timeout_limit(requested_s, route_m, now, t0, last_progress_t):
-    """Distance/progress based limit for normal drives; short explicit limits stay fixed."""
+    """Normal drives continue while making progress; short explicit test limits stay fixed."""
     if float(requested_s) < 120.0:
         return float(requested_s)
-    initial = max(float(requested_s), min(420.0, 60.0 + 30.0 * max(0.0, float(route_m))))
-    elapsed = max(0.0, float(now) - float(t0))
-    limit = initial
-    if elapsed >= initial and float(now) - float(last_progress_t) <= 30.0:
-        limit = min(600.0, float(last_progress_t) - float(t0) + 30.0)
-        limit = max(limit, initial)
-    return min(600.0, limit)
-
+    return min(360.0, max(0.0, float(last_progress_t) - float(t0)) + 45.0)
 
 
 def directed_turn_deg(error_deg: float, sign: int) -> float:
@@ -7503,7 +7496,12 @@ def go_to_waypoint_continuous(
 
         def _fw_timeout():
             now_t = _clock()
-            limit_t = navigation_timeout_limit(wall_timeout_s, fwd["route_m"], now_t, t0, fwd["progress_t"])
+            prog_t = fwd.get("timeout_progress")
+            if prog_t is not None:
+                last_t = max(float(prog_t["t"]), float(fwd.get("dock_progress_t") or 0.0))
+            else:
+                last_t = t0
+            limit_t = navigation_timeout_limit(wall_timeout_s, fwd["route_m"], now_t, t0, last_t)
             return now_t - t0 >= limit_t
 
         def _fw_note_hit(h):
@@ -8264,9 +8262,450 @@ def go_to_waypoint_continuous(
                     wheel_fault = fwd["terminal_wheel_fault"]
             return ok_t
 
+        def _fw_home_dock():
+            """Turn to the home heading, then reverse straight toward the wall behind home."""
+            nonlocal arrived, stopped_by, last_loc, prior_pose, prev_pose, odom_pred
+            nonlocal sweep_reason_de, wheel_fault
+            _fw_sync_pose()
+            _fw_stop()
+            state = {"result": None, "reversed_m": 0.0, "rear_m": None}
+            trace.append({"tick": ticks_executed, "action": "home_dock_start",
+                          "pose": [round(float(v), 3) for v in fwd["pose"]]})
+            hx, hy = float(final_goal_x), float(final_goal_y)
+            hg = math.radians(final_goal_yaw)
+
+            def home_xy(pose):
+                dx, dy = pose[0] - hx, pose[1] - hy
+                return (math.cos(hg)*dx + math.sin(hg)*dy,
+                        -math.sin(hg)*dx + math.cos(hg)*dy)
+
+            def command(a, b):
+                _odom_integrate()
+                if cam_live is not None:
+                    try:
+                        if hasattr(cam_live, "note_motion"):
+                            cam_live.note_motion(odom_cmd[0], odom_cmd[1])
+                    except Exception:
+                        pass
+                set_wheels_fn(a, b)
+                odom_cmd[0], odom_cmd[1] = int(a), int(b)
+                if cam_live is not None:
+                    try:
+                        if hasattr(cam_live, "set_applied_motion"):
+                            cam_live.set_applied_motion(a, b)
+                    except Exception:
+                        pass
+
+            def stop():
+                command(0, 0)
+                _fw_sync_pose()
+
+            def relocate():
+                nonlocal last_loc, prior_pose, prev_pose, odom_pred
+                _fw_sync_pose()
+                prior_pose = tuple(fwd["pose"])
+                try:
+                    observed = _do_localize(fast_track=True, allow_global_fallback=False)
+                except Exception:
+                    observed = None
+                if not isinstance(observed, dict) or not _is_conf_ok(observed):
+                    return False
+                actual = (float(observed.get("robot_x_m", prior_pose[0])),
+                          float(observed.get("robot_y_m", prior_pose[1])),
+                          float(observed.get("robot_yaw_deg", prior_pose[2])))
+                if math.hypot(actual[0]-prior_pose[0], actual[1]-prior_pose[1]) > 0.35:
+                    return False
+                last_loc = observed
+                fwd["pose"] = actual
+                fwd["pose_anchor"] = actual
+                fwd["odom_anchor"] = actual
+                odom_pred = actual
+                prior_pose = actual
+                prev_pose = actual
+                if float(observed.get("confidence", 0.0)) >= MIN_CONFIDENCE_TO_DRIVE:
+                    save_last_pose(actual[0], actual[1], actual[2], float(observed.get("confidence", 0.0)))
+                return True
+
+            mapped = []
+            if has_floor_map and fm is not None:
+                p0 = fwd["pose"]
+                mapped = list(fm.occupied_points_near(p0[0], p0[1], radius_m=2.0))
+                if dyn_obs is not None:
+                    for key_d, expiry_d in dyn_obs.cells.items():
+                        if expiry_d > _clock():
+                            wx_d, wy_d = (key_d[0] + 0.5)*dyn_obs.res_m, (key_d[1] + 0.5)*dyn_obs.res_m
+                            if math.hypot(wx_d-p0[0], wy_d-p0[1]) <= 2.0:
+                                mapped.append((wx_d, wy_d))
+            remembered = dict()
+            lidar_memory = dict()
+
+            def sensors():
+                _fw_sync_pose()
+                sc = _fw_read_scan()
+                if not sc:
+                    return None
+                if lidar_guard_fn is not None:
+                    try:
+                        g = lidar_guard_fn("backward")
+                    except Exception:
+                        return None
+                    if not isinstance(g, dict) or g.get("state") == "lost":
+                        return None
+                else:
+                    g = {"state": "clear"}
+                dep = _fw_depth()
+                for x, y in _clean_nav_points(None, dep, resolution=0.04, radius=1.5):
+                    wx, wy = _fw_world(x, y)
+                    remembered[(int(round(wx/0.04)), int(round(wy/0.04)))] = (wx, wy)
+                px, py, pa = fwd["pose"]
+                static = recovery_transform(list(mapped) + list(remembered.values()), (px, py, pa))
+                live = _sweep_lidar_all(sc)
+                # Glass may disappear between scans or when viewed at another angle.
+                # Keep nearby returns for the whole docking maneuver.
+                for lx, ly in live:
+                    if math.hypot(lx, ly) <= 1.3:
+                        wx, wy = _fw_world(lx, ly)
+                        lidar_memory[(int(round(wx/0.05)), int(round(wy/0.05)))] = (wx, wy)
+                static = static + recovery_transform(list(lidar_memory.values()), (px, py, pa))
+                pts = _clean_nav_points(sc, static, resolution=0.03, radius=1.6)
+                return sc, live, static, pts, g
+
+            def rear_gap(points):
+                gaps = []
+                for x, y in points:
+                    if x <= SWEEP_REAR_M + 0.02 and abs(y) <= SWEEP_HALF_WIDTH_M + 0.02:
+                        gaps.append(SWEEP_REAR_M - x)
+                return min(gaps) if gaps else None
+
+            def finish(reason, detail=None):
+                state["result"] = reason
+                fwd["dock_result"] = reason
+                if detail is not None:
+                    state["detail"] = detail
+
+            try:
+                initial = tuple(fwd["pose"])
+                already_close = (math.hypot(initial[0]-hx, initial[1]-hy) <= 0.10
+                                 and abs(normalize_deg(final_goal_yaw-initial[2])) <= 12.0)
+                # Look around once while stopped so low objects such as the bottle
+                # are included; live LiDAR and the saved map also cover glass doors.
+                if head_scan_fn is not None and not already_close:
+                    try:
+                        info = head_scan_fn(first_side=1)
+                    except InterruptedError:
+                        raise
+                    except Exception as exc:
+                        info = {"ok": False, "error": str(exc)}
+                    trace.append({"tick": ticks_executed, "action": "head_scan", "reason": "home_dock",
+                                  "ok": bool(isinstance(info, dict) and info.get("ok"))})
+                    if isinstance(info, dict):
+                        _fw_remember_scan(info)
+                        if info.get("centered") is False:
+                            finish("head_not_centered")
+                            return
+
+                # Already parked: accept the existing tolerant heading without
+                # turning the rear corners into the wall.
+                initial_rel = home_xy(initial)
+                parked_tol = max(15.0, float(yaw_tol_deg))
+                if (math.hypot(initial[0]-hx, initial[1]-hy) <= max(float(pos_tol_m), 0.06)
+                        and abs(normalize_deg(final_goal_yaw-initial[2])) <= parked_tol):
+                    pdata = sensors()
+                    if pdata is None:
+                        finish("lidar_lost")
+                        return
+                    pgap = rear_gap(pdata[3])
+                    if pgap is None or pgap <= 0.19:
+                        finish("home_position")
+                        trace.append({"tick": ticks_executed, "kind": "home_skip_alignment",
+                                      "yaw_err_deg": round(normalize_deg(final_goal_yaw-initial[2]), 2)})
+                        state["already_parked"] = True
+
+                # Rotation in checked increments of at most 10 degrees.
+                turn_direction = 0
+                turn_chunks = 0
+                dock_start = _clock()
+                while not state.get("already_parked"):
+                    if abort_check is not None and abort_check():
+                        finish("et_stop")
+                        return
+                    if _fw_timeout():
+                        finish("wall_timeout")
+                        return
+                    if _clock() - dock_start > 35.0:
+                        finish("dock_turn_timeout")
+                        return
+                    data = sensors()
+                    if data is None:
+                        finish("lidar_lost")
+                        return
+                    sc, live, static, pts, g = data
+                    err = normalize_deg(final_goal_yaw - fwd["pose"][2])
+                    tolerance = 10.0 if turn_direction == 0 else 7.0
+                    if abs(err) <= tolerance:
+                        break
+                    if turn_direction == 0:
+                        short = normalize_deg(err)
+                        other = short - math.copysign(360.0, short)
+                        if recovery_move_hit(pts, angle=short) is None:
+                            turn_direction = 1 if short > 0 else -1
+                        elif recovery_move_hit(pts, angle=other) is None:
+                            turn_direction = -1 if short > 0 else 1
+                        else:
+                            finish("dock_turn_blocked", recovery_move_hit(pts, angle=short))
+                            return
+                    remaining = err * turn_direction
+                    if remaining < 0:
+                        # Small overshoot: correct back instead of making another full turn.
+                        if remaining > -30.0:
+                            stop()
+                            turn_direction = 0
+                            continue
+                        remaining += 360.0
+                    # Find the next <=10 degree step along the chosen direction.
+                    target = normalize_deg(fwd["pose"][2] + turn_direction * min(10.0, remaining))
+                    chunk_goal = min(10.0, remaining)
+                    chunk_start = fwd["pose"][2]
+                    t_chunk = _clock()
+                    last_check = -1.0
+                    while True:
+                        if abort_check is not None and abort_check():
+                            finish("et_stop")
+                            return
+                        _fw_sync_pose()
+                        now = _clock()
+                        if _fw_timeout():
+                            finish("wall_timeout")
+                            return
+                        moved_ang = normalize_deg(fwd["pose"][2] - chunk_start) * turn_direction
+                        left_home = normalize_deg(final_goal_yaw - fwd["pose"][2])
+                        if abs(left_home) <= 7.0 or chunk_goal - moved_ang <= 1.5:
+                            break
+                        if now - t_chunk > 5.0:
+                            finish("dock_turn_stalled")
+                            return
+                        if last_check < 0 or now - last_check >= 0.10:
+                            data = sensors()
+                            if data is None:
+                                finish("lidar_lost")
+                                return
+                            step = turn_direction * max(0.0, min(10.0, chunk_goal-moved_ang))
+                            hit = recovery_move_hit(data[3], angle=step)
+                            if hit is not None:
+                                finish("dock_turn_blocked", hit)
+                                return
+                            last_check = now
+                        sp = 450 if (now-t_chunk < 0.10 or chunk_goal-moved_ang < 3.0) else 650
+                        command(turn_direction*sp, turn_direction*sp)
+                        _sleep(0.05)
+                        fault = wheel_health.poll(_clock(), turn_direction*sp, turn_direction*sp)
+                        if fault:
+                            wheel_fault = fault
+                            finish("wheel_health_stop")
+                            return
+                    # Recheck sensors and the footprint before every 10-degree
+                    # increment. Pause only occasionally for localization to avoid
+                    # repeated wheel starts.
+                    turn_chunks += 1
+                    left_now = abs(normalize_deg(final_goal_yaw-fwd["pose"][2]))
+                    near_obstacle = any(math.hypot(x, y) <= 0.65 for x, y in data[3])
+                    if turn_chunks % 3 == 0 or left_now <= 12.0:
+                        stop()
+                        if not relocate():
+                            finish("localization_lost")
+                            return
+                    else:
+                        _fw_sync_pose()
+                    # A real turn resets no limits beyond the docking progress itself.
+                    fwd["dock_progress_t"] = _clock()
+                if not state.get("already_parked"):
+                    stop()
+                    if turn_direction != 0 and not relocate():
+                        finish("localization_lost")
+                        return
+                trace.append({"tick": ticks_executed, "action": "home_dock_aligned",
+                              "pose": [round(float(v), 3) for v in fwd["pose"]]})
+
+                rev_start = tuple(fwd["pose"])
+                rev_t = _clock()
+                last_check = -1.0
+                last_loc_t = rev_t
+                best_rev = 0.0
+                while not state.get("already_parked"):
+                    if abort_check is not None and abort_check():
+                        finish("et_stop")
+                        return
+                    now = _clock()
+                    if _fw_timeout():
+                        finish("wall_timeout")
+                        return
+                    _fw_sync_pose()
+                    if now - last_loc_t >= 0.8:
+                        if not relocate():
+                            finish("localization_lost")
+                            return
+                        last_loc_t = now
+                    pose = fwd["pose"]
+                    traveled = math.hypot(pose[0]-rev_start[0], pose[1]-rev_start[1])
+                    state["reversed_m"] = traveled
+                    rel_x, rel_y = home_xy(pose)
+
+                    data = sensors()
+                    if data is None:
+                        finish("lidar_lost")
+                        return
+                    sc, live, static, pts, g = data
+                    gap = rear_gap(pts)
+                    state["rear_m"] = gap
+                    if gap is not None and gap <= 0.155:
+                        if rel_x > 0.22:
+                            finish("dock_reverse_blocked", {"rear_gap_m": round(float(gap), 3)})
+                            return
+                        finish("wall")
+                        break
+                    if rel_x <= 0.025:
+                        # Saved home is the fallback if the wall is not observed.
+                        # If a wall slightly beyond home is observed, allow a small
+                        # additional reverse, but never more than 8 cm past home.
+                        if gap is None or rel_x <= -0.08 or gap > 0.25:
+                            finish("home_position")
+                            break
+                    if already_close and gap is None:
+                        finish("home_position")
+                        break
+                    if traveled >= 0.70 or now-rev_t > 25.0:
+                        finish("dock_reverse_limit")
+                        return
+
+                    yaw_err_d = normalize_deg(final_goal_yaw - pose[2])
+                    if abs(yaw_err_d) > 12.0:
+                        finish("dock_heading_drift")
+                        return
+
+                    # Require rear LiDAR observations before moving backwards.
+                    rear_observed = 0
+                    for q in sc:
+                        try:
+                            qa, qd = float(q[0]), float(q[1])
+                        except Exception:
+                            continue
+                        if (math.isfinite(qa) and math.isfinite(qd)
+                                and qd >= SWEEP_LIDAR_INNER_RADIUS_M
+                                and abs(normalize_deg(qa)) >= 135.0
+                                and not is_lidar_self_hit(qa, qd)):
+                            rear_observed += 1
+                    if rear_observed < 2:
+                        finish("rear_lidar_unobserved")
+                        return
+
+                    step_d = 0.04
+                    hit_side = recovery_move_hit(pts, distance=-step_d)
+                    for x, y in pts:
+                        if (SWEEP_REAR_M - step_d <= x <= SWEEP_FRONT_M
+                                and abs(y) < SWEEP_HALF_WIDTH_M):
+                            hit_side = (round(x, 3), round(y, 3))
+                            break
+                    if hit_side is not None:
+                        finish("dock_reverse_blocked", hit_side)
+                        return
+                    if g.get("state") != "clear":
+                        md = g.get("min_m")
+                        # The normal travel guard may stop before the final docking
+                        # distance. Accept a blocked guard only when its measured
+                        # distance is consistent with the wall still being behind us.
+                        if (g.get("state") == "blocked" and md is not None
+                                and float(md) >= -SWEEP_REAR_M + 0.15):
+                            pass
+                        else:
+                            finish("dock_reverse_blocked", g)
+                            return
+
+                    _publish_home_dock_clearance("backward")
+                    fwd["dock"] = True
+                    sp = 400
+                    command(sp, -sp)
+                    _sleep(0.05)
+                    fault = wheel_health.poll(_clock(), sp, -sp)
+                    if fault:
+                        wheel_fault = fault
+                        finish("wheel_health_stop")
+                        return
+                    if traveled >= best_rev + 0.04:
+                        best_rev = traveled
+                        fwd["dock_progress_t"] = _clock()
+            except InterruptedError:
+                finish("et_stop")
+            finally:
+                try:
+                    stop()
+                finally:
+                    _publish_home_dock_clearance(None)
+                    fwd["dock"] = False
+                if state["result"] not in ("wall", "home_position"):
+                    trace.append({"tick": ticks_executed, "action": "home_dock_aborted",
+                                  "result": state["result"], "detail": state.get("detail"),
+                                  "pose": [round(float(v), 3) for v in fwd["pose"]]})
+
+            success = state["result"] in ("wall", "home_position")
+            if success and not state.get("already_parked"):
+                located = relocate()
+                final_err = abs(normalize_deg(final_goal_yaw-fwd["pose"][2]))
+                if not located:
+                    finish("localization_lost")
+                    success = False
+                elif final_err > 12.0:
+                    finish("dock_heading_drift")
+                    success = False
+            pose = fwd["pose"]
+            dist_end = math.hypot(pose[0]-hx, pose[1]-hy)
+            if success and dist_end > 0.35:
+                finish("dock_offset")
+                success = False
+            if isinstance(last_loc, dict):
+                last_loc = dict(last_loc)
+                last_loc.update(robot_x_m=pose[0], robot_y_m=pose[1], robot_yaw_deg=pose[2])
+            fwd["dock_result"] = state["result"]
+            event = {
+                "tick": ticks_executed, "action": "home_dock_end",
+                "result": state["result"],
+                "pose": [round(float(v), 3) for v in pose],
+                "dist_m": round(dist_end, 3),
+                "yaw_err_deg": round(normalize_deg(final_goal_yaw-pose[2]), 2),
+                "reversed_m": round(float(state["reversed_m"]), 3),
+                "rear_m": (round(float(state["rear_m"]), 3) if state["rear_m"] is not None else None),
+            }
+            if "detail" in state:
+                event["detail"] = state["detail"]
+            trace.append(event)
+
+            return state
+
+        def _fw_run_home_dock():
+            nonlocal arrived, stopped_by, sweep_reason_de
+            result = _fw_home_dock()
+            reason = result.get("result") if isinstance(result, dict) else fwd.get("dock_failure")
+            # Early exits from the docking loop are stored in fwd.
+            reason = fwd.get("dock_result", reason)
+            if reason in ("wall", "home_position"):
+                arrived = True
+                stopped_by = "arrived"
+            elif reason == "et_stop" or (abort_check is not None and abort_check()):
+                stopped_by = "et_stop"
+            elif reason == "wall_timeout":
+                stopped_by = "wall_timeout"
+            elif reason == "wheel_health_stop":
+                stopped_by = "wheel_health_stop"
+            elif reason in ("lidar_lost", "localization_lost"):
+                stopped_by = reason
+            else:
+                stopped_by = "side_sweep_obstacle"
+                sweep_reason_de = "E.T. konnte nicht sicher an der Home-Position einparken (%s). Ich habe angehalten." % reason
+
         # Start within 0.35 m of a wall (e.g. pressed against the pillar left of the
         # kitchen opening): reverse or rotate away safely before following the path.
-        if enable_replanning and (corridor_scan_fn is not None or _real_robot):
+        start_near_home_dock = (wp_name == "home" and math.hypot(rx0-final_goal_x, ry0-final_goal_y) <= 0.35)
+        if (enable_replanning and not start_near_home_dock
+                and (corridor_scan_fn is not None or _real_robot)):
             try:
                 esc_scan = corridor_scan_fn() if corridor_scan_fn is not None else fetch_lidar_scan(url=lidar_url, timeout_s=0.6).get("points")
             except Exception:
@@ -8567,6 +9006,52 @@ def go_to_waypoint_continuous(
             elif herr_p <= fwd["best_heading"] - 10.0:
                 fwd["best_heading"] = herr_p
                 fwd["progress_t"] = _clock()
+
+            # Independent progress monitor: recovery or replanning alone does not
+            # extend the timeout.
+            goal_progress_d = math.hypot(final_goal_x-rx, final_goal_y-ry)
+            prog = fwd.setdefault("timeout_progress", {
+                "t": t0, "goal": goal_progress_d, "route": rem_p,
+                "heading": None, "heading_target": None})
+            improved = False
+            if goal_progress_d <= prog["goal"] - 0.03:
+                prog["goal"] = goal_progress_d
+                improved = True
+            if rem_p <= prog["route"] - 0.03:
+                prog["route"] = rem_p
+                improved = True
+            # Initial turning toward a route is progress too, but repeated
+            # oscillation between headings must not keep a blocked drive alive.
+            turn_target_heading = math.degrees(math.atan2(final_goal_y-ry, final_goal_x-rx))
+            if sub_waypoints:
+                tw = sub_waypoints[min(sub_idx, len(sub_waypoints)-1)]
+                turn_target_heading = math.degrees(math.atan2(
+                    float(tw["y_m"])-ry, float(tw["x_m"])-rx))
+            turn_err_p = abs(normalize_deg(turn_target_heading-ry))
+            htarget = (sub_idx, len(replans))
+            if prog["heading_target"] != htarget or prog["heading"] is None:
+                prog["heading_target"] = htarget
+                prog["heading"] = turn_err_p
+            elif turn_err_p <= prog["heading"] - 15.0:
+                prog["heading"] = turn_err_p
+                # Limit heading-only extensions between positional improvements.
+                if prog.get("heading_count", 0) < 12:
+                    prog["heading_count"] = prog.get("heading_count", 0) + 1
+                    prog["t"] = _clock()
+            if improved:
+                prog["t"] = _clock()
+                prog["heading_count"] = 0
+            fwd["dock_progress_t"] = 0.0
+
+            dock_rel_x = (math.cos(math.radians(final_goal_yaw))*(rx-final_goal_x)
+                          + math.sin(math.radians(final_goal_yaw))*(ry-final_goal_y))
+            dock_rel_y = (-math.sin(math.radians(final_goal_yaw))*(rx-final_goal_x)
+                          + math.cos(math.radians(final_goal_yaw))*(ry-final_goal_y))
+            if (wp_name == "home" and goal_progress_d <= 0.60
+                    and dock_rel_x >= -0.08
+                    and (abs(dock_rel_y) <= 0.28 or goal_progress_d <= 0.35)):
+                _fw_run_home_dock()
+                break
 
             pending_f = fwd["pending"]
             fwd["pending"] = None
@@ -9799,8 +10284,9 @@ def go_to_waypoint_continuous(
         out["stall"] = stall_info
     out["timeout_policy"] = {
         "distance_based": bool(wall_timeout_s >= 120.0),
+        "progress_window_s": 45.0 if wall_timeout_s >= 120.0 else None,
         "route_m": round(float(fwd["route_m"]), 3) if "fwd" in locals() else None,
-        "hard_limit_s": 600.0 if wall_timeout_s >= 120.0 else wall_timeout_s,
+        "hard_limit_s": 360.0 if wall_timeout_s >= 120.0 else wall_timeout_s,
     }
     try:
         if cam_live is not None:

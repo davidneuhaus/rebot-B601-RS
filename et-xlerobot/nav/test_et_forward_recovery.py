@@ -249,11 +249,10 @@ class ForwardRecovery(unittest.TestCase):
 
     def test_timeout_limits(self):
         self.assertEqual(nav.navigation_timeout_limit(40, 5, 45, 0, 44), 40)
-        self.assertGreater(nav.navigation_timeout_limit(120, 6, 0, 0, 0), 120)
-        self.assertLessEqual(nav.navigation_timeout_limit(120, 100, 0, 0, 0), 600)
-        self.assertEqual(nav.navigation_timeout_limit(120, 1, 140, 0, 135), 165)
-        self.assertEqual(nav.navigation_timeout_limit(120, 1, 160, 0, 100), 120)
-        self.assertLessEqual(nav.navigation_timeout_limit(120, 1, 590, 0, 590), 600)
+        self.assertEqual(nav.navigation_timeout_limit(120, 6, 0, 0, 0), 45)
+        self.assertEqual(nav.navigation_timeout_limit(120, 1, 140, 0, 135), 180)
+        self.assertEqual(nav.navigation_timeout_limit(120, 1, 160, 0, 100), 145)
+        self.assertEqual(nav.navigation_timeout_limit(120, 1, 590, 0, 590), 360)
 
 
 class HeadScan(unittest.TestCase):
