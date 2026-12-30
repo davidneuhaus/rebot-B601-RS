@@ -6905,6 +6905,8 @@ def go_to_waypoint_continuous(
         }
         sweep_escapes: List[Dict[str, Any]] = []
         sweep_reason_de: Optional[str] = None
+        depth_stop_events: List[Tuple[float, float, bool]] = []
+        depth_lidar_fallback = False
         spin_accum_deg = 0.0
         spin_prev_yaw: Optional[float] = None
         spin_anchor: Optional[Tuple[float, float]] = None
