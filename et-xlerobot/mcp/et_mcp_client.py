@@ -162,7 +162,7 @@ GRIP_RIM_CLOSED_POS = 1900
 RIM_GRASP_CURRENT_MIN_MA = 35.0
 RIM_GRASP_STALL_CURRENT_MIN_MA = 20.0
 RIM_GRASP_STALL_TICK = 2020
-SOFT_GRIP_TORQUE = 500
+SOFT_GRIP_TORQUE = 380
 FULL_TORQUE = 1000
 CURRENT_MA_PER_UNIT = 6.5
 
@@ -332,10 +332,10 @@ OBJECT_PROFILES: Dict[str, Dict[str, Any]] = {
         "pre_grasp_opening_tick": 2550,
         "plunge_depth_m": 0.053,  # cup_v29d: 2.5 cm deeper than cup_v29c (tips ~1 cm above rim)
         "clamp_tick": 1760,
-        "clamp_torque": 1000,
+        "clamp_torque": 380,
     }
 }
-UNLOAD_GRIP_TORQUE = 1000
+UNLOAD_GRIP_TORQUE = 380  # gentle rim grip; restored to 1000 on release
 TAUGHT_LEFT_BOWL = {1: 2468, 2: 1929, 3: 2357, 4: 2712, 5: 1024}
 RIM_HOVER_ABOVE_TABLE_M = 0.297  # z_table -0.217 + 0.297 = hover z +0.080
 # Tall-cup parallax: the visible cup body sits lower in the head image than the
@@ -2183,6 +2183,22 @@ class EtMcpExecutor:
         return validated
 
     def _tool_run_sequence(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        raw_steps = args.get("steps")
+        if isinstance(raw_steps, list) and any(
+            isinstance(st, dict) and isinstance(st.get("args"), dict) and "d415_calibration" in st["args"]
+            for st in raw_steps
+        ):
+            if len(raw_steps) != 1 or raw_steps[0].get("tool") != "pause":
+                raise SafetyViolation("D415 calibration must be a single dedicated sequence step.")
+            ca = raw_steps[0]["args"]
+            if ca.get("d415_calibration") not in ("execute", "wrist_probe") or ca.get("confirm") != "david_go":
+                raise SafetyViolation("D415 calibration requires David's explicit Go.")
+            self._preflight_sequence(raw_steps)
+            import et_d415_grasp
+            if ca.get("d415_calibration") == "wrist_probe":
+                return et_d415_grasp.wrist_probe(sys.modules[__name__], self)
+            return et_d415_grasp.calibrate(sys.modules[__name__], self)
+
         # All-or-nothing preflight BEFORE any voltage or servo write!
         validated_steps = self._preflight_sequence(args.get("steps"))
         self._check_voltage(["left", "right"])
@@ -2592,11 +2608,43 @@ class EtMcpExecutor:
         snap_data = self.adapter.snap(camera)
         return {"ok": True, **snap_data}
 
+    def _d415_active(self) -> bool:
+        if getattr(self.adapter, "mode", None) != "hardware":
+            return False
+        try:
+            import et_realsense
+            cfg = et_realsense.load_camera_config()
+            return cfg.get("head_preferred") == "realsense_d415"
+        except Exception:
+            return False
+
+    def _d415_locate(self) -> Dict[str, Any]:
+        import et_d415_grasp
+        f = et_d415_grasp.capture(self.adapter)
+        return et_d415_grasp.locate_pink(f, et_d415_grasp.load_cal())
+
     def _tool_locate_object(self, args: Dict[str, Any]) -> Dict[str, Any]:
         target = str(args.get("target") or "").strip()
         if not target:
             raise SafetyViolation("Refused locate_object: 'target' must be a non-empty string.")
         camera = normalize_camera_name(args.get("camera", "head"))
+        if camera == "head" and self._d415_active():
+            import et_d415_grasp
+            if et_d415_grasp.is_pink_target(target):
+                loc = self._d415_locate()
+                out = dict(loc)
+                out["target"] = target
+                out["camera"] = "head"
+                out["camera_uid"] = "0x20000080860ad3"
+                if loc.get("found"):
+                    out["table_xy_m"] = list(loc["right_arm_xy_m"])
+                    out["table_xy_frame"] = "right arm; see left_arm_xy_m for left arm"
+                    out["depth_3d"] = {
+                        "depth_m": loc["depth_m"],
+                        "robot_xyz_m": loc["robot_xyz_m"],
+                        "source": "d415_depth",
+                    }
+                return out
         snap_data = self.adapter.snap(camera)
         image_b64 = snap_data.get("image_base64") or ""
         if not image_b64:
@@ -2616,6 +2664,23 @@ class EtMcpExecutor:
             "note": loc.get("note", ""),
             "model": loc.get("model", ""),
         }
+        if camera == "head" and out["found"] and self._d415_active():
+            import et_d415_grasp
+            f = et_d415_grasp.capture(self.adapter)
+            cal = et_d415_grasp.load_cal()
+            d415_dx, d415_dy, z = et_d415_grasp.color_depth_at(f, float(out["cx"]), float(out["cy"]))
+            out["calibrated"] = False
+            out["head_live"] = f["head"]
+            if z > 0:
+                cam_p = et_d415_grasp.depth_deproject(f, d415_dx, d415_dy, z)
+                pp = et_d415_grasp.apply(cal or et_d415_grasp.nominal_cal(), et_d415_grasp.level(cam_p, f["head"]))
+                out["depth_3d"] = {"depth_m": round(z, 4), "camera_xyz_m": [round(v, 4) for v in cam_p],
+                                   "robot_xyz_m": [round(v, 4) for v in pp], "source": "d415_depth"}
+                if cal:
+                    out["table_xy_m"] = [round(v, 4) for v in et_d415_grasp.robot_to_arm("right", pp)]
+                    out["table_xy_frame"] = "right arm"
+                    out["calibrated"] = True
+            return out
         if camera == "head" and out["found"]:
             tx, ty, cal_flag = self.calibration.image_to_table(out["cx"], out["cy"])
             out["table_xy_m"] = [tx, ty]
@@ -3013,6 +3078,9 @@ class EtMcpExecutor:
         )
 
     def _tool_calibration_status(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        if self._d415_active():
+            import et_d415_grasp
+            return et_d415_grasp.status(self)
         return {
             "ok": True,
             **self.calibration.status(),
@@ -3021,6 +3089,11 @@ class EtMcpExecutor:
 
     def _tool_calibrate_point(self, args: Dict[str, Any]) -> Dict[str, Any]:
         action = str(args.get("action") or "add").strip()
+        if self._d415_active():
+            raise SafetyViolation(
+                "D415 benötigt eine neue 3D-Kalibrierung. Start nur nach Davids Go: "
+                "et_run_sequence mit einem pause-Schritt und d415_calibration='execute'."
+            )
         if action == "reset":
             return {"ok": True, "action": "reset", **self.calibration.reset()}
         if action == "set_heights":
@@ -4773,7 +4846,7 @@ class EtMcpExecutor:
             bowl_gy = 0.0682 + _lat_left[1] * _rim_shift
             bowl_wx = 0.1549 + _lat_left[0] * _rim_shift
             bowl_wy = 0.1163 + _lat_left[1] * _rim_shift
-            self._unload_grip_override = FULL_TORQUE
+            self._unload_grip_override = UNLOAD_GRIP_TORQUE
             ts_slug = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
             run_dir = os.path.join(self.grasp_runs_dir, f"{ts_slug}_unload")
             os.makedirs(run_dir, exist_ok=True)
@@ -5083,12 +5156,12 @@ class EtMcpExecutor:
                 fin = self._fast_unload_path(arm, plunge, speed=0.20)
                 out["steps"].append({"step": "vertical_plunge_bowl", "attempt": attempt, "final_ticks": fin})
 
-                self.adapter.set_torque_limit(arm, 6, FULL_TORQUE)
+                self.adapter.set_torque_limit(arm, 6, UNLOAD_GRIP_TORQUE)
                 self._move_arm_interpolated(
                     arm, {6: close_tick}, speed=0.40, hold_after=True,
                     apply_hold_limit=False, soft_grip=True,
                 )
-                self.adapter.set_torque_limit(arm, 6, FULL_TORQUE)
+                self.adapter.set_torque_limit(arm, 6, UNLOAD_GRIP_TORQUE)
                 self.adapter.write_arm_positions(arm, {6: close_tick})
                 self._interruptible_pause(0.35)
                 grip_tick = int(self.adapter.read_arm_positions(arm)[6])
@@ -5418,12 +5491,23 @@ class EtMcpExecutor:
             self.adapter.zero_wheels()
             self._unload_grip_override = int(profile["clamp_torque"])
 
-            moved = True
             cal_head = {}
-            for sid, val in ((7, self.calibration.head_pan), (8, self.calibration.head_tilt)):
+            d415 = self._d415_active()
+            initial_head = ((7, self.calibration.head_pan), (8, self.calibration.head_tilt))
+            if d415:
+                import et_d415_grasp
+                dcal = et_d415_grasp.load_cal()
+                if dcal is None:
+                    raise SafetyViolation("D415-Hand-Auge-Kalibrierung fehlt.")
+                initial_head = ((7, int(dcal["head_pan"])), (8, int(dcal["head_tilt"])))
+            moved = True
+            for sid, val in initial_head:
                 lo, hi = HEAD_LIMITS[sid]
                 cal_head[sid] = max(lo, min(hi, int(val)))
-            self._move_head_interpolated(cal_head, speed=0.35, hold_after=True)
+            if d415:
+                et_d415_grasp.set_head(sys.modules[__name__], self, cal_head)
+            else:
+                self._move_head_interpolated(cal_head, speed=0.35, hold_after=True)
             for _ in range(4):
                 self._interruptible_pause(0.25)
                 hp = self.adapter.read_head_positions()
@@ -5441,17 +5525,30 @@ class EtMcpExecutor:
                 prefix = "" if attempt == 1 else f"attempt_{attempt}_"
                 log: Dict[str, Any] = {"attempt": attempt}
                 out["attempts"].append(log)
-                head = view("head", prefix + "head.jpg")
+                if d415:
+                    dframe = et_d415_grasp.capture(self.adapter)
+                    head = et_d415_grasp.locate_pink(dframe, et_d415_grasp.load_cal())
+                    out["saved_images"][prefix + "head.jpg"] = self._save_run_image(
+                        run_dir, prefix + "head.jpg",
+                        {"image_base64": base64.b64encode(dframe["jpeg"]).decode("ascii")},
+                    )
+                else:
+                    head = view("head", prefix + "head.jpg")
                 log["head"] = head
                 out["head"] = head
                 if not head["found"]:
                     out["error"] = "pink cup not found by local head-camera detection"
                     break
 
-                # Use the existing tall-object parallax correction and right-arm bias.
-                cx, cy, parallax = self._tall_object_table_xy(head, float(head["cx"]), float(head["cy"]))
-                cy = float(cy) + float(RIM_HEAD_LATERAL_BIAS_M)
-                cx = float(cx)
+                if d415:
+                    cx, cy = float(head["right_arm_xy_m"][0]), float(head["right_arm_xy_m"][1])
+                    parallax = {"used": False, "source": "d415_depth",
+                                "robot_xyz_m": head["robot_xyz_m"], "head_live": head["head_live"]}
+                else:
+                    # Use the existing tall-object parallax correction and right-arm bias.
+                    cx, cy, parallax = self._tall_object_table_xy(head, float(head["cx"]), float(head["cy"]))
+                    cy = float(cy) + float(RIM_HEAD_LATERAL_BIAS_M)
+                    cx = float(cx)
                 log["cup_xy_m"] = [round(cx, 4), round(cy, 4)]
                 log["parallax"] = parallax
                 out["cup_xy_m"] = log["cup_xy_m"]
@@ -5870,6 +5967,10 @@ class EtMcpExecutor:
         target = str(args.get("target") or "").strip()
         if not target:
             raise SafetyViolation("Refused grasp_object: 'target' must be a non-empty string.")
+        if self._d415_active() and str(args.get("place_target") or "").strip().lower() != "unload_cupholder":
+            import et_d415_grasp
+            if et_d415_grasp.load_cal() is None:
+                raise SafetyViolation("D415-Hand-Auge-Kalibrierung fehlt; die alte Kamera-Kalibrierung ist veraltet.")
         arm_arg = str(args.get("arm", "auto")).strip()
         if arm_arg not in ("auto", "left", "right"):
             raise SafetyViolation(f"Refused arm={arm_arg!r}: must be 'auto', 'left', or 'right'.")
@@ -5929,6 +6030,12 @@ class EtMcpExecutor:
                 except Exception:
                     pass
             return result
+
+        if self._d415_active():
+            raise SafetyViolation(
+                "Mit der D415 wird der pinke Becher über den rechten Arm und das Ziel "
+                "cupholder bzw. cupholder_and_unload gegriffen."
+            )
 
         # Prepare run directory for images & telemetry
         ts_slug = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d_%H%M%S")
