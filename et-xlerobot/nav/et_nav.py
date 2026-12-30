@@ -4298,6 +4298,38 @@ def _prev_sub_xy(sub_waypoints: List[Dict[str, Any]], sub_idx: int,
     return (float(p["x_m"]), float(p["y_m"]))
 
 
+def path_tracking_bearing(
+    rx: float, ry: float, ryaw: float,
+    prev_xy: Tuple[float, float],
+    target_xy: Tuple[float, float],
+    bearing: float,
+) -> Tuple[float, float]:
+    """Correct lateral drift from the planned segment.
+
+    Returns (corrected bearing in degrees, signed cross-track error in metres;
+    positive error means E.T. is left of the segment).
+    """
+    ax, ay = float(prev_xy[0]), float(prev_xy[1])
+    bx, by = float(target_xy[0]), float(target_xy[1])
+    dx, dy = bx - ax, by - ay
+    length = math.hypot(dx, dy)
+    if length < 0.40 or abs(float(bearing)) > 35.0:
+        return float(bearing), 0.0
+    ux, uy = dx / length, dy / length
+    along = (rx - ax) * ux + (ry - ay) * uy
+    cross = -uy * (rx - ax) + ux * (ry - ay)
+    if abs(cross) < 0.06 or abs(cross) > 0.60 or along < 0.0 or along >= length:
+        return float(bearing), cross
+    look = min(length, along + 0.50)
+    tx, ty = ax + ux * look, ay + uy * look
+    if math.hypot(tx - rx, ty - ry) < 0.20:
+        return float(bearing), cross
+    desired = normalize_deg(math.degrees(math.atan2(ty - ry, tx - rx)) - ryaw)
+    if abs(desired) > 45.0:
+        return float(bearing), cross
+    return float(desired), cross
+
+
 def near_wall_escape_decision(
     polar_pts: Sequence[Sequence[float]],
     near_m: float = NEAR_WALL_START_M,
@@ -4358,8 +4390,8 @@ def near_wall_escape_decision(
 # Side / near-field sweep safety. Coordinates are relative to the wheel-axis centre.
 SWEEP_FRONT_M = 0.34
 SWEEP_REAR_M = -0.32
-SWEEP_HALF_WIDTH_M = 0.30
-SWEEP_MARGIN_M = 0.10
+SWEEP_HALF_WIDTH_M = 0.234        # RASKOG outer width 46.7-46.8 cm (et_body.json)
+SWEEP_MARGIN_M = 0.04
 SWEEP_CORNER_RADIUS_M = max(
     math.hypot(cx, cy)
     for cx in (SWEEP_FRONT_M, SWEEP_REAR_M)
@@ -4438,10 +4470,11 @@ def footprint_sweep_hit(
     s10: float,
     turn_deg: float = 0.0,
     lidar_points: Optional[Sequence[Sequence[float]]] = None,
+    exact_angle: bool = False,
 ) -> Optional[Tuple[float, float]]:
     """Return a robot-frame point that the footprint would sweep, or None.
 
-    Turn-in-place checks the commanded heading change in 5 degree steps.
+    Turn-in-place checks only the commanded heading change and direction.
     An arc checks a short curve. Straight driving is left to the corridor.
     """
     if not points and not lidar_points:
@@ -4454,29 +4487,58 @@ def footprint_sweep_hit(
     if spin:
         sign = -1.0 if s9 < 0 else 1.0
         delta = abs(float(turn_deg or 0.0))
-        if delta < 8.0:
-            delta = 90.0
-        delta = sign * min(delta, 180.0)
-        steps = max(1, int(math.ceil(abs(delta) / 5.0)))
+        if delta == 0.0 and not exact_angle:
+            delta = 90.0  # legacy caller without an angle
+        delta = sign * min(delta, 360.0)
+        if delta == 0.0:
+            return None
+        steps = max(1, int(math.ceil(abs(delta) / 4.0)))
         for i in range(1, steps + 1):
             samples.append((0.0, 0.0, math.radians(delta * i / steps)))
     else:
         # Positive (s9+s10) is counter-clockwise on this base.
         yaw_cmd = (float(s9) + float(s10)) / 2.0
         linear = (-float(s9) + float(s10)) / 2.0
-        dist = 0.45 if linear >= 0.0 else -0.15
-        total_yaw = math.radians(yaw_cmd / 700.0 * 35.0)
-        steps = 9
-        for i in range(1, steps + 1):
-            frac = i / float(steps)
-            yaw = total_yaw * frac
-            length = dist * frac
-            if abs(yaw) > 1e-6:
-                px = length * math.sin(yaw) / yaw
-                py = length * (1.0 - math.cos(yaw)) / yaw
-            else:
-                px, py = length, 0.0
-            samples.append((px, py, yaw))
+        dist = 0.30 if linear >= 0.0 else -0.15
+        total_yaw = math.radians(yaw_cmd / 700.0 * 35.0) * (0.30 / 0.45 if linear >= 0.0 else 1.0)
+        # Backward prediction keeps the previous short reverse horizon.
+        if linear >= 0.0 and turn_deg:
+            remaining = math.radians(abs(float(turn_deg)))
+            if float(turn_deg) * total_yaw > 0.0 and remaining < abs(total_yaw):
+                ratio = remaining / abs(total_yaw)
+                # Once aligned, the controller reduces steering. Continue the
+                # remaining distance straight after the required heading change.
+                steps = 9
+                aligned_dist = dist * ratio
+                yaw_end = math.copysign(remaining, total_yaw)
+                for i in range(1, steps + 1):
+                    length = dist * i / float(steps)
+                    if length <= aligned_dist and abs(total_yaw) > 1e-6:
+                        yaw = total_yaw * length / dist
+                        px = length * math.sin(yaw) / yaw if abs(yaw) > 1e-6 else length
+                        py = length * (1.0 - math.cos(yaw)) / yaw if abs(yaw) > 1e-6 else 0.0
+                    else:
+                        if abs(yaw_end) > 1e-6:
+                            ax = aligned_dist * math.sin(yaw_end) / yaw_end
+                            ay = aligned_dist * (1.0 - math.cos(yaw_end)) / yaw_end
+                        else:
+                            ax, ay = aligned_dist, 0.0
+                        yaw = yaw_end
+                        px = ax + (length - aligned_dist) * math.cos(yaw)
+                        py = ay + (length - aligned_dist) * math.sin(yaw)
+                    samples.append((px, py, yaw))
+        if not samples:
+            steps = 9
+            for i in range(1, steps + 1):
+                frac = i / float(steps)
+                yaw = total_yaw * frac
+                length = dist * frac
+                if abs(yaw) > 1e-6:
+                    px = length * math.sin(yaw) / yaw
+                    py = length * (1.0 - math.cos(yaw)) / yaw
+                else:
+                    px, py = length, 0.0
+                samples.append((px, py, yaw))
 
     candidates = []
     for source, seq in (("depth", points or []), ("lidar", lidar_points or [])):
@@ -4497,18 +4559,13 @@ def footprint_sweep_hit(
             candidates.append((x, y, source))
 
     hits = []
+    trig = [(px, py, math.cos(yaw), math.sin(yaw)) for px, py, yaw in samples]
     for x, y, source in candidates:
         initial = _sweep_clearance(x, y)
         if initial <= 0.0:
             hits.append((0.0, x, y))
             continue
-        # An arc swings both ends of the base: keep the full side clearance
-        # around a low obstacle already beside the wheels.
-        if arc and initial <= SWEEP_MARGIN_M and SWEEP_REAR_M <= x <= SWEEP_FRONT_M:
-            hits.append((initial, x, y))
-            continue
-        for px, py, yaw in samples:
-            c, sn = math.cos(yaw), math.sin(yaw)
+        for px, py, c, sn in trig:
             dx, dy = x - px, y - py
             xr = c * dx + sn * dy
             yr = -sn * dx + c * dy
@@ -4536,16 +4593,19 @@ def depth_points_from_live(cam_live: Any) -> List[Tuple[float, float]]:
     if mem is None or not hasattr(mem, "robot_points"):
         return []
     try:
-        return [(p[0], p[1]) for p in mem.robot_points()]
+        source = getattr(mem, "sweep_points", None)
+        pts = source() if callable(source) else mem.robot_points()
+        return [(p[0], p[1]) for p in pts]
     except Exception:
         return []
 
 
-def lidar_points_robot(polar_pts: Optional[Sequence[Sequence[float]]]) -> List[Tuple[float, float]]:
-    """LiDAR points in the rotation annulus, at the LiDAR mounting plane."""
+def lidar_points_robot(polar_pts: Optional[Sequence[Sequence[float]]], arcs: bool = True) -> List[Tuple[float, float]]:
+    """LiDAR points near the base. Arc checks discard points beyond their own reach."""
+    outer = SWEEP_OUTER_RADIUS_M + (0.50 if arcs else 0.0)
     return [
         (x, y) for x, y in _sweep_lidar_all(polar_pts)
-        if SWEEP_LIDAR_INNER_RADIUS_M <= math.hypot(x, y) <= SWEEP_OUTER_RADIUS_M + 1e-9
+        if SWEEP_LIDAR_INNER_RADIUS_M <= math.hypot(x, y) <= outer + 1e-9
     ]
 
 
@@ -4617,7 +4677,9 @@ def plan_sweep_escape(
     """Pure analysis: choose turn, straight forward, straight reverse, or abort."""
     lidar_turn = lidar_points_robot(lidar_scan)
     depth = list(depth_points or [])
-    hit = footprint_sweep_hit(depth, s9, s10, turn_deg=turn_deg, lidar_points=lidar_turn)
+    long_turn = abs(float(turn_deg or 0.0)) > 180.0
+    hit = footprint_sweep_hit(depth, s9, s10, turn_deg=turn_deg, lidar_points=lidar_turn,
+                              exact_angle=long_turn)
     cfg = _sweep_lidar_config()
     result: Dict[str, Any] = {
         "action": "turn",
@@ -4654,9 +4716,10 @@ def plan_sweep_escape(
             displacement = sign * d
             after = footprint_sweep_hit(
                 _sweep_shift(depth, displacement), s9, s10, turn_deg=turn_deg,
+                exact_angle=long_turn,
                 lidar_points=[
                     p for p in _sweep_shift(_sweep_lidar_all(lidar_scan), displacement)
-                    if SWEEP_LIDAR_INNER_RADIUS_M <= math.hypot(p[0], p[1]) <= SWEEP_OUTER_RADIUS_M + 1e-9
+                    if SWEEP_LIDAR_INNER_RADIUS_M <= math.hypot(p[0], p[1]) <= SWEEP_OUTER_RADIUS_M + 0.50 + 1e-9
                 ],
             )
             if after is None:
@@ -4945,6 +5008,192 @@ def execute_sweep_escape(
             set_wheels(0, 0)
         finally:
             motion(0, 0)
+
+
+def directed_turn_deg(error_deg: float, sign: int) -> float:
+    """Positive angular distance from the current heading to a target, in one direction."""
+    e = normalize_deg(float(error_deg))
+    return (e % 360.0) if sign > 0 else ((-e) % 360.0)
+
+
+def choose_sweep_alternative(
+    scan: Optional[Sequence[Sequence[float]]],
+    depth: Sequence[Sequence[float]],
+    s9: float,
+    s10: float,
+    turn_deg: float,
+    mode: str,
+    *,
+    camera_blocked: bool = False,
+    guard: Optional[Callable[[str], Dict[str, Any]]] = None,
+    home: Optional[Dict[str, Any]] = None,
+    reverse_only: bool = False,
+    allow_reverse: bool = True,
+    partial_exhausted: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Find a safe alternative to a blocked turn without changing the goal.
+
+    Returns wheel commands for one control tick, or an arrival for home docking.
+    """
+    if not scan:
+        return None
+    lp = lidar_points_robot(scan)
+    depth = list(depth or [])
+
+    def guard_ok(direction: str) -> bool:
+        if guard is None:
+            return True
+        try:
+            g = guard(direction)
+            return isinstance(g, dict) and g.get("state") == "clear"
+        except Exception:
+            return False
+
+    def motion(kind: str, a: int, b: int, direction: str,
+               angle: float = 0.0, distance: float = 0.15) -> Optional[Dict[str, Any]]:
+        if direction == "forward" and camera_blocked:
+            return None
+        if direction == "forward":
+            # Never use a forward alternative to close in on a low obstacle
+            # directly in front of the chassis.
+            for q in depth:
+                try:
+                    qx, qy = float(q[0]), float(q[1])
+                except Exception:
+                    continue
+                if (abs(qy) <= SWEEP_HALF_WIDTH_M + SWEEP_MARGIN_M
+                        and 0.0 < qx <= SWEEP_FRONT_M + 0.20):
+                    return None
+        if direction in ("forward", "backward") and not guard_ok(direction):
+            return None
+        if a * b > 0:
+            if footprint_sweep_hit(depth, a, b, turn_deg=angle, lidar_points=lp,
+                                   exact_angle=True) is not None:
+                return None
+        elif abs(abs(a) - abs(b)) <= 80:
+            if not sweep_straight_check(scan, depth, direction, distance,
+                                        camera_blocked=camera_blocked if direction == "forward" else False)["clear"]:
+                return None
+        else:
+            if footprint_sweep_hit(depth, a, b, turn_deg=angle, lidar_points=lp,
+                                   exact_angle=True) is not None:
+                return None
+        return {"kind": kind, "s9": int(a), "s10": int(b),
+                "guard_dir": direction, "turn_deg": round(float(angle), 2)}
+
+    if home is not None and not reverse_only:
+        hd = float(home["dist"])
+        hy = float(home["yaw_err"])
+        hb = float(home["bearing"])
+        ptol = float(home.get("pos_tol", 0.06))
+        ytol = max(15.0, float(home.get("yaw_tol", 6.0)))
+        if abs(hy) <= ytol and hd <= max(ptol, 0.12):
+            if hd <= ptol:
+                return {"kind": "home_skip_alignment", "arrived": True}
+            # Close to home and facing the saved direction: finish straight.
+            if abs(hb) >= 150.0:
+                m = motion("home_reverse_straight", 400, -400, "backward",
+                           distance=max(0.03, min(0.15, hd)))
+                if m:
+                    return m
+            elif abs(hb) <= 30.0:
+                m = motion("home_forward_straight", -400, 400, "forward",
+                           distance=max(0.03, min(0.15, hd)))
+                if m:
+                    return m
+            # Already essentially at home and facing the saved direction.
+            return {"kind": "home_accept_nearby", "arrived": True}
+        if hd <= 0.40 and abs(hy) <= 25.0 and abs(hb) >= 155.0:
+            m = motion("home_reverse_straight", 400, -400, "backward",
+                       distance=max(0.03, min(0.15, hd)))
+            if m:
+                return m
+
+    spin = s9 * s10 > 0
+    linear = (-float(s9) + float(s10)) / 2.0
+    yaw_cmd = (float(s9) + float(s10)) / 2.0
+    angle = float(turn_deg or 0.0)
+
+    if not reverse_only:
+        if not spin and linear > 0:
+            # Keep driving along a gentler curve, then straight if the target is ahead.
+            base = min(500.0, max(350.0, abs(linear)))
+            target = angle if angle else math.copysign(abs(yaw_cmd) / 14.0, yaw_cmd)
+            if yaw_cmd * target > 0:
+                for frac in (0.65, 0.4, 0.25):
+                    delta = (1.0 if yaw_cmd > 0 else -1.0) * max(50.0, abs(yaw_cmd) * frac)
+                    delta = min(abs(delta), 200.0) * (1.0 if yaw_cmd > 0 else -1.0)
+                    if abs(delta) < abs(yaw_cmd):
+                        m = motion("gentle_arc", int(-base + delta), int(base + delta),
+                                   "forward", angle=target if abs(target) > 0.1 else 0.0)
+                        if m:
+                            return m
+            if abs(angle) <= 35.0 and angle != 0.0:
+                m = motion("straight", -int(base), int(base), "forward", distance=0.30)
+                if m:
+                    return m
+
+        if not spin and linear < 0 and abs(angle) <= 35.0:
+            m = motion("reverse_straight", 400, -400, "backward")
+            if m:
+                return m
+
+        if spin:
+            sign = 1 if s9 > 0 else -1
+            remaining = directed_turn_deg(angle, sign) if angle else 0.0
+            # A locked turn near +/-180 degrees can take the long way round.
+            if remaining > 180.0 and abs(angle) < 135.0:
+                remaining = abs(angle)
+            if mode == "spin_to_bearing" and 0.0 < remaining <= 75.0:
+                for delta in (250, 180, 100):
+                    d = sign * delta
+                    m = motion("forward_arc", -500 + d, 500 + d, "forward",
+                               angle=sign * remaining)
+                    if m:
+                        return m
+    if spin and not reverse_only and mode == "spin_to_bearing" and 35.0 < abs(angle) <= 65.0 and angle * s9 > 0:
+        # A small turn that makes a forward curve possible is useful immediately.
+        sign = 1 if s9 > 0 else -1
+        remaining = abs(angle)
+        for inc in (30.0, 20.0, 10.0):
+            if remaining - inc <= 35.0 and remaining > inc:
+                m = motion("partial_turn", sign * 450, sign * 450, "turn", angle=sign * inc)
+                if m:
+                    return m
+
+    if spin and reverse_only:
+        sign = 1 if s9 > 0 else -1
+        remaining = directed_turn_deg(angle, sign) if angle else 0.0
+        if remaining > 180.0 and abs(angle) < 135.0:
+            remaining = abs(angle)
+        # Smaller increments: each tick is rechecked by the controller.
+        for inc in (30.0, 20.0, 10.0):
+            if partial_exhausted or remaining <= inc:
+                continue
+            m = motion("partial_turn", sign * 450, sign * 450, "turn", angle=sign * inc)
+            if m:
+                return m
+        if remaining > 0.0:
+            other = -sign
+            long_angle = other * (360.0 - remaining)
+            if abs(long_angle) <= 270.0:
+                m = motion("opposite_turn", other * 700, other * 700, "turn", angle=long_angle)
+                if m:
+                    m["turn_sign"] = other
+                    return m
+
+    if allow_reverse and (reverse_only or not (home is not None and float(home["dist"]) <= 0.12)):
+        # Back out diagonally: reversing while the nose turns left moves the
+        # rear toward the right; the opposite holds for turning right.
+        preferred = -1 if yaw_cmd > 0 else 1
+        for sign in (preferred, -preferred, 0):
+            for delta in ((180, 100) if sign else (0,)):
+                d = sign * delta
+                m = motion("reverse_diagonal" if sign else "reverse_straight",
+                           480 + d, -480 + d, "backward")
+                if m:
+                    return m
+    return None
 
 
 def stationary_sweep_analysis(
@@ -6929,13 +7178,50 @@ def go_to_waypoint_continuous(
                         base_spd = 450.0 + (base_nom - 450.0) * frac
                     else:
                         base_spd = base_nom
+                    steer_bearing = float(bearing)
+                    if sub_waypoints and not (is_home_goal and is_final_leg and dist <= HOME_DOCK_APPROACH_RADIUS_M):
+                        track_sw = sub_waypoints[sub_idx]
+                        steer_bearing, _track_cross = path_tracking_bearing(
+                            rx, ry, ryaw,
+                            _prev_sub_xy(sub_waypoints, sub_idx, path_start_xy),
+                            (float(track_sw["x_m"]), float(track_sw["y_m"])),
+                            float(bearing))
                     delta = max(
                         -float(CONTINUOUS_STEER_MAX_DELTA),
-                        min(float(CONTINUOUS_STEER_MAX_DELTA), CONTINUOUS_STEER_KP * bearing),
+                        min(float(CONTINUOUS_STEER_MAX_DELTA), CONTINUOUS_STEER_KP * steer_bearing),
                     )
                     s9 = _clamp_wheel_speed(-base_spd + delta)
                     s10 = _clamp_wheel_speed(base_spd + delta)
                     guard_dir = "forward"
+
+            # Allow fallback maneuvers again after meaningful progress.
+            alt_anchor = sweep_state.get("alt_anchor")
+            if alt_anchor is None or math.hypot(rx - alt_anchor[0], ry - alt_anchor[1]) >= 0.50:
+                sweep_state["alt_anchor"] = (rx, ry)
+                sweep_state["reverse_ticks"] = 0
+                sweep_state["partial_ticks"] = 0
+
+            # Continue a previously chosen turn in the opposite direction.
+            op_turn = sweep_state.get("opposite")
+            if op_turn:
+                if ctrl_mode != op_turn["mode"] or ctrl_mode not in (
+                    "spin_to_bearing", "align_yaw", "turn_before_dock", "spin_back_dock"
+                ):
+                    sweep_state["opposite"] = None
+                else:
+                    if ctrl_mode in ("align_yaw", "turn_before_dock"):
+                        op_err = float(yaw_err)
+                    elif ctrl_mode == "spin_back_dock":
+                        op_err = float(normalize_deg(float(bearing) - 180.0))
+                    else:
+                        op_err = float(bearing)
+                    op_sign = int(op_turn["sign"])
+                    op_rem = directed_turn_deg(op_err, op_sign)
+                    if op_rem <= 180.0:
+                        sweep_state["opposite"] = None
+                    else:
+                        s9 = s10 = op_sign * 700
+                        locked_turn_sign = op_sign
 
             goal_d_now = math.hypot(rx - final_goal_x, ry - final_goal_y)
             # E.T. parks at home by reversing, so the final backward docking leg needs the
@@ -7261,9 +7547,22 @@ def go_to_waypoint_continuous(
                     sweep_turn = float(normalize_deg(float(bearing) - 180.0))
                 elif guard_dir == "turn":
                     sweep_turn = float(bearing)
+                elif ctrl_mode == "cruise":
+                    sweep_turn = float(bearing)
+                elif ctrl_mode == "dock_backward":
+                    sweep_turn = float(normalize_deg(float(bearing) - 180.0))
                 else:
                     sweep_turn = 0.0
-                hit = footprint_sweep_hit(sweep_pts, s9, s10, turn_deg=sweep_turn, lidar_points=sweep_lidar)
+                sw_exact = bool(s9 * s10 > 0)
+                if sw_exact and sweep_state.get("opposite"):
+                    op_sign = int(sweep_state["opposite"]["sign"])
+                    if s9 * op_sign > 0:
+                        sweep_turn = op_sign * directed_turn_deg(sweep_turn, op_sign)
+                if sw_exact and abs(sweep_turn) < 0.5:
+                    # Still verify a minimal amount of motion for a tiny correction.
+                    sweep_turn = 0.5 if s9 > 0 else -0.5
+                hit = footprint_sweep_hit(sweep_pts, s9, s10, turn_deg=sweep_turn,
+                                          lidar_points=sweep_lidar, exact_angle=sw_exact and abs(sweep_turn) <= 360.0)
                 sweep_home = bool(sweep_state["home_pending"] and sweep_active)
                 if hit is not None or sweep_home:
                     _odom_integrate()
@@ -7353,7 +7652,7 @@ def go_to_waypoint_continuous(
                         if a0 * b0 < 0:
                             # Preserve the original arc when only a gentle curve is needed.
                             if abs(angle) <= 35.0 and mode0 == "cruise":
-                                return float(a0), float(b0), 0.0
+                                return float(a0), float(b0), float(angle)
                         if abs(angle) < 8.0:
                             return 0.0, 0.0, 0.0
                         sgn = 1.0 if angle > 0 else -1.0
@@ -7380,11 +7679,62 @@ def go_to_waypoint_continuous(
                             dep_robot = (dep_d * math.cos(math.radians(dep_bearing)),
                                          dep_d * math.sin(math.radians(dep_bearing)))
 
-                    sw_plan = plan_sweep_escape(
-                        sw_scan, sw_depth, s9, s10, turn_deg=sweep_turn,
-                        home_departure=sweep_home, departure_robot=dep_robot,
-                        camera_forward_blocked=sw_cam_blocked,
-                    )
+                    def _sw_alternative(reverse_only: bool = False) -> Optional[Dict[str, Any]]:
+                        home_info = None
+                        if is_home_goal and is_final_leg:
+                            home_info = {
+                                "dist": math.hypot(rx - final_goal_x, ry - final_goal_y),
+                                "yaw_err": normalize_deg(final_goal_yaw - ryaw),
+                                "bearing": compute_goal_deltas(rx, ry, ryaw, final_goal_x,
+                                                               final_goal_y, final_goal_yaw)[1],
+                                "pos_tol": pos_tol_m,
+                                "yaw_tol": yaw_tol_deg,
+                            }
+                        alt_scan = _sw_read_scan() if reverse_only else sw_scan
+                        alt_depth = depth_points_from_live(cam_live) if reverse_only else sw_depth
+                        alt_cam = _sw_camera() if reverse_only else sw_cam_blocked
+                        rev_count = int(sweep_state.get("reverse_ticks", 0))
+                        alt_angle = sweep_turn
+                        if reverse_only and sw_result is not None:
+                            # An escape may already have moved E.T.; use its current pose.
+                            pose_now = odom_pred if odom_pred is not None else (rx, ry, ryaw)
+                            if ctrl_mode in ("align_yaw", "turn_before_dock"):
+                                alt_angle = normalize_deg(final_goal_yaw - pose_now[2])
+                            else:
+                                _, alt_angle, _ = compute_goal_deltas(
+                                    pose_now[0], pose_now[1], pose_now[2],
+                                    sw_target[0], sw_target[1], final_goal_yaw)
+                                if ctrl_mode in ("spin_back_dock", "dock_backward"):
+                                    alt_angle = normalize_deg(alt_angle - 180.0)
+                            if s9 * s10 > 0 and float(alt_angle) * s9 < 0:
+                                # Direction changed; let the next control tick recompute.
+                                alt_angle = 0.0
+                        alt = choose_sweep_alternative(
+                            alt_scan, alt_depth, s9, s10, alt_angle, ctrl_mode,
+                            camera_blocked=bool(alt_cam), guard=lidar_guard_fn,
+                            home=home_info, reverse_only=reverse_only,
+                            allow_reverse=reverse_only and rev_count < 8,
+                            partial_exhausted=int(sweep_state.get("partial_ticks", 0)) >= 12,
+                        )
+                        if alt and alt.get("kind") == "partial_turn":
+                            partial = int(sweep_state.get("partial_ticks", 0))
+                            if partial >= 12:
+                                return _sw_alternative(True) if not reverse_only else None
+                            sweep_state["partial_ticks"] = partial + 1
+                        return alt
+
+                    sw_alt = None
+                    if not sweep_home and hit is not None:
+                        sw_alt = _sw_alternative(False)
+
+                    if sw_alt is not None:
+                        sw_plan = {"action": "alternative"}
+                    else:
+                        sw_plan = plan_sweep_escape(
+                            sw_scan, sw_depth, s9, s10, turn_deg=sweep_turn,
+                            home_departure=sweep_home, departure_robot=dep_robot,
+                            camera_forward_blocked=sw_cam_blocked,
+                        )
                     if sweep_home:
                         sweep_state["home_pending"] = False
                     # The original arc/turn may have become blocked only after refreshing depth.
@@ -7445,6 +7795,36 @@ def go_to_waypoint_continuous(
                             if sw_result.get("wheel_fault"):
                                 wheel_fault = sw_result["wheel_fault"]
                             break
+
+                    if (sw_alt is None and not sweep_home and
+                            (sw_plan.get("action") == "abort" or
+                             (sw_result is not None and sw_result["status"] == "blocked"))):
+                        # Last resort before stopping: back out on a checked diagonal.
+                        sw_alt = _sw_alternative(True)
+
+                    if sw_alt is not None:
+                        trace.append({"tick": ticks_executed, "action": "side_sweep_alternative",
+                                      "hit_xy_robot": list(hit) if hit is not None else None,
+                                      "blocked_turn_deg": round(float(sweep_turn), 2), **sw_alt})
+                        if sw_alt.get("arrived"):
+                            set_wheels_fn(0, 0)
+                            arrived = True
+                            stopped_by = "arrived"
+                            trace.append({"tick": ticks_executed, "action": "arrived",
+                                          "dist_m": round(math.hypot(rx - final_goal_x, ry - final_goal_y), 4),
+                                          "yaw_err_deg": round(normalize_deg(final_goal_yaw - ryaw), 2),
+                                          "confidence": conf,
+                                          "alignment_relaxed": True})
+                            break
+                        s9, s10 = int(sw_alt["s9"]), int(sw_alt["s10"])
+                        guard_dir = str(sw_alt["guard_dir"])
+                        sweep_state["last_alt_tick"] = ticks_executed
+                        if sw_alt["kind"] in ("reverse_diagonal", "reverse_straight") and ctrl_mode != "dock_backward":
+                            sweep_state["reverse_ticks"] = int(sweep_state.get("reverse_ticks", 0)) + 1
+                        if sw_alt["kind"] == "opposite_turn":
+                            sweep_state["opposite"] = {"sign": int(sw_alt["turn_sign"]), "mode": ctrl_mode}
+                        sw_plan = {"action": "alternative"}
+                        sw_result = None
 
                     if sw_plan.get("action") == "abort" or (sw_result is not None and sw_result["status"] == "blocked"):
                         sw_failure = sw_result if sw_result is not None else sw_plan

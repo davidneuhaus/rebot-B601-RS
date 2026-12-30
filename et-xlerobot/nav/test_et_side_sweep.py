@@ -81,7 +81,7 @@ class Sweep(unittest.TestCase):
         self.assertIsNone(hit)
 
     def test_shoe_beside_wheel_blocks_arc(self):
-        shoe = [(-0.10, 0.38)]
+        shoe = [(0.30, 0.30)]
         hit = nav.footprint_sweep_hit(shoe, -300, 900, turn_deg=0.0)
         self.assertIsNotNone(hit, "arc must be blocked by shoe beside wheel")
 

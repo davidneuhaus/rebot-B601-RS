@@ -409,6 +409,10 @@ def fetch(cfg, timeout=0.35):
     return None, er.fetch_depth_obstacles(cfg, timeout=timeout)
 
 
+SWEEP_MEMORY_TTL_S = 5.0
+SWEEP_MEMORY_UNCONFIRMED_TTL_S = 1.5
+
+
 class Memory(object):
     """Short-term obstacle memory. Stores points in an odometry frame local to one drive."""
 
@@ -553,6 +557,30 @@ class Memory(object):
         for cell in self.cells.values():
             x, y = self._robot(cell["x"], cell["y"])
             pts.append((x, y, int(cell.get("hits", 1)), float(cell.get("z", 0.0))))
+        return pts
+
+    def sweep_points(self):
+        """Depth points used for rotation checks only.
+
+        Old side observations expire quickly. Confirmed obstacles directly in
+        front of E.T. in the camera's near/blind zone are retained until passed,
+        because turning or curving must not forget a cup. Forward corridor
+        decisions continue to use the unchanged Memory.decide().
+        """
+        now = self.clock()
+        pts = []
+        for cell in self.cells.values():
+            x, y = self._robot(cell["x"], cell["y"])
+            hits = int(cell.get("hits", 1))
+            age = now - cell["t"]
+            ttl = SWEEP_MEMORY_TTL_S if hits >= 2 else SWEEP_MEMORY_UNCONFIRMED_TTL_S
+            blind_front = (
+                hits >= 2 and age <= 30.0
+                and 0.0 < x <= 0.85
+                and abs(y) <= 0.274
+            )
+            if age <= ttl or blind_front:
+                pts.append((x, y, hits, float(cell.get("z", 0.0))))
         return pts
 
     def decide(self, st, frame_available=True):

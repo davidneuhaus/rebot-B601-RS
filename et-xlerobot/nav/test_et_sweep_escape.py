@@ -113,7 +113,7 @@ class SweepEscapeTests(unittest.TestCase):
         p = nav.plan_sweep_escape(polar([]), depth, 1050, 1050, turn_deg=90)
         self.assertEqual(p["action"], "abort", p)
         self.assertIn("links", p["reason_de"])
-        self.assertIn("5 cm", p["reason_de"])
+        self.assertIn("12 cm", p["reason_de"])
         self.assertIn("angehalten", p["reason_de"])
 
     def test_missing_lidar_does_not_allow_escape(self):
@@ -121,7 +121,7 @@ class SweepEscapeTests(unittest.TestCase):
         self.assertEqual(p["action"], "abort")
 
     def test_lidar_annulus_and_masks(self):
-        self.assertAlmostEqual(nav.SWEEP_CORNER_RADIUS_M, math.hypot(0.34, 0.30))
+        self.assertAlmostEqual(nav.SWEEP_CORNER_RADIUS_M, math.hypot(0.34, 0.234))
         scan = [
             [180.0, 0.577, 100],   # recorded rear wall point outside rounded sweep
             [-89.0, 0.25, 100],    # right-side self reflection
@@ -129,7 +129,7 @@ class SweepEscapeTests(unittest.TestCase):
             [170.0, 0.10, 100],    # inside robot
             [90.0, 0.36, 100],     # real obstacle beside wheel
         ]
-        pts = nav.lidar_points_robot(scan)
+        pts = nav.lidar_points_robot(scan, arcs=False)
         self.assertEqual(len(pts), 1, pts)
         self.assertAlmostEqual(pts[0][1], 0.36)
         masked_only = scan[:4]
@@ -216,9 +216,13 @@ class SweepEscapeTests(unittest.TestCase):
         self.assertEqual(res["side_sweep_escapes"][0]["direction"], "backward")
 
     def test_controller_trapped_stops_with_reason(self):
-        res, sim = self.run_controller([], depth=[(0, -0.35), (0.55, 0), (-0.48, 0)])
+        # Surround the base so no rotation, curve or translation is safe.
+        ring = [(0.27 * math.cos(math.radians(a)) * 1.25,
+                 0.26 * math.sin(math.radians(a))) for a in range(0, 360, 15)]
+        ring += [(0.0, -0.25), (0.36, 0.0), (-0.34, 0.0), (0.0, 0.25)]
+        res, sim = self.run_controller([], depth=ring)
         self.assertEqual(res["stopped_by"], "side_sweep_obstacle", res)
-        self.assertIn("rechts", res["reason_de"])
+        self.assertIn("Hindernis", res["reason_de"])
         self.assertIn("cm", res["reason_de"])
         self.assertFalse(any(c != (0, 0) for c in sim.history))
         self.assertTrue(sim.torque_off)
