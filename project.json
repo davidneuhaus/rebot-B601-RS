@@ -31,8 +31,8 @@
   },
   {
    "done": false,
-   "de": "Tiefenkamera fürs Greifen kalibriert; E.T. richtet seinen Greifer mit der Handgelenkkamera am Becher aus, zuverlässiges Anheben steht noch aus",
-   "en": "Depth camera calibrated for grasping; E.T. aligns its gripper on the cup with the wrist camera, reliable lifting still to do"
+   "de": "Tiefenkamera fürs Greifen kalibriert; E.T. richtet seinen Greifer mit der Handgelenkkamera aus und hebt den Becher an, selbstständiges Abstellen in der Schüssel steht noch aus",
+   "en": "Depth camera calibrated for grasping; E.T. aligns its gripper with the wrist camera and lifts the cup, placing it in the bowl on its own still to do"
   },
   {
    "done": true,
@@ -50,7 +50,7 @@
    "title": "Humanoid Logbook",
    "intro": "We are teaching a robot arm not just to execute tasks but to **learn** them: **Seeed reBot B601-RS**, **LeRobot**, teleoperation with a leader arm, recording demonstrations and training locally on a Mac mini. This logbook records every working day – mindset, wins, fails and learnings – so you can rebuild it yourself.",
    "status": {
-    "Phase": "RealSense D415 calibrated for grasping with ArUco markers on both grippers: E.T. locates the cup with the depth camera and fine-tunes its grip with the wrist camera; it also drove to the kitchen and back around obstacles",
+    "Phase": "With the calibrated RealSense D415 and the wrist camera, E.T. locates, grasps and lifts the cup; carrying it to the white bowl and placing it there is the next step",
     "Robot": "WowRobo XLeRobot 0.4.0 (\"E.T.\") – dual SO-101 arms + mobile base (Phase 1: reBot B601-RS)",
     "Software": "Feetech servo bus, Quest 3S WebXR teleop, MCP + voice & vision stack",
     "Autonomy": "Onboard-camera pick & place (cup_v24), voice MCP & 3D collision model",
@@ -62,7 +62,7 @@
    "title": "Humanoid-Logbuch",
    "intro": "Wir bringen einem Roboterarm bei, Aufgaben nicht nur auszuführen, sondern zu **lernen**: **Seeed reBot B601-RS**, **LeRobot**, Teleoperation per Leader-Arm, Demonstrationen aufnehmen und lokal auf dem Mac mini trainieren. Dieses Logbuch hält jeden Arbeitstag fest – mit Denkweise, Wins, Fails und Learnings –, damit du es nachbauen kannst.",
    "status": {
-    "Phase": "RealSense D415 mit ArUco-Markierungen an beiden Greifern fürs Greifen kalibriert: E.T. ortet den Becher mit der Tiefenkamera und richtet seinen Griff mit der Handgelenkkamera fein aus; außerdem ist er zur Küche gefahren und um Hindernisse herum zurückgekehrt",
+    "Phase": "Mit der kalibrierten RealSense D415 und der Handgelenkkamera ortet, greift und hebt E.T. den Becher an; der nächste Schritt ist, ihn zur weißen Schüssel zu tragen und dort abzustellen",
     "Roboter": "WowRobo XLeRobot 0.4.0 („E.T.“) – zwei SO-101-Arme + mobile Basis (Phase 1: reBot B601-RS)",
     "Software": "Feetech-Servobus, Quest-3S-WebXR-Teleop, MCP + Sprach- & Vision-Stack",
     "Autonomie": "Onboard-Kamera-Pick-&-Place (cup_v24), Sprach-MCP & 3D-Kollisionsmodell",
